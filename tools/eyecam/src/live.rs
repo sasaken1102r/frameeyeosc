@@ -195,6 +195,38 @@ pub const WARMUP_S: f64 = 30.0;
 pub const RELEARN_RAMP_S: f64 = 2.0;
 /// Usable frames for the baseline: Valve pitch within this many degrees of the wearer's typical pitch.
 const PITCH_GATE: f64 = 15.0;
+/// The widened lid's margin (`feat::Features::wide_skin_y`) is found on 30 to 60 % of a widen step's frames, not on
+/// every one (the line is faint and the strip's path search goes astray on the rest), so the engine holds it: the
+/// share of the frames with a level gaze that have it is averaged over this long (s) ...
+const WIDE_LINE_TAU_S: f64 = 0.3;
+/// ... the margin is taken for the skin line also on the frames without it from this share on, and let go below
+/// WIDE_LINE_OFF (hysteresis: the first hits come before the share has risen). The normal, squint and close frames
+/// have it in 0 to 6 % (the normal steps of the two night recordings of 2026-11-24 in up to 26 % before
+/// feat::WIDE_LINE_USUAL_CONTRAST), the sideways ones in none: on average the share stays under WIDE_LINE_ON (0.2 is 3
+/// times the worst of them), but the hits of a skin fold come in runs of up to a second that reach it (17 % of the
+/// normal frames of the right eye in the night recording started at 01:05 were held, 0 to 6 % of the other normal
+/// steps').
+const WIDE_LINE_ON: f64 = 0.2;
+const WIDE_LINE_OFF: f64 = 0.08;
+/// ... and not taken on the frames after this long (s) of level-gaze frames without a margin: the share alone took
+/// 0.42 to 0.60 s after the last margin of a widen step to fall to WIDE_LINE_OFF, the widened eye held for that long
+/// after the lid had come down (the usual line then sits on the top of the iris as a widen's does, so nothing else
+/// ends it). The hold itself stays while the share does, so the next margin takes it up again: the longest run
+/// without a margin inside a widen step was 21 frames (p95 4 to 8; 2026-11-23, three recordings with widen steps),
+/// and letting go of the hold itself there (back to WIDE_LINE_ON) cost a widen step up to 5 % of its widened frames.
+/// At 15 fps this is 4 frames, and ordinary gaps between margins end it: EyeWide at 0.5 or more on 0.95 / 0.91,
+/// 0.64 / 0.46 and 0.77 / 0.86 (L / R) of the widen steps of those three recordings, against 0.97 / 0.99, 0.65 / 0.54
+/// and 0.79 / 0.88 without the limit. A floor of 6 frames wins that back, but the right eye of a relaxed free
+/// recording (2026-11-25, dark, not widening) then reads widened on 6.2 % of its normal frames, against 4.4 % with
+/// the limit as it is and 1.7 % before the margin.
+const WIDE_LINE_QUIET_S: f64 = 0.25;
+/// The margin is not taken while the usual line lies this far (iris radii) below the normal level in use: a squint,
+/// whose lid has creases and folds above it that the margin's search takes for a margin (a 2026-11-23 recording with
+/// clean lens inserts, left eye, third squint step of its protocol: the usual line 0.76 R against a normal level of
+/// 0.91, a "margin" at 1.17 R, and EyeWide above 0.3 on 70 % of the step). A widen's usual line, on the iris's top,
+/// was 0.02 R below to 0.07 R above the wear calibration's normal level (median of a widen step, the four eyes where it
+/// sat on the iris's top).
+const WIDE_LINE_BELOW: f64 = 0.1;
 /// After warm-up the skin line's baseline follows the skin line with this time constant (s), at most half a widen step
 /// per time constant, through every usable frame. It used to take only frames with EyeWide below 0.2 (60 s): a
 /// baseline learnt low (2026-10-09 19:42, after an eyecam restart during the gaze fit: the right eye's 17 px under its
@@ -540,6 +572,75 @@ impl FrameRate {
     }
 }
 
+/// The skin line the engine measures: the usual upper lid line (`feat::Features::upper_skin_y`), or the margin of a
+/// widened lid above it (`wide_skin_y`) while the wearer keeps showing one. With the lid raised the usual line settles
+/// on the top of the iris (see feat::WIDE_LINE_FAR), where a normal lid's margin is, and the widen goes unseen; the
+/// margin is found on a part of the widen frames only, so what it measured is held for the frames between: the
+/// margin's own height on the frames that have it, and on the others the usual line moved up by how far above it the
+/// margin was. Only with a level gaze (Valve pitch within PITCH_GATE of the wearer's typical one; looking down gave a
+/// margin on 16 % of the frames, looking up on up to 75 %), while the usual line lies where the iris's top does (not
+/// above `feat::WIDE_LINE_FIRST`.1: a line above that is the margin already, and moving it up again would double the
+/// widen) and not below the wearer's normal level by more than WIDE_LINE_BELOW (a squint). A look away forgets the
+/// margin.
+#[derive(Clone, Copy, Debug)]
+struct WideLine {
+    /// Share of the recent level-gaze frames with a margin (exponential, WIDE_LINE_TAU_S). The frames without a pupil
+    /// count as without a margin: a close keeps its value no longer than a blink's.
+    share: f64,
+    /// How far above the usual line the margin was on the frames that had it (px, exponential).
+    gap: f64,
+    /// The margin is taken on the frames without it too (WIDE_LINE_ON, WIDE_LINE_OFF), until WIDE_LINE_QUIET_S.
+    held: bool,
+    /// Time (s) of the level-gaze frames since the last margin.
+    quiet: f64,
+}
+
+impl WideLine {
+    fn new() -> Self {
+        Self { share: 0.0, gap: f64::NAN, held: false, quiet: 0.0 }
+    }
+
+    /// This frame's skin line (px) for iris radius `r`, Valve pitch `pitch` against the wearer's typical `p_typ` (NaN:
+    /// not known yet), the normal level `b_px` in use (NaN: not known), `dt` seconds after the frame before.
+    fn line(&mut self, f: &feat::Features, r: f64, pitch: f64, p_typ: f64, b_px: f64, dt: f64) -> f64 {
+        let first = f.upper_skin_y;
+        if f.ok_pupil && pitch.is_finite() && p_typ.is_finite() && (pitch - p_typ).abs() >= PITCH_GATE {
+            *self = Self::new();
+            return first;
+        }
+        let level = f.ok_pupil && first.is_finite() && (!pitch.is_finite() || p_typ.is_finite());
+        let a = 1.0 - (-dt / WIDE_LINE_TAU_S).exp();
+        if !level {
+            // Without a pupil (a blink, a close) the share falls as on a frame without a margin: a 0.2 s blink keeps
+            // the hold, a close does not, so the lid coming up after it is not moved up by the gap of the widen before
+            // (2026-11-23 widen protocol, left eye: EyeWide 0.3 -> 1.0 for 7 frames about 1 s after a close's end).
+            self.share -= self.share * a;
+            self.held &= self.share >= WIDE_LINE_OFF;
+            return first;
+        }
+        let squint = b_px.is_finite() && f.pupil_cy - first < b_px - WIDE_LINE_BELOW * r;
+        let hit = f.wide_skin_y.is_finite() && !squint;
+        self.share += (f64::from(hit) - self.share) * a;
+        self.quiet = if hit { 0.0 } else { self.quiet + dt };
+        if hit {
+            let g = first - f.wide_skin_y;
+            self.gap = if self.gap.is_finite() { self.gap + (g - self.gap) * a } else { g };
+        }
+        self.held = if self.held { self.share >= WIDE_LINE_OFF } else { self.share >= WIDE_LINE_ON };
+        if hit {
+            f.wide_skin_y
+        } else if self.held
+            && self.quiet < WIDE_LINE_QUIET_S
+            && !squint
+            && f.pupil_cy - first <= feat::WIDE_LINE_FIRST.1 * r
+        {
+            first - self.gap
+        } else {
+            first
+        }
+    }
+}
+
 /// A NaN-aware causal running median over the last `n` frames (`n` may change from frame to frame).
 struct Win {
     v: VecDeque<f64>,
@@ -804,6 +905,7 @@ pub struct EyeEngine {
     prev_p_t: f64,
     r_est: LongMedian,
     skin: Win,
+    wide_line: WideLine,
     ap: Win,
     lo: Win,
     bx: Win,
@@ -1056,6 +1158,7 @@ impl Default for EyeEngine {
             // 30 s for R, 60 s for the open box level, 20 s for the open pupil.
             r_est: LongMedian::new(30.0),
             skin: Win::new(),
+            wide_line: WideLine::new(),
             ap: Win::new(),
             lo: Win::new(),
             bx: Win::new(),
@@ -1441,7 +1544,8 @@ impl EyeEngine {
         // Lid geometry in pixels (causal medians over MEDIAN_S, 5 frames at 90 fps); the outputs below are in iris
         // radii.
         let med_n = (frames_in(MEDIAN_S, fps, 3) | 1) as usize;
-        let skin_px = self.skin.push(f.pupil_cy - f.upper_skin_y, med_n);
+        let skin_y = self.wide_line.line(&f, r, pitch, self.base.pitch_typ.value, self.base.levels().0, 1.0 / fps);
+        let skin_px = self.skin.push(f.pupil_cy - skin_y, med_n);
         let ap_px = self.ap.push(f.lower_y - f.upper_y, med_n);
         let lo_px = self.lo.push(f.lower_y - f.pupil_cy, med_n);
         let (skin, ap, lo) = (skin_px / r, ap_px / r, lo_px / r);
@@ -3475,6 +3579,67 @@ mod tests {
         let n = frames_in(WIDE_ON_S, 15.0, 2);
         let mut g = WideGate::default();
         assert_eq!([g.step(0.8, n), g.step(0.8, n)], [WIDE_OFF, 0.8]);
+    }
+
+    #[test]
+    fn the_wide_line_holds_the_margin_between_the_frames_that_have_it_and_only_with_a_level_gaze() {
+        let (r, dt) = (50.0, 1.0 / 90.0);
+        // The normal level in use: the usual line 0.9 R above the pupil's centre (200). The margin is 1.3 R above it.
+        let b_px = 0.9 * r;
+        let frame = |first: f64, margin: f64| Features {
+            ok_pupil: true,
+            pupil_cy: 200.0,
+            upper_skin_y: 200.0 - first * r,
+            wide_skin_y: 200.0 - margin * r,
+            ..Features::default()
+        };
+        let (usual, margin) = (200.0 - 0.9 * r, 200.0 - 1.3 * r);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // A margin on every third frame for a second, as a widen step's frames have it (30 to 60 %).
+        let prime = |w: &mut WideLine| -> Vec<f64> {
+            (0..90)
+                .map(|i| {
+                    let f = if i % 3 == 0 { frame(0.9, 1.3) } else { frame(0.9, f64::NAN) };
+                    w.line(&f, r, -5.0, -5.0, b_px, dt)
+                })
+                .collect()
+        };
+        let mut w = WideLine::new();
+        let out = prime(&mut w);
+        // The margin's own height on the frames that have it; on the others the usual line until the share has risen to
+        // WIDE_LINE_ON (25 frames), the margin's height after it.
+        assert!(near(out[0], margin) && near(out[1], usual) && near(out[3], margin), "{out:?}");
+        assert!(out[60..].iter().all(|&y| near(y, margin)), "{out:?}");
+        // Without margins it is not taken after WIDE_LINE_QUIET_S of them (22 frames since the last one, at frame 87 of
+        // the 90), not before, though the share is still above WIDE_LINE_OFF ...
+        let none = frame(0.9, f64::NAN);
+        let after: Vec<f64> = (0..30).map(|_| w.line(&none, r, -5.0, -5.0, b_px, dt)).collect();
+        let (held, let_go) = after.split_at(20);
+        assert!(held.iter().all(|&y| near(y, margin)) && let_go.iter().all(|&y| near(y, usual)), "{after:?}");
+        assert!(w.share >= WIDE_LINE_OFF, "{w:?}");
+        // ... and the next margin takes it up again at once, as the share has not fallen under WIDE_LINE_OFF.
+        assert!(near(w.line(&frame(0.9, 1.3), r, -5.0, -5.0, b_px, dt), margin));
+        assert!(near(w.line(&none, r, -5.0, -5.0, b_px, dt), margin), "{w:?}");
+        // Frames without a pupil bring the share down too: a blink (0.2 s) keeps the hold, a close (3 s) does not.
+        let shut = Features { ok_pupil: false, ..Features::default() };
+        prime(&mut w);
+        (0..18).for_each(|_| _ = w.line(&shut, r, -5.0, -5.0, b_px, dt));
+        assert!(near(w.line(&none, r, -5.0, -5.0, b_px, dt), margin), "{w:?}");
+        prime(&mut w);
+        (0..270).for_each(|_| _ = w.line(&shut, r, -5.0, -5.0, b_px, dt));
+        assert!(near(w.line(&none, r, -5.0, -5.0, b_px, dt), usual), "{w:?}");
+        // A look down (Valve pitch 40 degrees under the typical one) is the usual line, and forgets the margin.
+        prime(&mut w);
+        assert!(near(w.line(&frame(0.9, 1.3), r, -45.0, -5.0, b_px, dt), usual));
+        assert!(near(w.line(&none, r, -5.0, -5.0, b_px, dt), usual));
+        // A squint (the usual line 0.2 R under the normal level) too, even with a margin on the frame.
+        prime(&mut w);
+        assert!(near(w.line(&frame(0.7, 1.3), r, -5.0, -5.0, b_px, dt), 200.0 - 0.7 * r));
+        // A usual line above WIDE_LINE_FIRST is the margin already: it stays, held or not.
+        assert!(near(w.line(&frame(1.1, f64::NAN), r, -5.0, -5.0, b_px, dt), 200.0 - 1.1 * r));
+        // Before the wearer's typical pitch is known the usual line is all there is (the first second of a session).
+        let mut w = WideLine::new();
+        assert!((0..90).all(|_| near(w.line(&frame(0.9, 1.3), r, -5.0, f64::NAN, b_px, dt), usual)));
     }
 
     #[test]

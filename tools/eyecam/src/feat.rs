@@ -159,6 +159,65 @@ const RIDGE_BAND: (f64, f64) = (0.3, 1.9);
 const RIDGE_COLS: f64 = 0.8;
 const RIDGE_SCALES: [usize; 3] = [3, 5, 7];
 
+/// A widened upper lid whose margin lies above the line the usual search settled on (`Extractor::wide_line`). With the
+/// lid raised, the edge map of the usual band holds two roughly parallel bright -> dark arcs: the lid's margin (the
+/// skin above to the dark lash line: 0.3 to 0.45 of the band's 99th-percentile edge) and, 10 to 20 px (0.2 to 0.4 R)
+/// below it, the top of the iris against the sclera the raised lid has uncovered (0.75 to 0.9). The path search takes
+/// the stronger one, and the top of the iris lies about where a normal lid's margin does, so the widen is not seen.
+/// One wearer's recordings of 2026-11-23 (the widen and contrib cue protocols, both eyes, replayed with that wearer's
+/// calibration), made with clean lens inserts, with dirty ones and with none ("lensless"): with clean inserts the line
+/// reads 0.88 to 0.92 R in the normal steps and 0.91 to 0.98 R in the widen steps (the camera frames show the line on
+/// the iris's top and the margin 17 px above it); with dirty inserts the right eye 0.76 to 0.88 and 0.83 to 0.85 (its
+/// left eye's line was the margin: 1.14 to 1.17); lensless, the right eye 1.15 / 0.91 / 1.17 in its three widen steps.
+/// Which of the two arcs wins is not a property of the eye or the insert, it changes from step to step. The
+/// calibration then measures a widen step under MIN_WIDEN_STEP and takes the default one (exactly 0.19 R on four of
+/// those recordings' six eyes), and live EyeWide stays near 0.
+///
+/// The margin is much flatter than the iris's top (about 12 px above it over the pupil, 25 px and more at the ends of
+/// the iris columns), so it is searched in a strip with a flat top, not one parallel to the usual line: from
+/// WIDE_LINE_FAR R above the usual line at the pupil's column down to WIDE_LINE_NEAR px above it, its edges measured
+/// against the usual line's (the margin is weaker and must stay so). The line found counts with at least WIDE_LINE_FRAC
+/// of the columns on its parabola (a path through noise has 0.3 to 0.5), a median edge of WIDE_LINE_REL of the usual
+/// band's 99th-percentile edge (`Lid::nrm`, the reference the usual line's own edges are taken against; the usual line
+/// on the iris's top has 0.75 to 0.9 of it), and at least WIDE_LINE_GAP R above it. It is only looked for while the
+/// usual line itself lies WIDE_LINE_FIRST R above the pupil's centre: below that the lid is not raised, above it the
+/// usual line is the margin already (the iris's top came out at 0.75 to 1.02 R, the margins at 1.1 R and more). In a
+/// trial run (the strip searched above usual lines up to 1.0 R) it found the margin on 38 / 59 / 54 % of the widen
+/// steps' frames (dirty inserts' right eye, clean inserts' left / right eye; 31 % on the lensless eyes, whose usual
+/// line is the margin part of the time) and on at most 1 % of the day recordings' normal frames (all but the two night
+/// ones below), 4 % of the squint ones and none of the close / look left / right ones; looking down 16 % and looking up
+/// 75 % (a lensless left eye), which is why the live engine only takes it with the gaze level (live::WideLine). A
+/// margin that faint is not there on every frame: live holds it between the frames that have it.
+///
+/// At night the strip finds "margins" on normal frames too (the two night recordings of 2026-11-24, started at 01:05
+/// and 01:07, the forehead and brow lit). There the usual line is the lid's own margin on the iris's top (0.8 to 0.9
+/// R), and 0.4 R above it the strip takes soft shading or a brow fold for the margin of a raised lid (01:07 left eye,
+/// eye_index 3425 to 3500: an open eye with 17 to 25 px of smooth skin above the lid; 01:05 left eye, normal steps,
+/// eye_index 341, 439, 513, 586, 627, 1029 and 1700: a fold 18 to 45 px above it). It had a line on 26 / 9 % of the
+/// 01:07 left / right eye's frames and on 8 / 14 % of the 01:05 normal steps' (2 % or less of the day recordings'),
+/// live::WideLine held it on 37 / 16 and 26 / 30 %, and 15 / 14 % of the 01:07 samples went out widened (frameeyeosc
+/// sent an eyelid value of 0.85 or more; 5 % before the patch). The line found does not tell these from a raised
+/// lid's margin: its inlier share, its edge against the usual line's and its gap above it
+/// overlap the widen steps' (AUC of a widen hit over a night normal one 0.14 / 0.50 / 0.34; WIDE_LINE_FRAC 0.8 would
+/// keep 41 % of the widen hits and 89 % of the false ones). The usual line under it does: with the lid raised it is the
+/// iris's top against sclera in shadow, with the lid over the iris it is the margin against lit skin. Its
+/// `Lid::contrast` (the median edge over twice the mean grey level on it: 0.8 of a step's Michelson contrast, whatever
+/// the exposure), over the frames whose usual line lies within WIDE_LINE_FIRST, has a median of 0.056 to 0.079 per eye
+/// in the day recordings' widen steps (97 % of the frames at most 0.09), 0.076 / 0.091 in the 01:05 left / right eye's
+/// (the right one's 53 frames), and 0.098 to 0.123 on the night's normal frames (10 % at most 0.09). So the strip is
+/// only searched above a usual line of at most WIDE_LINE_USUAL_CONTRAST: the widen steps' hits stay (within 0.02 of
+/// their share of the frames), the night normal frames' fall to 2 / 1 % (01:07) and 0 / 6 % (01:05), and the samples
+/// sent widened to 6.0 / 5.7 % (01:07) and 4.4 / 3.2 % (01:05, 3.4 / 2.6 % before the patch); looking down / up it has
+/// the line on at most 7 / 63 % of a step's frames, not 19 / 65 %. A wearer whose usual line has more contrast than
+/// that in a widen step gets the usual line, as before the patch.
+const WIDE_LINE_FAR: f64 = 0.55;
+const WIDE_LINE_NEAR: f64 = 8.0;
+const WIDE_LINE_FRAC: f64 = 0.7;
+const WIDE_LINE_REL: f64 = 0.4;
+const WIDE_LINE_GAP: f64 = 0.12;
+const WIDE_LINE_USUAL_CONTRAST: f64 = 0.09;
+pub const WIDE_LINE_FIRST: (f64, f64) = (0.75, 1.06);
+
 /// What a pupil from the extended search must be like to be taken (the live engine fills it in from what it knows of
 /// the open eye; see live::EXT_MAX_PX). A pupil it refuses is not found: the lids and the box are measured where the
 /// last pupil was, as on any frame without one.
@@ -370,6 +429,12 @@ struct Lid {
     grad: f64,
     edge: f64,
     edge_far: f64,
+    /// The edge strength its edges were measured against (the band's 99th percentile, or the usual line's for a line
+    /// searched in a `Strip` above it).
+    nrm: f64,
+    /// Its edge's contrast: `grad` over twice the mean grey level on its inliers (blurred as the edges are), which is
+    /// 0.8 of the Michelson contrast (a - b) / (a + b) of a step between two grey levels, whatever the exposure.
+    contrast: f64,
 }
 
 impl Lid {
@@ -387,6 +452,15 @@ impl Lid {
     fn curve(&self) -> LidCurve {
         LidCurve { coef: self.coef, x0: self.cols.0, x1: self.cols.1 }
     }
+}
+
+/// Where `Extractor::lid_line_in` looks for a line above another one (`wide_line`): rows `top` and below, down to
+/// `near` px above `curve`, the edges taken against `nrm`.
+struct Strip {
+    curve: Quad,
+    top: f64,
+    near: f64,
+    nrm: f64,
 }
 
 /// A lid line's shape over the columns it was fitted on (px), only for the panel's eye preview (preview.rs): nothing
@@ -422,6 +496,9 @@ pub struct Features {
     pub upper_y: f64,
     pub lower_y: f64,
     pub upper_frac: f64,
+    /// The widened upper lid's margin above `upper_skin_y` (WIDE_LINE_FAR): its height at the pupil's column (px), NaN
+    /// on a frame without one. The live engine takes it for the skin line while the gaze is level (live::WideLine).
+    pub wide_skin_y: f64,
     pub lower_frac: f64,
     pub box_mean: f64,
     /// The pupil was seen, and the upper lid line found was pushed against its band's edge (LID_EDGE_SHARE) or lay below
@@ -460,6 +537,7 @@ impl Default for Features {
             upper_y: n,
             lower_y: n,
             upper_frac: n,
+            wide_skin_y: n,
             lower_frac: n,
             box_mean: n,
             upper_edge: false,
@@ -856,7 +934,7 @@ impl Extractor {
             let Some(q) = prev_p else { return (f, None) };
             let rn = r_ref.unwrap_or(2.0 * q.a);
             f.box_mean = self.box_mean(q.cx, q.cy, rn, xmax);
-            let (upper, lower, margin) = self.lids(q, rn, xmax, false);
+            let (upper, lower, margin, _) = self.lids(q, rn, xmax, false);
             if let Some(u) = upper {
                 f.upper_skin_y = u.y_at;
                 f.upper_y = u.y_at + margin.unwrap_or(MARGIN_OFF);
@@ -888,7 +966,7 @@ impl Extractor {
         f.iris_r = r;
         f.iris_n = n;
         let rn = r_ref.unwrap_or(if r.is_finite() { r } else { 2.0 * p.a });
-        let (upper, lower, margin) = self.lids(&p, rn, xmax, p.vis >= UPPER_WHOLE_VIS);
+        let (upper, lower, margin, wide) = self.lids(&p, rn, xmax, p.vis >= UPPER_WHOLE_VIS);
         let no_line = |u: &Lid| u.on_edge() || (p.vis >= UPPER_WHOLE_VIS && u.y_at > p.cy);
         f.upper_edge = upper.is_some_and(|u| no_line(&u));
         if let Some(u) = upper.filter(|u| !no_line(u)) {
@@ -896,6 +974,7 @@ impl Extractor {
             f.upper_y = u.y_at + margin.unwrap_or(MARGIN_OFF);
             f.upper_frac = u.frac;
             f.upper_curve = Some(u.curve());
+            f.wide_skin_y = wide.map_or(f64::NAN, |w| w.y_at);
         }
         f.lower_edge = lower.is_some_and(|l| l.on_far_edge());
         if let Some(l) = lower.filter(|l| !l.on_far_edge()) {
@@ -1330,15 +1409,21 @@ impl Extractor {
         }
     }
 
-    /// Upper lid skin line (bright skin -> dark going down), its margin offset, and the lower lid (dark -> bright),
-    /// over the iris columns with the pupil masked (feat2.lids, base variant). `whole`: the pupil `p` is this frame's
-    /// and seen whole (ABOVE_PUPIL_PX).
-    fn lids(&mut self, p: &Pupil, r: f64, xmax: f64, whole: bool) -> (Option<Lid>, Option<Lid>, Option<f64>) {
+    /// Upper lid skin line (bright skin -> dark going down), its margin offset, the lower lid (dark -> bright), and the
+    /// widened lid's margin above the skin line (`wide_line`), over the iris columns with the pupil masked (feat2.lids,
+    /// base variant). `whole`: the pupil `p` is this frame's and seen whole (ABOVE_PUPIL_PX).
+    fn lids(
+        &mut self,
+        p: &Pupil,
+        r: f64,
+        xmax: f64,
+        whole: bool,
+    ) -> (Option<Lid>, Option<Lid>, Option<f64>, Option<Lid>) {
         self.lid_r = r;
         let cy = p.cy;
         let (xa, xb) = self.lid_cols(p, r, xmax);
         if xb < xa + 20 {
-            return (None, None, None);
+            return (None, None, None, None);
         }
         // Everything below reads gy over these columns, from the top of the upper search band to the bottom of the
         // lower one (the margin search stays within those rows: it starts at the skin line, inside the upper band,
@@ -1366,7 +1451,8 @@ impl Extractor {
             }
         }
         let margin = upper.and_then(|u| self.margin(p, &u, xa, xb, gy_ok));
-        (upper, lower, margin)
+        let wide = upper.filter(|_| whole).and_then(|u| self.wide_line(p, r, &u, (xa, xb), gy_ok));
+        (upper, lower, margin, wide)
     }
 
     /// The iris columns the lids are searched over.
@@ -1378,7 +1464,21 @@ impl Extractor {
 
     /// One lid line in rows `ya..yb` over columns `xa..xb` (gy computed over rows `gy_ok`): the upper lid's (bright ->
     /// dark going down) or the lower lid's (dark -> bright).
-    fn lid_line(&self, p: &Pupil, (xa, xb): (usize, usize), (ya, yb): (isize, isize), gy_ok: (usize, usize), upper: bool) -> Option<Lid> {
+    fn lid_line(&self, p: &Pupil, cols: (usize, usize), rows: (isize, isize), gy_ok: (usize, usize), upper: bool) -> Option<Lid> {
+        self.lid_line_in(p, cols, rows, gy_ok, upper, None)
+    }
+
+    /// `lid_line` with the edge map cut to a `strip` above another line, and its edges taken against that line's (None:
+    /// the whole band, against its own 99th percentile).
+    fn lid_line_in(
+        &self,
+        p: &Pupil,
+        (xa, xb): (usize, usize),
+        (ya, yb): (isize, isize),
+        gy_ok: (usize, usize),
+        upper: bool,
+        strip: Option<&Strip>,
+    ) -> Option<Lid> {
         let (ya, yb) = (ya.clamp(0, H as isize) as usize, yb.clamp(0, H as isize) as usize);
         if yb < ya + 6 {
             return None;
@@ -1397,11 +1497,15 @@ impl Extractor {
                 let g = self.gy[y * W + x] as i32;
                 let v = if upper { -g } else { g }.clamp(0, 255) as u8;
                 let v = if inside(x as f64, y as f64) { 0 } else { v };
+                let v = match strip {
+                    Some(s) if (y as f64) < s.top || (y as f64) > s.curve.at(x as f64) - s.near => 0,
+                    _ => v,
+                };
                 e[(y - ya) * nx + (x - xa)] = v;
                 hist[v as usize] += 1;
             }
         }
-        let nrm = vision::percentile_hist(&hist, 99.0) + 1e-3;
+        let nrm = strip.map_or_else(|| vision::percentile_hist(&hist, 99.0) + 1e-3, |s| s.nrm);
         let path = dp_path(&e, ny, nx, nrm);
         let ys: Vec<f64> = path.iter().map(|&y| (y + ya) as f64).collect();
         let strength: Vec<f64> = path.iter().enumerate().map(|(j, &y)| e[y * nx + j] as f64).collect();
@@ -1415,7 +1519,36 @@ impl Extractor {
         let edge = at_edge as f64 / n_in.max(1) as f64;
         let at_far = path.iter().zip(&w).filter(|(y, k)| **k && **y + 1 + LID_EDGE_ROWS >= ny).count();
         let edge_far = at_far as f64 / n_in.max(1) as f64;
-        Some(Lid { coef, cols: (xa as f64, (xb - 1) as f64), y_at: coef.at(p.cx), frac, grad, edge, edge_far })
+        // The mean grey level on the inliers' path points, from the blur the edges come from.
+        let lum = path
+            .iter()
+            .zip(&w)
+            .enumerate()
+            .filter(|(_, (_, k))| **k)
+            .map(|(j, (&y, _))| f64::from(self.smf[(y + ya) * W + xa + j]))
+            .sum::<f64>()
+            / n_in.max(1) as f64;
+        let contrast = grad / (2.0 * lum.max(1.0));
+        Some(Lid { coef, cols: (xa as f64, (xb - 1) as f64), y_at: coef.at(p.cx), frac, grad, edge, edge_far, nrm, contrast })
+    }
+
+    /// The widened lid's margin above the usual upper line `u` (WIDE_LINE_FAR): searched in a strip with a flat top,
+    /// and kept only when it is a line in the sense of the constants' docs. None for a pupil not seen whole (`lids`),
+    /// or a usual line that is no candidate for the iris's top: not within WIDE_LINE_FIRST, or one with more contrast
+    /// than WIDE_LINE_USUAL_CONTRAST (the lid's margin against lit skin).
+    fn wide_line(&self, p: &Pupil, r: f64, u: &Lid, cols: (usize, usize), gy_ok: (usize, usize)) -> Option<Lid> {
+        let height = (p.cy - u.y_at) / r;
+        if u.on_edge() || !(WIDE_LINE_FIRST.0..=WIDE_LINE_FIRST.1).contains(&height) {
+            return None;
+        }
+        if u.contrast > WIDE_LINE_USUAL_CONTRAST {
+            return None;
+        }
+        let strip = Strip { curve: u.coef, top: u.y_at - WIDE_LINE_FAR * r, near: WIDE_LINE_NEAR, nrm: u.nrm };
+        let band = (pint((p.cy - 2.1 * r).max(4.0)), pint((p.cy + 0.45 * r).min(396.0)));
+        let w = self.lid_line_in(p, cols, band, gy_ok, true, Some(&strip))?;
+        let line = w.frac >= WIDE_LINE_FRAC && w.grad >= WIDE_LINE_REL * u.nrm;
+        (line && u.y_at - w.y_at >= WIDE_LINE_GAP * r).then_some(w)
     }
 
     /// The calibration's second search for a widened upper lid, on the frame `extract` just ran on (its pupil `p`):
@@ -1865,6 +1998,79 @@ mod tests {
         let p = p.expect("pupil");
         assert!(p.vis >= UPPER_WHOLE_VIS && (step as f64) < p.cy - ABOVE_PUPIL_B * p.b, "{p:?}");
         assert!(!f.upper_edge && (f.upper_skin_y - step as f64).abs() < 3.0, "{f:?}");
+    }
+
+    /// `eye_with_step(first)` with a second bright -> dark step of `contrast` grey levels at row `margin` (above
+    /// `first`), over the columns left of `x_end` only.
+    fn eye_with_margin(first: usize, margin: usize, contrast: u8, x_end: usize) -> Vec<u8> {
+        let mut img = eye_with_step(first);
+        for y in 0..margin {
+            for x in 0..x_end {
+                if img[y * W + x] == 150 {
+                    img[y * W + x] += contrast;
+                }
+            }
+        }
+        img
+    }
+
+    /// `img` with the skin's grey levels (all but the pupil's and the lens edge's) moved by `by`: the same steps over a
+    /// lighter or darker skin, which is a lower or higher contrast (`Lid::contrast`). `eye_with_step`'s 150 -> 120 step
+    /// reads 0.09 as it is, on WIDE_LINE_USUAL_CONTRAST; moved by 50 / -50 it reads 0.066 / 0.144.
+    fn skin_shifted(mut img: Vec<u8>, by: i16) -> Vec<u8> {
+        for v in img.iter_mut().filter(|v| **v >= 100) {
+            *v = (i16::from(*v) + by) as u8;
+        }
+        img
+    }
+
+    #[test]
+    fn a_weaker_margin_above_the_strong_line_of_a_raised_lid_is_the_wide_line() {
+        let mut ex = Extractor::default();
+        // Lids at R = 55, the pupil at (250, 200), the skin 50 grey levels lighter than the plain helper's (the usual
+        // line's contrast 0.066, under WIDE_LINE_USUAL_CONTRAST). The strong step (30 grey levels) at row 150 is 0.91 R
+        // above the pupil's centre, where the top of the iris lies against a raised lid; a step half as strong, 0.45 R
+        // above it, is the lid's margin. The usual search takes the strong one (as on the recordings), the strip the
+        // other.
+        let (f, p) = ex.extract(&skin_shifted(eye_with_margin(150, 125, 15, 350), 50), 347.0, None, Some(55.0), None);
+        assert!(p.is_some_and(|p| p.vis >= UPPER_WHOLE_VIS), "{f:?}");
+        assert!((f.upper_skin_y - 150.0).abs() < 3.0, "{f:?}");
+        assert!((f.wide_skin_y - 125.0).abs() < 3.0, "{f:?}");
+        // Without the margin, or with one that is too faint (under WIDE_LINE_REL of the usual band's edge),
+        // or one over under half of the iris columns (under WIDE_LINE_FRAC): no wide line, the usual one as before.
+        for img in [eye_with_step(150), eye_with_margin(150, 125, 8, 350), eye_with_margin(150, 125, 15, 255)] {
+            let (f, _) = ex.extract(&skin_shifted(img, 50), 347.0, None, Some(55.0), None);
+            assert!(f.wide_skin_y.is_nan() && (f.upper_skin_y - 150.0).abs() < 3.0, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn no_wide_line_is_searched_above_a_line_that_is_no_candidate_for_the_irises_top() {
+        let mut ex = Extractor::default();
+        // The usual line 0.58 R above the pupil's centre (under WIDE_LINE_FIRST: the lid is not raised): the same faint
+        // step above it is a crease, not the margin of a widened lid.
+        let (f, _) = ex.extract(&skin_shifted(eye_with_margin(168, 140, 15, 350), 50), 347.0, None, Some(55.0), None);
+        assert!(f.wide_skin_y.is_nan() && (f.upper_skin_y - 168.0).abs() < 3.0, "{f:?}");
+        // The usual line 1.09 R above it (over WIDE_LINE_FIRST): it is the margin already, nothing above it is.
+        let (f, _) = ex.extract(&skin_shifted(eye_with_margin(140, 115, 15, 350), 50), 347.0, None, Some(55.0), None);
+        assert!(f.wide_skin_y.is_nan() && (f.upper_skin_y - 140.0).abs() < 3.0, "{f:?}");
+    }
+
+    #[test]
+    fn no_wide_line_is_searched_above_a_usual_line_of_high_contrast() {
+        let mut ex = Extractor::default();
+        // The wide line's test image on skin 50 grey levels lighter than the plain helper's (the usual line's contrast
+        // 0.066: the margin above it is found) and 50 darker (0.144, over WIDE_LINE_USUAL_CONTRAST): the same steps,
+        // but then the usual line is a lid's margin against lit skin, as on the night recordings' normal frames, and
+        // what lies above it shading or a fold. The usual line is the same one in both.
+        for (shift, contrast) in [(50, 0.066), (-50, 0.144)] {
+            let (f, p) = ex.extract(&skin_shifted(eye_with_margin(150, 125, 15, 350), shift), 347.0, None, Some(55.0), None);
+            let p = p.expect("pupil");
+            assert!((f.upper_skin_y - 150.0).abs() < 3.0, "{f:?}");
+            let u = ex.lid_line(&p, ex.lid_cols(&p, 55.0, 347.0), (84, 224), (84, 304), true).expect("usual line");
+            assert!((u.contrast - contrast).abs() < 0.01, "{u:?}");
+            assert_eq!(f.wide_skin_y.is_finite(), shift > 0, "{f:?}");
+        }
     }
 
     /// Pupil (12, radius 18) at (230, 200) in an iris (70, radius 45) on sclera (120), a ring of brighter iris (85) at

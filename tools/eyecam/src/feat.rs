@@ -991,7 +991,8 @@ impl Extractor {
                 // Valve's openness says the eye is closing (ExtCheck::closing, which keeps the extended and dim-side
                 // passes out): that is where a half-open eye or a squint reads, and an eye stuck at 0 on Valve's values
                 // (issue 43) too, while the lids still show part of the pupil; on a closed eye its size and darkness
-                // checks and the near rule keep lash lines out (no pupil in any close step of the developer's replays).
+                // checks and the near rule keep lash lines out (no pupil in any cued close step of the replays of two wearers: the
+                // developer's and a second tester's with prescription inserts).
                 f.diag.fallback_tried = true;
                 let cols = std::mem::replace(&mut self.opf_x0, first_opf_x0);
                 if let Some((q, left, level)) = self.fallback_pass(&search, xmax, prev, lo, last_level, None) {

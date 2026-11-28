@@ -132,6 +132,13 @@ const LID_EDGE_ROWS: usize = 1;
 /// reach its edge: a lid that low hides its upper half): the same wearer's left eye had its upper line at -0.25 r, under
 /// the centre, on more than half of its widen frames; the developer's recordings, 0.001% of such frames.
 const UPPER_WHOLE_VIS: f64 = 0.75;
+/// The pupil also counts as seen whole there when UPPER_WHOLE_VIS of its rays within UPPER_RAYS_DEG of straight up (11 of
+/// the 64) reach its edge: a lowered upper lid hides the pupil's top first, while a pupil whose iris is shaded on the
+/// temporal side loses its sideways rays (the step to the iris under the ray step) and keeps its top ones. Without it,
+/// such a pupil's upper line was kept under its centre and not searched for again above it, and the open eye read
+/// squinted (the idea and its first numbers from the proposer's own recordings: a dark-scene contrib recording's
+/// right eye read squinted on most normal frames). 20 and 45 degrees gave the same there.
+const UPPER_RAYS_DEG: f64 = 30.0;
 /// The pupil's outline for the eye-camera gaze (the live file's shape part, `Pupil::outline`): a ray whose own outer
 /// band is darker than the rays' usual level less OUTLINE_FLOOR of their step from the pupil, though light enough to
 /// give an edge against it (a part of the pupil lighter than its core, as next to glints on its rim, where the 9x9
@@ -427,6 +434,8 @@ pub struct Pupil {
     pub ell: Ellipse,
     pub inner: f64,
     pub vis: f64,
+    /// The share of the rays within UPPER_RAYS_DEG of straight up that found the edge.
+    pub top_vis: f64,
     /// The outline for the eye-camera gaze (OUTLINE_FLOOR): the ellipse and the share of rays that found its edge;
     /// None when it could not be fitted.
     pub outline: Option<(Ellipse, f64)>,
@@ -516,7 +525,8 @@ pub struct Features {
     pub lower_frac: f64,
     pub box_mean: f64,
     /// The pupil was seen, and the upper lid line found was pushed against its band's edge (LID_EDGE_SHARE) or lay below
-    /// the centre of a pupil seen whole (UPPER_WHOLE_VIS): left out, the upper lid has no line on this frame.
+    /// the centre of a pupil seen whole (UPPER_WHOLE_VIS, UPPER_RAYS_DEG): left out, the upper lid has no line on this
+    /// frame.
     pub upper_edge: bool,
     /// The lower lid line found was pushed against its band's far edge: left out, no lower line on this frame (live also
     /// sets it when it replaces a line found far below the last one, live::LOWER_DROP_MAX).
@@ -1046,8 +1056,9 @@ impl Extractor {
         f.iris_r = r;
         f.iris_n = n;
         let rn = r_ref.unwrap_or(if r.is_finite() { r } else { 2.0 * p.a });
-        let (upper, lower, margin) = self.lids(&p, rn, xmax, p.vis >= UPPER_WHOLE_VIS);
-        let no_line = |u: &Lid| u.on_edge() || (p.vis >= UPPER_WHOLE_VIS && u.y_at > p.cy);
+        let whole = p.vis >= UPPER_WHOLE_VIS || p.top_vis >= UPPER_WHOLE_VIS;
+        let (upper, lower, margin) = self.lids(&p, rn, xmax, whole);
+        let no_line = |u: &Lid| u.on_edge() || (whole && u.y_at > p.cy);
         f.upper_edge = upper.is_some_and(|u| no_line(&u));
         if let Some(u) = upper.filter(|u| !no_line(u)) {
             f.upper_skin_y = u.y_at;
@@ -1380,15 +1391,22 @@ impl Extractor {
         let mut raised = false;
         let mut missed: Vec<usize> = Vec::new();
         let (mut left_n, mut left_ok) = (0usize, 0usize);
+        let (mut top_n, mut top_ok) = (0usize, 0usize);
+        // (y grows downward: a ray within UPPER_RAYS_DEG of straight up has its sine below this)
+        let top_sin = -UPPER_RAYS_DEG.to_radians().cos();
         for k in 0..NRAY {
             if last_x[k] < x_lo {
                 continue;
             }
-            let left = (k as f64 * (std::f64::consts::TAU / NRAY as f64)).cos() < -0.5;
+            let ang = k as f64 * (std::f64::consts::TAU / NRAY as f64);
+            let left = ang.cos() < -0.5;
+            let top = ang.sin() < top_sin;
             left_n += left as usize;
+            top_n += top as usize;
             let point = crossing(k, outers[k], RAY_REACH * r0);
             if let Some(p) = point {
                 left_ok += left as usize;
+                top_ok += top as usize;
                 pts.push(p);
             }
             // (only a ray that found an edge against its own band: one whose band is as dark as the pupil, lashes or
@@ -1469,7 +1487,9 @@ impl Extractor {
                     (o, (plain + on_rim) as f64 / NRAY as f64)
                 })
         };
-        Some((Pupil { cx: e.cx, cy: e.cy, a, b, ell: e, inner, vis, outline }, left_ok as f64 / left_n as f64))
+        let top_vis = if top_n == 0 { 0.0 } else { top_ok as f64 / top_n as f64 };
+        let pupil = Pupil { cx: e.cx, cy: e.cy, a, b, ell: e, inner, vis, top_vis, outline };
+        Some((pupil, left_ok as f64 / left_n as f64))
     }
 
     /// Iris radius from limbus crossings on rays to the left and right (top and bottom excluded), mapped into the
@@ -2817,6 +2837,30 @@ mod tests {
             assert_eq!((q.is_some(), f.ok_pupil, f.diag.fallback_partial), (taken, taken, taken), "{near:?} {:?}", f.diag);
             assert!(f.diag.fallback_tried && (taken || e2.fb_level.is_nan()), "{near:?}");
         }
+    }
+
+    #[test]
+    fn a_pupil_shaded_on_the_temporal_side_keeps_its_top_rays() {
+        // A pupil (24, radius 20) at (250, 200) in an iris (90, radius 45) that is only 35, 11 levels above the pupil,
+        // further than 18 px toward small x: the rays toward the temporal side miss the edge (a step under RAY_STEP),
+        // the top ones reach it.
+        let eye = |shade: &dyn Fn(f64, f64) -> bool| {
+            let mut ex = Extractor { opf: vec![150; W * H], opf_x0: 0, ..Extractor::default() };
+            for y in 0..H {
+                for x in 0..W {
+                    let (dx, dy) = (x as f64 - 250.0, y as f64 - 200.0);
+                    let d = dx.hypot(dy);
+                    let iris = if shade(dx, dy) { 35 } else { 90 };
+                    ex.opf[y * W + x] = if d < 20.0 { 24 } else if d < 45.0 { iris } else { 150 };
+                }
+            }
+            ex.refine_pupil((250.0, 200.0), 20.0, 347.0).expect("the other rays").0
+        };
+        let p = eye(&|dx, _| dx < -18.0);
+        assert!(p.vis < UPPER_WHOLE_VIS && p.top_vis >= UPPER_WHOLE_VIS, "{p:?}");
+        // The same shading above the pupil (small y) takes the top rays.
+        let p = eye(&|_, dy| dy < -18.0);
+        assert!(p.top_vis < UPPER_WHOLE_VIS, "{p:?}");
     }
 
     #[test]

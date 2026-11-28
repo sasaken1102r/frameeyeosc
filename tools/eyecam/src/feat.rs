@@ -928,7 +928,9 @@ impl Extractor {
                 // Only a partial pupil at the usual levels, or one under STICKY_PUPIL_VIS after a frame whose pupil
                 // came from the fallback: the fallback's whole one replaces it (WHOLE_PUPIL_VIS), and a sparse one
                 // (SPARSE_PUPIL_VIS) also the best of its own that reached SPARSE_PUPIL_VIS. The later passes never run
-                // on such a frame, so nothing they would have found is lost.
+                // on such a frame, so nothing they would have found is lost. A pupil taken here is not a partial one,
+                // the spare in place of a sparse pupil too: that one fed the gaze and the open eye's levels before, and
+                // so does what replaces it (intended).
                 f.diag.fallback_tried = true;
                 if let Some((q, left, level)) = self.fallback_pass(&search, xmax, prev, lo, last_level, p) {
                     p = Some(q);
@@ -985,7 +987,11 @@ impl Extractor {
                 // columns. A pupil of its own that is not whole is a partial one (`Diag::fallback_partial`), taken
                 // only near the last pupil that was not one (Search::partial_near). Last, so that every pupil the
                 // other passes find comes out as without the fallback (the dim side's with its own box level and no
-                // iris radius learnt from it), and a partial pupil never stands in for one of theirs.
+                // iris radius learnt from it), and a partial pupil never stands in for one of theirs. It runs also while
+                // Valve's openness says the eye is closing (ExtCheck::closing, which keeps the extended and dim-side
+                // passes out): that is where a half-open eye or a squint reads, and an eye stuck at 0 on Valve's values
+                // (issue 43) too, while the lids still show part of the pupil; on a closed eye its size and darkness
+                // checks and the near rule keep lash lines out (no pupil in any close step of the developer's replays).
                 f.diag.fallback_tried = true;
                 let cols = std::mem::replace(&mut self.opf_x0, first_opf_x0);
                 if let Some((q, left, level)) = self.fallback_pass(&search, xmax, prev, lo, last_level, None) {

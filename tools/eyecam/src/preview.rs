@@ -22,7 +22,9 @@
 //! Then, after both eyes (at LIDS_AT, in the last page's space version 1 left unused: a reader that doesn't know them
 //! reads the rest as before), each eye's lid lines as the engine found them on the same frame, LID_SIZE bytes each:
 //!   0   f32  the EyeLid sent (NaN while the eye's values aren't valid)
-//!   4   f32  the upper lid's skin line: its first column   8  ...last column   12  its row at the first column
+//!   4   f32  the upper lid's skin line this frame's values were measured from (a widened lid's margin taken for it:
+//!       the usual line moved up to it, live::Out::skin_lift): its first column   8  ...last column
+//!   12  its row at the first column
 //!   16  ...halfway between   20  ...at the last column (the line is the parabola through these three; picture px;
 //!       all NaN without one on this frame)
 //!   24  f32  the lid margin's offset below the skin line (picture px; the line the aperture is measured from)
@@ -75,8 +77,9 @@ pub struct Marks {
     /// The search window: left, top, right, bottom (picture px).
     pub window: [f32; 4],
     pub closed: bool,
-    /// The upper lid's skin line and the lower lid's line, if this frame has one: first and last column, and the row
-    /// at the first, halfway and at the last (picture px).
+    /// The upper lid's skin line (moved up to a widened lid's margin taken for it, live::Out::skin_lift) and the lower
+    /// lid's line, if this frame has one: first and last column, and the row at the first, halfway and at the last
+    /// (picture px).
     pub upper: Option<[f32; 5]>,
     pub lower: Option<[f32; 5]>,
     /// The lid margin's offset below the skin line (picture px; NaN without the upper line).
@@ -85,10 +88,10 @@ pub struct Marks {
     pub eye_lid: f32,
 }
 
-/// A lid line's ends and middle, halved like the picture.
-fn lid_line(c: &LidCurve) -> [f32; 5] {
+/// A lid line's ends and middle, `lift` px higher, halved like the picture.
+fn lid_line(c: &LidCurve, lift: f64) -> [f32; 5] {
     let xm = (c.x0 + c.x1) / 2.0;
-    [c.x0, c.x1, c.coef.at(c.x0), c.coef.at(xm), c.coef.at(c.x1)].map(|v| (v / 2.0) as f32)
+    [c.x0, c.x1, c.coef.at(c.x0) - lift, c.coef.at(xm) - lift, c.coef.at(c.x1) - lift].map(|v| (v / 2.0) as f32)
 }
 
 impl Marks {
@@ -104,8 +107,8 @@ impl Marks {
             closed: o.closed,
             // The lines this frame's values were measured from: none where it has none (pushed against its band's
             // edge, or a lower line the engine replaced with the last one, live::LOWER_DROP_MAX)
-            upper: f.upper_curve.filter(|_| upper).map(|c| lid_line(&c)),
-            lower: f.lower_curve.filter(|_| f.lower_y.is_finite() && !f.lower_edge).map(|c| lid_line(&c)),
+            upper: f.upper_curve.filter(|_| upper).map(|c| lid_line(&c, o.skin_lift)),
+            lower: f.lower_curve.filter(|_| f.lower_y.is_finite() && !f.lower_edge).map(|c| lid_line(&c, 0.0)),
             margin: if upper { ((f.upper_y - f.upper_skin_y) / 2.0) as f32 } else { f32::NAN },
             eye_lid: if o.valid { o.eye_lid as f32 } else { f32::NAN },
         }
@@ -508,6 +511,13 @@ mod tests {
         let mut lost = out_with_lids();
         lost.f.ok_pupil = false;
         assert_eq!(Marks::of(&lost).lower, Some([90.0, 165.0, up2, mid2, low2]));
+        // A widened lid's margin taken for the skin line, 20 px above the usual line: the upper line is drawn there
+        // (10 picture px higher), the margin below it and the lower line as they were
+        let mut wide = out_with_lids();
+        wide.skin_lift = 20.0;
+        let m = Marks::of(&wide);
+        assert_eq!((m.upper, m.margin), (Some([90.0, 165.0, up - 10.0, mid - 10.0, low - 10.0]), 4.0));
+        assert_eq!(m.lower, Some([90.0, 165.0, up2, mid2, low2]));
         drop(w);
     }
 

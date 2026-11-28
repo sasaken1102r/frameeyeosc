@@ -448,6 +448,9 @@ pub struct Out {
     pub confidence: f64,
     /// Normalised features (5-frame causal medians) and the R and pitch used.
     pub skin_up: f64,
+    /// How far (px) above the usual upper lid line (`f.upper_skin_y`) this frame's skin line lay, before the median: a
+    /// widened lid's margin taken for it (WideLine); 0 on the other frames.
+    pub skin_lift: f64,
     pub aperture: f64,
     pub lower: f64,
     pub box_f: f64,
@@ -1786,6 +1789,7 @@ impl EyeEngine {
             pupil_dilation,
             confidence,
             skin_up: skin,
+            skin_lift: if (f.upper_skin_y - skin_y).is_finite() { f.upper_skin_y - skin_y } else { 0.0 },
             aperture: ap,
             lower: lo,
             box_f,

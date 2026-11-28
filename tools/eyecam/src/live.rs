@@ -1578,7 +1578,9 @@ impl EyeEngine {
         let user = params.user.unwrap_or_default();
         let (step_r, gap_r, cal_q) = levels(params);
         let (step_px, gap_px) = (step_r * r, gap_r * r);
-        let open_seen = f.ok_pupil && !closed && skin_px.is_finite();
+        // (the open-eye levels are learnt from neither a partial pupil of the fallback levels: the lids measured around
+        // part of a pupil read the skin line high; its own lids, squint and openness below are measured as usual)
+        let open_seen = f.ok_pupil && !f.diag.fallback_partial && !closed && skin_px.is_finite();
         if open_seen && pitch.is_finite() && sampled {
             self.base.pitch_typ.push(pitch, long_hz);
         }
@@ -1609,8 +1611,8 @@ impl EyeEngine {
 
         let tune = params.tune;
         // Not widened on a partial pupil of the fallback levels (feat::Diag::fallback_partial): the lids measured around
-        // part of a pupil, where no pass found a whole one, read the skin line high (a second tester's look-right
-        // steps: EyeWide over 0.5 on 2% -> 19% of the frames with them; a widened eye shows its pupil whole)
+        // part of a pupil, where no pass found a whole one, read the skin line high (seen as false widening on a
+        // second tester's look-right steps; a widened eye shows its pupil whole)
         let wide = if hold || !ready || gaze_hold || f.diag.fallback_partial {
             0.0
         } else if skin_px.is_finite() && step_px > 0.0 {
@@ -4600,15 +4602,17 @@ mod tests {
         let bits = |e: &EyeEngine| [e.a_open.value, e.r_est.value, e.box_open.value, e.last_pd].map(f64::to_bits);
         assert!(e.last_pd.is_finite() && e.r_est.value.is_finite());
         let mut partial = 0;
+        // (the lid baselines too: the warm-up's frames and levels, the typical pitch)
+        let base = |e: &EyeEngine| (e.base.skin.len(), e.base.seconds.to_bits(), e.base.b.to_bits(), e.base.ap_n.to_bits(), e.base.pitch_typ.len());
         for _ in 0..90 {
-            let (before, values) = (learnt(&e), bits(&e));
+            let (before, values, lids) = (learnt(&e), bits(&e), base(&e));
             let o = run(&mut e, &lidded, 1).remove(0);
             assert!(o.f.ok_pupil && o.f.diag.fallback && !o.closed, "{:?}", o.f.diag);
             if o.f.diag.fallback_partial {
                 partial += 1;
                 // (nor widened: the lids around part of a pupil read the skin line high)
                 assert!(!o.f.gaze_pupil() && o.eye_wide == 0.0 && o.eye_lid <= 0.75, "{} {}", o.eye_wide, o.eye_lid);
-                assert_eq!((learnt(&e), bits(&e)), (before, values));
+                assert_eq!((learnt(&e), bits(&e), base(&e)), (before, values, lids));
             }
         }
         assert!(partial >= 30, "{partial}");

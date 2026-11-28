@@ -577,9 +577,11 @@ impl FrameRate {
 /// on the top of the iris (see feat::WIDE_LINE_FAR), where a normal lid's margin is, and the widen goes unseen; the
 /// margin is found on a part of the widen frames only, so what it measured is held for the frames between: the
 /// margin's own height on the frames that have it, and on the others the usual line moved up by how far above it the
-/// margin was. Only with a level gaze (Valve pitch within PITCH_GATE of the wearer's typical one; looking down gave a
-/// margin on 16 % of the frames, looking up on up to 75 %), while the usual line lies where the iris's top does (not
-/// above `feat::WIDE_LINE_FIRST`.1: a line above that is the margin already, and moving it up again would double the
+/// margin was. A fainter line (`wide_weak_y`) is a margin for a hold that is on already and starts none: it carries a
+/// widen through the frames the firm line is missing on (feat::WIDE_LINE_FAR has the numbers). Only with a level gaze
+/// (Valve pitch within PITCH_GATE of the wearer's typical one; looking down gave a margin on 16 % of the frames,
+/// looking up on up to 75 %), while the usual line lies where the iris's top does (not above
+/// `feat::WIDE_LINE_FIRST`.1: a line above that is the margin already, and moving it up again would double the
 /// widen) and not below the wearer's normal level by more than WIDE_LINE_BELOW (a squint). A look away forgets the
 /// margin.
 #[derive(Clone, Copy, Debug)]
@@ -619,16 +621,18 @@ impl WideLine {
             return first;
         }
         let squint = b_px.is_finite() && f.pupil_cy - first < b_px - WIDE_LINE_BELOW * r;
-        let hit = f.wide_skin_y.is_finite() && !squint;
+        // A weak line (`wide_weak_y`) is a margin for a hold that is on already: it carries a widen, it starts none.
+        let y = if f.wide_skin_y.is_finite() || !self.held { f.wide_skin_y } else { f.wide_weak_y };
+        let hit = y.is_finite() && !squint;
         self.share += (f64::from(hit) - self.share) * a;
         self.quiet = if hit { 0.0 } else { self.quiet + dt };
         if hit {
-            let g = first - f.wide_skin_y;
+            let g = first - y;
             self.gap = if self.gap.is_finite() { self.gap + (g - self.gap) * a } else { g };
         }
         self.held = if self.held { self.share >= WIDE_LINE_OFF } else { self.share >= WIDE_LINE_ON };
         if hit {
-            f.wide_skin_y
+            y
         } else if self.held
             && self.quiet < WIDE_LINE_QUIET_S
             && !squint
@@ -3640,6 +3644,37 @@ mod tests {
         // Before the wearer's typical pitch is known the usual line is all there is (the first second of a session).
         let mut w = WideLine::new();
         assert!((0..90).all(|_| near(w.line(&frame(0.9, 1.3), r, -5.0, f64::NAN, b_px, dt), usual)));
+    }
+
+    #[test]
+    fn a_weak_line_keeps_the_hold_of_the_margin_and_starts_none() {
+        let (r, dt) = (50.0, 1.0 / 90.0);
+        let b_px = 0.9 * r;
+        let firm = Features {
+            ok_pupil: true,
+            pupil_cy: 200.0,
+            upper_skin_y: 200.0 - 0.9 * r,
+            wide_skin_y: 200.0 - 1.3 * r,
+            ..Features::default()
+        };
+        let weak = Features { wide_skin_y: f64::NAN, wide_weak_y: firm.wide_skin_y, ..firm };
+        let none = Features { wide_skin_y: f64::NAN, ..firm };
+        let (usual, margin) = (firm.upper_skin_y, firm.wide_skin_y);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let step = |w: &mut WideLine, f: &Features| w.line(f, r, -5.0, -5.0, b_px, dt);
+        // Weak lines alone, on every third frame for two seconds: no hold, the usual line all along.
+        let mut w = WideLine::new();
+        let out: Vec<f64> = (0..180).map(|i| step(&mut w, if i % 3 == 0 { &weak } else { &none })).collect();
+        assert!(out.iter().all(|&y| near(y, usual)) && !w.held && w.share == 0.0, "{out:?} {w:?}");
+        // Firm lines start the hold; weak ones then keep it, on every third frame for two seconds, with the margin's
+        // height on their frames and the held one between.
+        (0..90).for_each(|i| _ = step(&mut w, if i % 3 == 0 { &firm } else { &none }));
+        assert!(w.held, "{w:?}");
+        let out: Vec<f64> = (0..180).map(|i| step(&mut w, if i % 3 == 0 { &weak } else { &none })).collect();
+        assert!(out.iter().all(|&y| near(y, margin)) && w.held, "{out:?} {w:?}");
+        // Without any line it lapses as before (WIDE_LINE_QUIET_S): 30 frames of none are 0.33 s.
+        (0..30).for_each(|_| _ = step(&mut w, &none));
+        assert!(near(step(&mut w, &none), usual), "{w:?}");
     }
 
     #[test]

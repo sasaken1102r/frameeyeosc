@@ -6,7 +6,7 @@
   - A pupil it sees only partly (a squint, a half-open eye) is taken only when no other search found one, and is used for the eyelids, but not for the gaze, the pupil size or what the eye cameras learn about the open eye, and only near where the pupil last was
   - While the eye reads closed, and once no pupil has been found for 0.3 s, it runs only every 0.1 s
   - A pupil ellipse much larger than the dark blob it came from is no longer taken
-  - In the developer's own replays a held squint went out as a squint rather than closed more often, blinks and closes looked as before, and the gaze recordings gave the same pupil centres for the gaze; it takes a little more processing. Neither of us has seen it on other faces yet
+  - In the developer's own replays a held squint went out as a squint rather than closed more often, blinks and closes looked as before, and the gaze recordings gave the same pupil centres for the gaze; it takes a little more processing. Replays of a second tester with prescription inserts looked about the same, with squints read as closed less often. It hasn't been tried live on other faces yet
 
 ## 0.11.0-beta.2 (2026-11-28)
 

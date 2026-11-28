@@ -502,7 +502,8 @@ std::vector<Card> cards(const UiText& t, const PanelModel& m) {
                                                       : unknown,
                                  look.present && look.changedBlocks == 0});
             const std::string prox = proxText(e);
-            // (%g: a --prox-min given by hand can have a fraction, as 12.5; the default 20 stays "20")
+            // (%g: the worn line can have a fraction: SteamVR's own is 0.8 x the headset's proxfar, 7.2 for 9, and a
+            // --prox-min given by hand can be 12.5; a whole one such as the fallback 20 stays "20")
             const std::string proxMin = std::isfinite(e.proxMin) ? format("%g", e.proxMin) : unknown;
             card.rows.push_back({t.diagRowProx, (prox.empty() ? std::string(t.diagUnreadable) : prox) + " / " + proxMin});
             card.rows.push_back({t.diagRowPupil, e.hasPupil ? format(t.diagEyesFormat, percent(e.pupil[0]).c_str(),

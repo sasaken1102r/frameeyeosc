@@ -148,7 +148,10 @@ impl OffCount {
     /// the eye frames kept coming since the last one (as ProxOff::reading).
     pub fn prox(&mut self, worn: Option<bool>, frames: bool, now: f64) {
         self.prox_worn_seen |= worn == Some(true);
-        if worn.is_some() && self.prox_worn_seen && self.prox_off.reading(worn, frames, now) == Some(WornAgain::Hint) {
+        if worn.is_none() {
+            // (the frames since the last reading still count for the stretch)
+            self.prox_off.frames(frames);
+        } else if self.prox_worn_seen && self.prox_off.reading(worn, frames, now) == Some(WornAgain::Hint) {
             self.worn_again();
         }
     }
@@ -217,6 +220,14 @@ impl ProxOff {
                 self.since = None;
                 None
             }
+        }
+    }
+
+    /// Whether the eye frames kept coming since the last reading, for a reading that couldn't be made (None) but
+    /// shouldn't end the stretch (OffCount).
+    pub fn frames(&mut self, frames: bool) {
+        if let Some(s) = self.since.as_mut() {
+            s.1 &= frames;
         }
     }
 
@@ -1561,6 +1572,18 @@ mod tests {
         }
         o.prox(Some(true), true, 72.0);
         assert_eq!(o.count(), 1);
+        // A pause at a reading that couldn't be made still counts for the stretch
+        for k in 80..92 {
+            o.prox(if k == 85 { None } else { Some(false) }, k != 85, k as f64);
+        }
+        o.prox(Some(true), true, 92.0);
+        assert_eq!(o.count(), 2);
+        // and a reading that couldn't be made doesn't end it (frames coming all along: still not counted)
+        for k in 100..112 {
+            o.prox(if k == 105 { None } else { Some(false) }, true, k as f64);
+        }
+        o.prox(Some(true), true, 112.0);
+        assert_eq!(o.count(), 2);
     }
 
     #[test]

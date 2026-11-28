@@ -56,7 +56,10 @@ const WORN_FOR: f64 = 1.0;
 // 2.4 s after the last reading above, in a reporter's logs), and the frames check (livesvc::ProxOff) is left for
 // readings that flick around it. The fixed 20 used before sat among the readings of a worn headset: a reporter's
 // (prox_far 9, cut 7.2) read a median of 17.5 asleep in it overnight and 31 to 35 awake, and off the head 1.0 to
-// 1.12 on a desk, 4.5 to 7.2 for a few seconds right after a take-off; the developer's Frame logs proxfar 14 (11.2).
+// 1.12 on a desk, 4.5 to 7.2 for a few seconds right after a take-off. The developer's Frame logs proxfar 14 (11.2):
+// its eyecam journal (2026-11-22..28, at the old 20; readings more than 2.5 s after SteamVR's last "HMD on" / "HMD
+// off" in ~/.local/share/Steam/logs/eyetracking*.txt) read 9 to 10.7 while SteamVR said off and 11.9 to 12.4 (or
+// above 22) while it said on, but for two short dips: SteamVR's line lies between, as 11.2 does, and not at 20.
 // The share is 0.65 with SteamVR's steamvr.proxThresholdMode 1 (default 0), which this doesn't read: then SteamVR's
 // cut is lower and the frames check covers the dips in between. PROX_MIN_FALLBACK (the old fixed value) when no log
 // says, or when the cut would be above it (never stricter than before; no such unit seen).
@@ -202,7 +205,7 @@ const USAGE: &str = "usage: eyecam-rec [options]
                      for the ring once, print it all and exit (writes nothing; runs beside a running --serve)
   --wait-lock N      seconds to wait for eye frames each time they are searched for (default 300)
   --prox-min V       proximity reading above which the headset counts as worn (default SteamVR's: 0.8 x the
-                     proxfar in SteamVR's vrserver log, 11.2 with proxfar 14; 20 when no log says)
+                     proxfar in SteamVR's vrserver log, 7.2 with proxfar 9; 20 when no log says)
   --allow-one-eye    record even if only one camera is streaming
   --full-width       keep the 512-byte rows (padding included) instead of 400-pixel rows
   --no-beep          log cues without playing them
@@ -2226,8 +2229,12 @@ impl Buffers {
     /// Note which blocks changed (whether or not the headset is worn: the search looks either way), and fail if the
     /// tracker exited or the buffers went stale: worn for STALE_AFTER without any change. Worn means the proximity
     /// reading `prox_worn` says so, or Valve's eye tracker delivered a new tracked sample since the last call (its
-    /// cameras are running, so live buffers would be changing). Neither on a desk, so stale never starts a re-grab
-    /// there; an unknown proximity without Valve samples never counts as stale. Called about once a second.
+    /// cameras are running, so live buffers would be changing). With --prox-min at SteamVR's own line (the default)
+    /// a headset left on a desk that reads above it (the developer's read 15.2 on 2026-10-24, its line 11.2) counts
+    /// as worn, but then SteamVR counts it worn too and runs the cameras, so the buffers change; only a SteamVR that
+    /// keeps its cameras off while the reading is above its line would start a re-grab every STALE_AFTER (none in 14
+    /// days of the developer's journal, at 20). An unknown proximity without Valve samples never counts as stale.
+    /// Called about once a second.
     fn watch(&mut self, prox_worn: Option<bool>) -> std::result::Result<(), Abort> {
         if let Some(a) = self.tracker.ended() {
             return Err(a);

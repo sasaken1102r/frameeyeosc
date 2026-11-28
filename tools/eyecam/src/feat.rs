@@ -156,6 +156,17 @@ const OUTLINE_ON_RIM_PX: f64 = 1.5;
 /// (1.35 / 1.26): a widen step of 0.52 / 0.51.
 const ABOVE_PUPIL_PX: f64 = 2.0;
 const ABOVE_PUPIL_B: f64 = 1.2;
+/// A line whose inliers span no more than ABOVE_PUPIL_NARROW of the pupil's long axis (2 a) is searched for again in
+/// the same way, at any height: it is the pupil's blurred top edge over the pupil's own columns, not a lid. A wearer's
+/// right eye held wide open (a free recording of 2026-11-28, iris radius 53 px, pupil 48 x 38 px) had its first line
+/// 1.3 to 2.1 b above the pupil's centre (median 1.6, 0.57 R) on 111 of the 1290 widen frames away from blinks, the
+/// inliers' span 1.06 of the long axis at the median (on the iris's top 1.96, on the raised lid 2.23): the skin line
+/// dropped by more than 0.15 R from its 0.4 s median on 30 of the recording's frames away from blinks, and EyeLid was
+/// under 0.7 on 36 of the widen frames. With the second search, 5 and 14. Over 16 recordings of that wearer the span
+/// is under 1.29 on 0.1% of the frames with the pupil whole, and the skin line changes on 261 of 294429 frames (204 of
+/// them up, 126 in widen steps): the dark scene's widen steps read wider (wide 0.41 -> 0.44 at 90 fps, 0.54 -> 0.65
+/// resampled to 15), and a look-left step already read as squinting on 92% of its frames on 96%.
+const ABOVE_PUPIL_NARROW: f64 = 1.25;
 /// The calibration's second, higher search band for a widened upper lid (`Extractor::upper_high`): rows from
 /// cy - HIGH_BAND.0 r to cy - HIGH_BAND.1 r (the usual band is cy - 2.1 r .. cy + 0.45 r). See live::widen_fit.
 pub const HIGH_BAND: (f64, f64) = (3.2, 1.6);
@@ -1516,7 +1527,8 @@ impl Extractor {
         }
         let [mut upper, lower] = out;
         let h = p.half_height();
-        if whole && let Some(low) = upper.filter(|u| !u.on_edge() && u.y_at > cy - ABOVE_PUPIL_B * h) {
+        let narrow = |u: &Lid| u.frac * (u.cols.1 - u.cols.0 + 1.0) <= ABOVE_PUPIL_NARROW * 2.0 * p.a;
+        if whole && let Some(low) = upper.filter(|u| !u.on_edge() && (u.y_at > cy - ABOVE_PUPIL_B * h || narrow(u))) {
             let band = (pint((cy - 2.1 * r).max(4.0)), pint(cy - h - ABOVE_PUPIL_PX));
             if let Some(u) = self.lid_line(p, (xa, xb), band, gy_ok, true).filter(|u| !u.on_edge() && u.frac >= low.frac) {
                 upper = Some(u);

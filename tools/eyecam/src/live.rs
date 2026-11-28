@@ -1608,7 +1608,10 @@ impl EyeEngine {
         let (b_px, ap_n_px) = self.base.levels();
 
         let tune = params.tune;
-        let wide = if hold || !ready || gaze_hold {
+        // Not widened on a partial pupil of the fallback levels (feat::Diag::fallback_partial): the lids measured around
+        // part of a pupil, where no pass found a whole one, read the skin line high (a second tester's look-right
+        // steps: EyeWide over 0.5 on 2% -> 19% of the frames with them; a widened eye shows its pupil whole)
+        let wide = if hold || !ready || gaze_hold || f.diag.fallback_partial {
             0.0
         } else if skin_px.is_finite() && step_px > 0.0 {
             clamp01((skin_px - (b_px + tune.wide_start * step_px)) / (tune.wide_width * step_px))
@@ -4603,7 +4606,8 @@ mod tests {
             assert!(o.f.ok_pupil && o.f.diag.fallback && !o.closed, "{:?}", o.f.diag);
             if o.f.diag.fallback_partial {
                 partial += 1;
-                assert!(!o.f.gaze_pupil());
+                // (nor widened: the lids around part of a pupil read the skin line high)
+                assert!(!o.f.gaze_pupil() && o.eye_wide == 0.0 && o.eye_lid <= 0.75, "{} {}", o.eye_wide, o.eye_lid);
                 assert_eq!((learnt(&e), bits(&e)), (before, values));
             }
         }

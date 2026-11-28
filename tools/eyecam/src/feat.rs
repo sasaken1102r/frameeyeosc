@@ -137,8 +137,13 @@ const UPPER_WHOLE_VIS: f64 = 0.75;
 /// temporal side loses its sideways rays (the step to the iris under the ray step) and keeps its top ones. Without it,
 /// such a pupil's upper line was kept under its centre and not searched for again above it, and the open eye read
 /// squinted (the idea and its first numbers from the proposer's own recordings: a dark-scene contrib recording's
-/// right eye read squinted on most normal frames). 20 and 45 degrees gave the same there.
+/// right eye read squinted on most normal frames). 20 and 45 degrees gave the same there. A top ray can still end on
+/// the lid's own edge, though (a crossing between 0.5 and 1.9 of the blob's radius, the skin over a lowered lid), so a
+/// partial pupil of the fallback levels (`Diag::fallback_partial`: a squint or a half-open eye) does not use it, and
+/// it counts only with at least UPPER_RAYS_MIN of those rays measured (a pupil cut by the window's left edge has some
+/// skipped).
 const UPPER_RAYS_DEG: f64 = 30.0;
+const UPPER_RAYS_MIN: usize = 6;
 /// The pupil's outline for the eye-camera gaze (the live file's shape part, `Pupil::outline`): a ray whose own outer
 /// band is darker than the rays' usual level less OUTLINE_FLOOR of their step from the pupil, though light enough to
 /// give an edge against it (a part of the pupil lighter than its core, as next to glints on its rim, where the 9x9
@@ -434,7 +439,7 @@ pub struct Pupil {
     pub ell: Ellipse,
     pub inner: f64,
     pub vis: f64,
-    /// The share of the rays within UPPER_RAYS_DEG of straight up that found the edge.
+    /// The share of the rays within UPPER_RAYS_DEG of straight up that found the edge (NaN under UPPER_RAYS_MIN of them).
     pub top_vis: f64,
     /// The outline for the eye-camera gaze (OUTLINE_FLOOR): the ellipse and the share of rays that found its edge;
     /// None when it could not be fitted.
@@ -1056,7 +1061,7 @@ impl Extractor {
         f.iris_r = r;
         f.iris_n = n;
         let rn = r_ref.unwrap_or(if r.is_finite() { r } else { 2.0 * p.a });
-        let whole = p.vis >= UPPER_WHOLE_VIS || p.top_vis >= UPPER_WHOLE_VIS;
+        let whole = p.vis >= UPPER_WHOLE_VIS || (!f.diag.fallback_partial && p.top_vis >= UPPER_WHOLE_VIS);
         let (upper, lower, margin) = self.lids(&p, rn, xmax, whole);
         let no_line = |u: &Lid| u.on_edge() || (whole && u.y_at > p.cy);
         f.upper_edge = upper.is_some_and(|u| no_line(&u));
@@ -1487,7 +1492,8 @@ impl Extractor {
                     (o, (plain + on_rim) as f64 / NRAY as f64)
                 })
         };
-        let top_vis = if top_n == 0 { 0.0 } else { top_ok as f64 / top_n as f64 };
+        // (NaN, never whole, with too few of them measured: UPPER_RAYS_MIN)
+        let top_vis = if top_n < UPPER_RAYS_MIN { f64::NAN } else { top_ok as f64 / top_n as f64 };
         let pupil = Pupil { cx: e.cx, cy: e.cy, a, b, ell: e, inner, vis, top_vis, outline };
         Some((pupil, left_ok as f64 / left_n as f64))
     }
@@ -2861,6 +2867,19 @@ mod tests {
         // The same shading above the pupil (small y) takes the top rays.
         let p = eye(&|_, dy| dy < -18.0);
         assert!(p.top_vis < UPPER_WHOLE_VIS, "{p:?}");
+        // Only a few of the top rays measured (the columns left of x 252 are not this frame's, as for a blob the
+        // window's left edge cuts): no share at all, and so never whole by it
+        let mut ex = Extractor { opf: vec![150; W * H], opf_x0: 0, ..Extractor::default() };
+        for y in 0..H {
+            for x in 0..W {
+                let (dx, dy) = ((x as f64 - 250.0), (y as f64 - 200.0));
+                let d = dx.hypot(dy);
+                ex.opf[y * W + x] = if d < 20.0 { 24 } else if d < 45.0 { if dx < -18.0 { 35 } else { 90 } } else { 150 };
+            }
+        }
+        ex.opf_x0 = 252;
+        let (p, _) = ex.refine_pupil((250.0, 200.0), 20.0, 347.0).expect("the right half's rays");
+        assert!(p.top_vis.is_nan(), "{p:?}");
     }
 
     #[test]

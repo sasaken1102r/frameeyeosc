@@ -154,6 +154,22 @@ const EXT_VALVE_OPEN: f64 = 0.6;
 /// issue 52's pupils in its bright steps were 0.66 / 0.68 x (left / right, medians) the normal steps' and refused at
 /// EXT_SIZE's 0.6 in 15% / 41% of those frames.
 const DIM_SIZE_MIN: f64 = 0.45;
+/// The fallback search (feat::Search::fallback) runs on every frame only while the eye does not read closed and a
+/// pupil was found within FALLBACK_IDLE_S; otherwise (a closed eye, a held squint, a long look toward the temple where
+/// nothing gives a pupil) only every FALLBACK_PROBE_S, until a pupil is found again. Its blob levels and fits cost about
+/// as much as the usual search's on a frame where none of them finds one: on the developer's recordings frames without
+/// a pupil took 30-40% longer with it run on every frame (2026-11-28). Not at all after a closed frame was tried
+/// first: a squint read closed then stayed closed until the usual levels found the pupil again (the 2026-10-17 squint
+/// step's left eye closed on 25% of its frames, against 16% before the fallback and 13% with it run on every frame).
+const FALLBACK_IDLE_S: f64 = 0.3;
+const FALLBACK_PROBE_S: f64 = 0.1;
+/// A partial pupil of the fallback levels (feat::Diag::fallback_partial) is only taken within this many px of the last
+/// pupil that was not one (none before the first: feat::Search::partial_near). In a squint, a half-open eye or a lid
+/// over part of the pupil it lies where the pupil was (the developer's 2026-11-18 and 11-19 recordings: 99% of 3233
+/// such fits within 37 px, one beyond 40), while in the 2026-10-17 widen recording 12-13% of them lay 40-118 px away,
+/// on a dark lash line above the eye after a close, and the lids and the iris box measured around them read the open
+/// eye after them as closed (look_down, left eye: closed on 21% -> 30% of the frames).
+const FALLBACK_PARTIAL_NEAR_PX: f64 = 40.0;
 /// The largest iris radius, in semi-axes of the open pupil, the iris fit is trusted with (`EyeEngine::iris_first`).
 /// The developer's 10 recorded calibrations: at most 3.3 (median 2.2); issue 38's wear calibration, the left eye 3.0 and
 /// the right eye 5.4 (R 88 px with a pupil 1.2 x the left one's).
@@ -358,6 +374,10 @@ pub struct Tune {
     pub edge_hold: bool,
     /// Look for a pupil the window's left edge cuts past it (see EXT_MAX_PX).
     pub ext_search: bool,
+    /// The fallback search at lower blob levels (feat::Search::fallback) ...
+    pub fallback: bool,
+    /// ... left out while the eye reads closed and on most frames of a long stretch without a pupil (FALLBACK_IDLE_S).
+    pub fallback_gate: bool,
     /// The eyelid veto (`veto`): the CNN may cancel a low EyeLid it is sure is an open eye (settings.json `lid_veto`,
     /// off by default: trained on one wearer's recordings only).
     pub lid_veto: bool,
@@ -381,6 +401,8 @@ impl Default for Tune {
             gaze_drop: true,
             edge_hold: true,
             ext_search: true,
+            fallback: true,
+            fallback_gate: true,
             lid_veto: false,
             small_pupil: true,
             lower_lid: false,
@@ -784,6 +806,8 @@ pub struct EyeEngine {
     ex: Extractor,
     prev: Option<(f64, f64)>,
     prev_p: Option<Pupil>,
+    /// The centre of the last pupil taken that was not a partial one of the fallback levels (FALLBACK_PARTIAL_NEAR_PX).
+    trusted_c: Option<(f64, f64)>,
     frame_no: u64,
     rate: FrameRate,
     /// The lens edge's mean image: summed column means, how many frames, and the last one's number.
@@ -1040,6 +1064,7 @@ impl Default for EyeEngine {
             ex: Extractor::default(),
             prev: None,
             prev_p: None,
+            trusted_c: None,
             frame_no: 0,
             rate: FrameRate::default(),
             cm_sum: vec![0.0; vision::W],
@@ -1144,6 +1169,7 @@ impl EyeEngine {
     pub fn reset_tracking(&mut self) {
         self.prev = None;
         self.prev_p = None;
+        self.trusted_c = None;
         self.prev_dim = false;
         self.nopupil = 0;
         self.last_lower = f64::NAN;
@@ -1283,6 +1309,13 @@ impl EyeEngine {
                 ..ext
             },
         });
+        // The fallback search: on every frame while the eye does not read closed and a pupil was found within
+        // FALLBACK_IDLE_S, otherwise every FALLBACK_PROBE_S
+        let every = self.since_closed > 0 && self.nopupil < frames_in(FALLBACK_IDLE_S, fps, 2);
+        let probe = self.nopupil.is_multiple_of(frames_in(FALLBACK_PROBE_S, fps, 1));
+        self.ex.search.fallback = params.tune.fallback && (!params.tune.fallback_gate || every || probe);
+        let (cx, cy) = self.trusted_c.unwrap_or((f64::NAN, f64::NAN));
+        self.ex.search.partial_near = Some((cx, cy, FALLBACK_PARTIAL_NEAR_PX));
         self.ex.levels = self.levels;
         // An iris radius over IRIS_PUPIL_MAX x the open pupil's semi-axis is no limbus: for the rest of the wear the iris
         // fit takes the first rise out of the iris, and the radius is learnt again from its fits. So is the open eye's iris
@@ -1324,8 +1357,10 @@ impl EyeEngine {
         let unanchored = no_prior || f.diag.retried;
         // No flatter than the open pupil: a dark lash line on a closing eye is long and flat, while a pupil turned toward
         // the camera grows rounder as it grows larger (so not the two-sided check of `roundness_ok`).
+        // (not a partial pupil of the fallback levels: what the open eye is like is not learnt from them, as below)
         let grown = p.filter(|pp| {
             unanchored
+                && !f.diag.fallback_partial
                 && !box_bright
                 && self.a_open.len() >= 30
                 && pp.a / self.a_open.value > PUPIL_MAX_GROW
@@ -1399,8 +1434,20 @@ impl EyeEngine {
             self.prev_dim = f.diag.dim;
             self.prev = Some((pp.cx, pp.cy));
             self.prev_p = Some(pp);
+            if !f.diag.fallback_partial {
+                self.trusted_c = Some((pp.cx, pp.cy));
+            }
             self.prev_p_t = t;
-            if !box_bright && sampled {
+            // Not from a partial pupil of the fallback levels (feat::Diag::fallback_partial, under WHOLE_PUPIL_VIS of
+            // its rays): those are taken where the usual levels see nothing, in a squint or a half-open eye, and come
+            // out smaller (the part the lids leave). On the developer's 2026-11-19 wear test a 60 s held squint taught
+            // the left eye's open pupil 13.7 px against 20.3 and its iris radius 37.9 against 45.6 when every fallback
+            // pupil counted, and the size checks of the extended, dim-side and fallback searches (0.6-1.3 x the open
+            // pupil) then expect that smaller pupil. Nor the iris radius and the open box levels below. A whole one
+            // counts as the usual levels' do: where their pupil is partial on most frames, as the 2026-10-17 right eye
+            // in its normal steps, the open eye's levels would otherwise be learnt from too few frames (a close step
+            // missed for want of 30 box samples).
+            if !box_bright && sampled && !f.diag.fallback_partial {
                 self.a_open.push(pp.a, long_hz);
                 self.inner_open.push(pp.inner, long_hz);
                 if pp.vis >= PUPIL_MIN_VIS {
@@ -1415,7 +1462,15 @@ impl EyeEngine {
         // Nor from the dim-side search: on a frame where the usual passes found nothing, its pupil can come out smaller
         // than the pupil (a dark core of it at the dim side's lower thresholds), and the iris fit from it with it (the
         // developer's 2026-10-09 18:16 user calibration: a box learnt 10 levels darker, and a 0.2 s close missed).
-        if f.ok_pupil && !f.diag.extended && !f.diag.dim && f.iris_r.is_finite() && f.iris_n >= 4 && sampled {
+        // Nor from a partial pupil of the fallback levels (above).
+        if f.ok_pupil
+            && !f.diag.extended
+            && !f.diag.dim
+            && !f.diag.fallback_partial
+            && f.iris_r.is_finite()
+            && f.iris_n >= 4
+            && sampled
+        {
             self.r_est.push(f.iris_r, long_hz);
         }
         if !self.t_first.is_finite() {
@@ -1451,7 +1506,9 @@ impl EyeEngine {
         // still opening after a blink (300 ms). Otherwise the last good value is kept.
         let roundness_ok = self.ba_open.len() < 30 || (f.pupil_b / f.pupil_a - self.ba_open.value).abs() <= PUPIL_MAX_BA_DEV;
         let settled = self.since_closed > frames_in(PUPIL_SETTLE_S, fps, 1);
-        let pupil_whole = f.ok_pupil && f.pupil_vis >= PUPIL_MIN_VIS && roundness_ok && settled;
+        // Not a partial pupil of the fallback levels (feat::WHOLE_PUPIL_VIS): kept for the lids and the box only.
+        let pupil_whole =
+            f.ok_pupil && !f.diag.fallback_partial && f.pupil_vis >= PUPIL_MIN_VIS && roundness_ok && settled;
         let pd = self.pd.push(if pupil_whole { 2.0 * f.pupil_a / r } else { f64::NAN }, med_n);
         self.nopupil = if f.ok_pupil { 0 } else { self.nopupil + 1 };
         if self.nopupil >= frames_in(PRIOR_RESET_S, fps, 2) && self.prev.is_some() {
@@ -1459,7 +1516,7 @@ impl EyeEngine {
             self.prev = None;
             f.diag.prior_reset = true;
         }
-        if f.ok_pupil && sampled {
+        if f.ok_pupil && sampled && !f.diag.fallback_partial {
             if self.prev_dim {
                 self.box_open_dim.push(box_f, long_hz);
             } else {
@@ -1621,7 +1678,14 @@ impl EyeEngine {
         // frameeyeosc's CAMERA_PUPIL_SEEN_WARMUP / CAMERA_WARMUP_CAP (src/main.rs) count an eye as open by its pupil
         // from these values (0.3 above, the eyelid quarters, the halving): change them together.
         let lids = f.upper_skin_y.is_finite() as u8 as f64 * 0.25 + f.lower_y.is_finite() as u8 as f64 * 0.25;
-        let seen = if f.ok_pupil { 0.5 * f.pupil_vis } else if closed { 0.5 } else { 0.0 };
+        // (a partial pupil of the fallback levels does not count: it is no pupil for the gaze, `Out::gaze_pupil`)
+        let seen = if f.ok_pupil && !f.diag.fallback_partial {
+            0.5 * f.pupil_vis
+        } else if closed {
+            0.5
+        } else {
+            0.0
+        };
         let confidence = clamp01((seen + lids) * cal_q * if r_ready { 1.0 } else { 0.5 });
         // The lower-lid trial (`LowerLid`): only with its switch on, and without the switch nothing of it is kept.
         let (lower_raise, lower_lid, lower_ridge, lower_line) = if params.tune.lower_lid {
@@ -4438,6 +4502,133 @@ mod tests {
             }
         }
         img
+    }
+
+    /// A pupil (24, radius `pr`, a darker core of radius 11 at 16) at (`px`, 200), its iris (to 2.25 `pr`) of grey
+    /// `iris(phi, d)` (`phi` degrees from the x axis toward small x, `d` the distance in pupil radii), skin (150)
+    /// around and the lens-edge band (feat's test `eye`).
+    fn cored_frame(px: f64, pr: f64, iris: impl Fn(f64, f64) -> u8) -> Vec<u8> {
+        let mut img = vec![150u8; vision::W * vision::H];
+        for y in 0..vision::H {
+            for x in 0..vision::W {
+                let v = &mut img[y * vision::W + x];
+                let (dx, dy) = (x as f64 - px, y as f64 - 200.0);
+                let d = dx.hypot(dy);
+                if d < 2.25 * pr {
+                    *v = iris(dy.abs().atan2(-dx).to_degrees(), d / pr);
+                }
+                if d < pr {
+                    *v = if d < 11.0 { 16 } else { 24 };
+                }
+                if x >= 350 {
+                    *v = 4;
+                }
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn partial_pupils_of_the_fallback_levels_do_not_teach_the_open_eye() {
+        let p = Params::default();
+        let mut t = 0.0;
+        let mut run = |e: &mut EyeEngine, img: &[u8], n: usize| -> Vec<Out> {
+            (0..n)
+                .map(|_| {
+                    t += 1.0 / FPS;
+                    e.process(img, f64::NAN, t, &p)
+                })
+                .collect()
+        };
+        let learnt = |e: &EyeEngine| (e.a_open.len(), e.inner_open.len(), e.ba_open.len(), e.r_est.len(), e.box_open.len());
+        // A whole pupil of the fallback levels (the temporal iris 11 over the pupil: feat's core_eye) teaches the open
+        // eye as the usual levels' do
+        let mut e = EyeEngine::default();
+        let usual = cored_frame(250.0, 30.0, |phi, _| if phi < 90.0 { 60 } else { 90 });
+        let shaded = cored_frame(250.0, 30.0, |phi, _| if phi < 90.0 { 35 } else { 90 });
+        assert!(run(&mut e, &usual, 180).iter().all(|o| o.f.ok_pupil && !o.f.diag.fallback));
+        let before = learnt(&e);
+        assert!(before.0 >= 30 && before.3 >= 10 && before.4 >= 30, "{before:?}");
+        let outs = run(&mut e, &shaded, 90);
+        let whole = |o: &Out| o.f.ok_pupil && o.f.diag.fallback && !o.f.diag.fallback_partial && o.f.gaze_pupil();
+        assert!(outs.iter().all(whole), "{:?}", outs[0].f.diag);
+        let after = learnt(&e);
+        assert!(after.0 > before.0 && after.3 > before.3 && after.4 > before.4, "{before:?} {after:?}");
+        // A partial one (feat's sparse wedge: the fallback's best reaches 49 of 64 rays) is kept for the lids and the
+        // box, but the open eye's pupil, iris and box levels are not learnt from it, and it is no pupil for the gaze or
+        // the pupil's size
+        let mut e = EyeEngine::default();
+        let round = cored_frame(270.0, 36.0, |_, _| 90);
+        let wedge = cored_frame(270.0, 36.0, |phi, d| {
+            if phi < 40.0 { if d < 1.36 { 60 } else { 31 } } else if phi < 110.0 { 35 } else { 90 }
+        });
+        assert!(run(&mut e, &round, 180).iter().all(|o| o.f.ok_pupil && !o.f.diag.fallback));
+        // (frame by frame: now and then the fallback's best on this picture is whole, and then counts)
+        let bits = |e: &EyeEngine| [e.a_open.value, e.r_est.value, e.box_open.value, e.last_pd].map(f64::to_bits);
+        assert!(e.last_pd.is_finite() && e.r_est.value.is_finite());
+        let mut partial = 0;
+        for _ in 0..90 {
+            let (before, values) = (learnt(&e), bits(&e));
+            let o = run(&mut e, &wedge, 1).remove(0);
+            assert!(o.f.ok_pupil && o.f.diag.fallback && !o.closed, "{:?}", o.f.diag);
+            if o.f.diag.fallback_partial {
+                partial += 1;
+                assert!(!o.f.gaze_pupil());
+                assert_eq!((learnt(&e), bits(&e)), (before, values));
+            }
+        }
+        assert!(partial >= 30, "{partial}");
+    }
+
+    #[test]
+    fn the_fallback_probes_a_closed_eye_and_a_long_stretch_without_a_pupil() {
+        let p = Params::default();
+        let mut e = EyeEngine::default();
+        let (open, closed, lost) = (lid_frame(Some((250.0, 200.0)), true), lid_frame(None, false), lid_frame(None, true));
+        let mut t = 0.0;
+        for _ in 0..180 {
+            t += 1.0 / FPS;
+            assert!(e.process(&open, f64::NAN, t, &p).f.ok_pupil);
+        }
+        let (idle, probe) = (frames_in(FALLBACK_IDLE_S, FPS, 2), frames_in(FALLBACK_PROBE_S, FPS, 1));
+        assert_eq!((idle, probe), (27, 9));
+        // Closing: every frame until the eye reads closed, then only every FALLBACK_PROBE_S
+        let (mut last_closed, mut closed_frames, mut tried_after_closed, mut after_closed) = (false, 0, 0, 0);
+        for k in 0..90 {
+            t += 1.0 / FPS;
+            let o = e.process(&closed, f64::NAN, t, &p);
+            assert!(!o.f.ok_pupil);
+            if k == 0 {
+                assert!(o.f.diag.fallback_tried && !o.closed, "{:?}", o.f.diag);
+            }
+            if last_closed {
+                after_closed += 1;
+                tried_after_closed += o.f.diag.fallback_tried as u32;
+            }
+            closed_frames += o.closed as u32;
+            last_closed = o.closed;
+        }
+        assert!(closed_frames > 80, "{closed_frames}");
+        let probes = after_closed / probe - 1..=after_closed / probe + 1;
+        assert!(probes.contains(&tried_after_closed), "{tried_after_closed} of {after_closed}");
+        // Without a pupil and not read closed (the state set by hand): every frame for FALLBACK_IDLE_S, then every
+        // FALLBACK_PROBE_S only
+        let mut tried = |e: &mut EyeEngine, nopupil: u32, since_closed: u32, tune: Tune| {
+            e.nopupil = nopupil;
+            e.since_closed = since_closed;
+            t += 1.0 / FPS;
+            e.process(&lost, f64::NAN, t, &Params { tune, ..p }).f.diag.fallback_tried
+        };
+        let tune = Tune::default();
+        assert!(tried(&mut e, 1, 100, tune));
+        assert!(tried(&mut e, idle - 1, 100, tune));
+        assert!(!tried(&mut e, idle + 1, 100, tune));
+        assert!(tried(&mut e, 4 * probe, 100, tune));
+        assert!(!tried(&mut e, 1, 0, tune), "after a closed frame");
+        assert!(tried(&mut e, probe, 0, tune), "a probe of a closed eye");
+        // Without the gate (--fallback-always) on every such frame, and never with the fallback off (--no-fallback)
+        assert!(tried(&mut e, idle + 1, 0, Tune { fallback_gate: false, ..tune }));
+        assert!(!tried(&mut e, probe, 100, Tune { fallback: false, ..tune }));
     }
 
     #[test]

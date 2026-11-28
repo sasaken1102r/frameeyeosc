@@ -152,6 +152,8 @@ const USAGE: &str = "usage: eyecam-rec [options]
   --no-gaze-drop     with --replay: no EyeWide hold after a downward glance (evaluation)
   --no-edge-hold     with --replay: a pupil lost at the window's (temporal) edge may count as closed (the old rule; evaluation)
   --no-ext-search    with --replay: no pupil search past the window's (temporal) edge (the old rule; evaluation)
+  --no-fallback      with --replay: no second pupil search at lower blob levels (the old rule; evaluation)
+  --fallback-always  with --replay: that search on every frame it may help, also while the eye reads closed (evaluation)
   --lid-veto         with --replay: the eyelid veto on (as settings.json's lid_veto true; off by default, as live)
   --no-lid-veto      with --replay: no eyelid veto (the default; kept for older evaluation scripts)
   --small-pupil      with --replay: a pupil shrunk in bright light kept from reading closed (the default, as live)
@@ -264,6 +266,8 @@ fn parse_args() -> Result<Args> {
             "--no-gaze-drop" => args.tune.gaze_drop = false,
             "--no-edge-hold" => args.tune.edge_hold = false,
             "--no-ext-search" => args.tune.ext_search = false,
+            "--no-fallback" => args.tune.fallback = false,
+            "--fallback-always" => args.tune.fallback_gate = false,
             "--lid-veto" => args.tune.lid_veto = true,
             "--no-lid-veto" => args.tune.lid_veto = false,
             "--small-pupil" => args.tune.small_pupil = true,

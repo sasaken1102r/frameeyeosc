@@ -891,7 +891,8 @@ impl Worker {
                 t.want_template();
             }
         }
-        let pupil = (o.f.ok_pupil && o.f.pupil_cx.is_finite()).then_some([o.f.pupil_cx as f32, o.f.pupil_cy as f32]);
+        // (not a partial pupil of the fallback levels: feat::Features::gaze_pupil)
+        let pupil = (o.f.gaze_pupil() && o.f.pupil_cx.is_finite()).then_some([o.f.pupil_cx as f32, o.f.pupil_cy as f32]);
         let tracking = glints_on(&self.shared);
         let slip = if tracking {
             let started = Instant::now();

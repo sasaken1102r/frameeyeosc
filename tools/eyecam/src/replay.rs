@@ -422,7 +422,7 @@ impl DropPupil {
 pub const LIVE_HEADER: &str = "eye,eye_index,t_cam,label,step,ok_pupil,skin_up,aperture,lower,pupil_ratio,box_f,r,pitch,v_open,\
 closed,eye_wide,eye_squint,eye_lid,pupil_mm,pupil_dilation,confidence,valid,wear_cal,b_n,b_w,pupil_vis,upper_frac,lower_frac,ready,edge_held,pupil_cx,pupil_cy,pupil_a,pupil_b,x_min,search_x_min,ext,veto_p,vetoed,\
 box_ratio,box_rule_ratio,gated,small_kept,dropped,\
-glints,slip_x,slip_y,slip_tracked,slip_matches,slip_since,template_id,pupil_angle,outline_a,outline_b,outline_angle,outline_vis";
+glints,slip_x,slip_y,slip_tracked,slip_matches,slip_since,template_id,pupil_angle,outline_a,outline_b,outline_angle,outline_vis,gaze_pupil";
 
 /// The columns `write_live` adds with `Tune::lower_lid` on (the lower-lid trial): the lower and upper lid lines and the
 /// pupil centre they were searched from (px), whether the lower line found was left out (the last one used instead),
@@ -551,7 +551,8 @@ pub fn write_live(s: &Session, out: &Path, opts: &LiveOpts) -> Result<f64, Strin
             let o = engines[e].process_open(&img, pitch, v_open, t, &params[e]);
             busy += t0.elapsed();
             let t1 = std::time::Instant::now();
-            let pupil = (o.f.ok_pupil && o.f.pupil_cx.is_finite()).then_some([o.f.pupil_cx as f32, o.f.pupil_cy as f32]);
+            // (as live: not a partial pupil of the fallback levels, feat::Features::gaze_pupil)
+            let pupil = (o.f.gaze_pupil() && o.f.pupil_cx.is_finite()).then_some([o.f.pupil_cx as f32, o.f.pupil_cy as f32]);
             match pupil {
                 Some(p) => {
                     let (open, open_x0) = engines[e].opening();
@@ -627,8 +628,10 @@ pub fn write_live(s: &Session, out: &Path, opts: &LiveOpts) -> Result<f64, Strin
                 f(o.x_min),
                 f(o.search_x_min),
                 // 1: the pupil came from the extended search; 2: it found one the engine dropped; 3: the pupil came
-                // from the dim-side search; 4: that search found one its check refused or the engine dropped. The
-                // dim-side search runs last, so 4 wins over 2 when both searches found something and none was taken.
+                // from the dim-side search; 4: that search found one its check refused or the engine dropped; 5: the
+                // pupil came from the fallback levels (whole), 6: from them but partial (feat::WHOLE_PUPIL_VIS; kept
+                // for the lids and the box, not for the gaze or the pupil's size). The dim-side search runs last, so 4
+                // wins over 2 when both searches found something and none was taken.
                 (if o.f.diag.extended && o.f.ok_pupil {
                     1
                 } else if o.f.diag.dim && o.f.ok_pupil {
@@ -637,6 +640,8 @@ pub fn write_live(s: &Session, out: &Path, opts: &LiveOpts) -> Result<f64, Strin
                     4
                 } else if o.f.diag.extended || o.f.diag.ext_refused {
                     2
+                } else if o.f.diag.fallback && o.f.ok_pupil {
+                    if o.f.diag.fallback_partial { 6 } else { 5 }
                 } else {
                     0
                 })
@@ -663,6 +668,9 @@ pub fn write_live(s: &Session, out: &Path, opts: &LiveOpts) -> Result<f64, Strin
                 f(if o.f.ok_pupil { o.f.outline_b } else { f64::NAN }),
                 f(if o.f.ok_pupil { o.f.outline_angle_deg.rem_euclid(180.0) } else { f64::NAN }),
                 f(if o.f.ok_pupil { o.f.outline_vis } else { f64::NAN }),
+                // Whether live hands this frame's pupil to the gaze (feat::Features::gaze_pupil: not a partial pupil of
+                // the fallback levels)
+                (o.f.gaze_pupil() as u8).to_string(),
             ];
             if params[e].tune.lower_lid {
                 row.extend([

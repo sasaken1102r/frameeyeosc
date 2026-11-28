@@ -39,6 +39,59 @@ const MAX_CANDIDATES: usize = 3;
 const EDGE_LEFT_SHARE: f64 = 0.4;
 /// The second search without the prior only looks at blobs at least this far (px) from it.
 const RETRY_MIN_JUMP: f64 = 40.0;
+/// The grey steps above the search window's dark level (its 0.5th percentile) the blobs are thresholded at, in turn, up
+/// to the first level whose best blob has a radius over 9 px.
+const BLOB_LEVELS: [f64; 3] = [14.0, 22.0, 32.0];
+/// The fallback search (`Extractor::extract`): when the usual levels give no pupil, or only a partial one
+/// (`PARTIAL_PUPIL_VIS`), the blobs are looked for once more at each of these levels in turn, with the finer ray step
+/// FALLBACK_RAY_STEP, the level that gave the last frame's pupil first (`fallback_levels`). With the eye turned toward
+/// the temple the iris beside the pupil can be shaded as dark as the pupil, and the window's dark level then falls
+/// below the pupil's inside: the usual levels give the pupil's darkest core alone (the rays' outer band, 1.25-1.7 of
+/// the blob's radius, then lies inside the pupil) or a blob merged with the shading (touching the window's top and
+/// bottom, or too big). 10-18 fall between them and take the pupil whole.
+/// The levels, the ray step and the `vis` limits below were chosen on the proposer's own recordings (one wearer, with
+/// and without lens inserts, 2026-11-23 .. 27): toward the temple at 10-30 degrees of Valve's yaw the pupil was found on
+/// 20-62% of the frames before and 96-98% after, and the frames where its circle pulses (its semi-axis up, down, up by
+/// over 8% on three frames: a "2-cycle") fell from 5278 to 1258 over 22 eyes. 18, 16 then 10, with the last level
+/// first, pulsed least there: 10 and 18 alone flipped between a whole fit and a partial one on large pupils, and a fourth
+/// level (12 or 13) took thin arcs of the pupil looking far toward the temple.
+const FALLBACK_BLOB_LEVELS: [f64; 3] = [18.0, 16.0, 10.0];
+/// A ray finds the pupil's edge only where its outer band is this many grey steps brighter than the pupil's inside
+/// (`refine_pupil`).
+const RAY_STEP: f64 = 14.0;
+/// The fallback's ray step. Toward the temple the iris is only 9-12 steps brighter than the pupil (one frame of the
+/// proposer's right eye, 8 sectors: 27 inside, 37-40 temporal, up and down, 60-70 nasal), so at RAY_STEP only the
+/// nasal rays pass and the fit is an arc. The fallback's outline for the eye-camera gaze (`Pupil::outline`) is its own
+/// fit, without the re-measured rays of OUTLINE_FLOOR, OUTLINE_DIP_TOP and OUTLINE_BAND_RHO: with the temporal iris
+/// only a little brighter than the pupil, a ray toward it finds the pupil's edge at this step but its band is darker
+/// than the rays' usual level, so the floor rule took it out to the iris's own rim (a synthetic pupil of radius 20 came
+/// out as an outline of 42 x 31 px, centred 13 px toward the temple). Those rules were tuned for glints on the rim of a
+/// pupil the usual step sees.
+const FALLBACK_RAY_STEP: f64 = 9.0;
+/// A pupil of the usual levels is partial when under this share of its rays reached its edge (`Pupil::vis`): its
+/// ellipse is extended from an arc, small and unsteady, and the fallback runs on its frame too; a whole pupil of the
+/// fallback's (WHOLE_PUPIL_VIS) replaces it. At 0.85 the fallback won on most frames of a bright scene whose usual
+/// pupil is steady but just partial (0.7-0.88), at another size, and the circle alternated between the two fits.
+const PARTIAL_PUPIL_VIS: f64 = 0.7;
+/// After a frame whose pupil came from the fallback (`Extractor::fb_level`) the fallback also runs on a usual pupil
+/// under this `vis`, so a run of fallback pupils is not broken by single usual ones at another size.
+const STICKY_PUPIL_VIS: f64 = 0.97;
+/// A fallback pupil replaces a partial one of the usual levels only when this share of its rays reached its edge: a
+/// partial pupil is only ever replaced by a whole one. A fallback pupil under it, taken where the usual levels found
+/// nothing, is a partial one too (`Diag::fallback_partial`): the live engine keeps it for the lids and the box, but not
+/// for the gaze or the pupil's size, and only near the last pupil that was not one (`Search::partial_near`).
+pub const WHOLE_PUPIL_VIS: f64 = 0.9;
+/// A pupil of the usual levels is sparse when under this share of its rays reached its edge (the arc of an ellipse
+/// that is not the pupil's): when no fallback level has a whole pupil, the best of theirs that reached this share too
+/// replaces it (`Spare`).
+const SPARSE_PUPIL_VIS: f64 = 0.5;
+/// The rays look for the pupil's edge up to this many blob radii out, and a fit (live rules) whose semi-axis is
+/// longer is refused: with the rays passing on one side only (`vis` 0.15-0.35, the iris shaded or the lid dark on the
+/// other) the ellipse is extrapolated from a short arc and comes out several times the pupil (the proposer's
+/// recordings: single frames at 31-54 px against a usual 18, 2.2-4.4 r0). The developer's 2026-11-13 wear calibration
+/// had one such fit (33 px, `vis` 0.30) just before its close step, and its box then missed the close. The outline's
+/// own reach is unchanged: its floored rays run to the ray's end and its re-measured ones to 1.9 of the fit's radius.
+const RAY_REACH: f64 = 1.9;
 /// The iris radius's rays toward large x take the strongest dark -> bright rise. Where something brighter than the
 /// sclera lies beyond it (a prescription insert's glare band that is not saturated, so `glare_columns` does not see
 /// it), that edge can be the stronger one and the radius comes out far too large: issue 38's right eye was calibrated
@@ -212,6 +265,13 @@ pub struct Search {
     pub legacy: bool,
     /// The dim-side search, for a wear whose pupil sits in the dim part of the picture (`DimSearch`); None: none.
     pub dim: Option<DimSearch>,
+    /// Whether the fallback search (FALLBACK_BLOB_LEVELS) may run on this frame (live rules only; the live engine
+    /// leaves it out while the eye reads closed and on most frames of a long stretch without a pupil).
+    pub fallback: bool,
+    /// A partial pupil of the fallback search (`Diag::fallback_partial`) is only taken within this many px (third) of
+    /// this point (live: the last pupil that was not one, FALLBACK_PARTIAL_NEAR_PX; a NaN point: none is taken); None:
+    /// anywhere.
+    pub partial_near: Option<(f64, f64, f64)>,
 }
 
 /// The last search when nothing else found a pupil, for a wear where the part of the picture around the temporal edge
@@ -238,7 +298,16 @@ pub struct DimSearch {
 }
 
 impl Search {
-    pub const LEGACY: Search = Search { x_min: X_MIN, find_x_min: X_MIN, ext: ExtCheck::ANY, legacy: true, dim: None };
+    pub const LEGACY: Search =
+        Search {
+            x_min: X_MIN,
+            find_x_min: X_MIN,
+            ext: ExtCheck::ANY,
+            legacy: true,
+            dim: None,
+            fallback: false,
+            partial_near: None,
+        };
 
     /// The live rules with this left edge.
     pub fn live(x_min: f64) -> Search {
@@ -249,7 +318,7 @@ impl Search {
     pub fn live_ext(x_min: f64, find_x_min: f64, ext: ExtCheck) -> Search {
         let x_min = x_min.clamp(X_MIN_LO, X_MIN);
         let find_x_min = if find_x_min.is_finite() { find_x_min.clamp(X_MIN_LO, x_min) } else { x_min };
-        Search { x_min, find_x_min, ext, legacy: false, dim: None }
+        Search { x_min, find_x_min, ext, legacy: false, dim: None, fallback: true, partial_near: None }
     }
 }
 
@@ -293,6 +362,13 @@ pub struct Diag {
     pub dim: bool,
     /// ... or it found one its check refused.
     pub dim_refused: bool,
+    /// The fallback search (FALLBACK_BLOB_LEVELS) ran on this frame ...
+    pub fallback_tried: bool,
+    /// ... and the pupil came from it: the usual levels found none, or only a partial one (PARTIAL_PUPIL_VIS), or a
+    /// sparse one and the fallback's best was better (SPARSE_PUPIL_VIS) ...
+    pub fallback: bool,
+    /// ... and it is not whole (under WHOLE_PUPIL_VIS of its rays reached its edge).
+    pub fallback_partial: bool,
 }
 
 impl Default for Diag {
@@ -313,8 +389,21 @@ impl Default for Diag {
             ext_refused: false,
             dim: false,
             dim_refused: false,
+            fallback_tried: false,
+            fallback: false,
+            fallback_partial: false,
         }
     }
+}
+
+/// A pupil that the fallback levels' check refused for a `vis` under its `min_vis` but that reached `floor` and passed
+/// the rest: the best of these (the larger `vis`, the first of equals) with its blob's `left` flag and the fallback
+/// level it came from (`level`, the one being searched), for when no level has a pupil that the check accepts
+/// (SPARSE_PUPIL_VIS).
+struct Spare {
+    floor: f64,
+    level: f64,
+    best: Option<(Pupil, bool, f64)>,
 }
 
 /// A dark blob that may be the pupil: score, centre, radius estimate, touches the window's left edge.
@@ -467,6 +556,15 @@ impl Default for Features {
             upper_curve: None,
             lower_curve: None,
         }
+    }
+}
+
+impl Features {
+    /// Whether this frame's pupil may be used for the gaze (the live file's glint and shape parts, the eye-camera
+    /// gaze): found, and not a partial one of the fallback levels (`Diag::fallback_partial`; a squint or a half-open
+    /// eye whose pupil the lids cut: its fit's centre and size move with the lids from frame to frame).
+    pub fn gaze_pupil(&self) -> bool {
+        self.ok_pupil && !self.diag.fallback_partial
     }
 }
 
@@ -702,6 +800,16 @@ fn pint(v: f64) -> isize {
     v.trunc() as isize
 }
 
+/// FALLBACK_BLOB_LEVELS with `last` (the level that gave the last frame's pupil) first, the others in their order; as
+/// they are for a `last` that is none of them (NaN).
+fn fallback_levels(last: f64) -> [f64; FALLBACK_BLOB_LEVELS.len()] {
+    let mut levels = FALLBACK_BLOB_LEVELS;
+    if let Some(i) = levels.iter().position(|&l| l == last) {
+        levels[..=i].rotate_right(1);
+    }
+    levels
+}
+
 /// Reusable buffers and kernels; one per eye (or per thread).
 pub struct Extractor {
     op: Vec<u8>,
@@ -729,6 +837,9 @@ pub struct Extractor {
     /// The iris radius takes the first rise out of the iris toward large x, not the strongest (IRIS_FIRST_SHARE; live
     /// sets it for a wear whose radius is implausible for its pupil).
     pub iris_first: bool,
+    /// The level of FALLBACK_BLOB_LEVELS that gave the last frame's pupil, tried first on the next frame (NaN: that
+    /// pupil was not the fallback's, or there was none).
+    fb_level: f64,
 }
 
 impl Default for Extractor {
@@ -740,6 +851,7 @@ impl Default for Extractor {
             op_x0: W,
             lid_r: f64::NAN,
             iris_first: false,
+            fb_level: f64::NAN,
             levels: Levels::AS_BUILT,
             op: Vec::new(),
             opf: Vec::new(),
@@ -804,6 +916,63 @@ impl Extractor {
         } else {
             self.find_pupil_blob(search.x_min, xmax, prev, &mut f.diag);
             let mut p = self.refine_candidates(xmax, None, None, &mut f.diag);
+            // The fallback level that gave the last frame's pupil is tried first (`Extractor::fb_level`)
+            let last_level = std::mem::replace(&mut self.fb_level, f64::NAN);
+            if search.fallback
+                && p.is_none_or(|u| u.vis < PARTIAL_PUPIL_VIS || (!last_level.is_nan() && u.vis < STICKY_PUPIL_VIS))
+            {
+                // Nothing at the usual levels, only a partial pupil, or one under STICKY_PUPIL_VIS after a frame whose
+                // pupil came from here: once more at each fallback level, with the ray step of a pupil whose iris is
+                // shaded on the temporal side, and only a pupil like the open eye's (the extended search's check
+                // without its roundness and its share of rays: the guard against a lash shadow on a closing eye is
+                // its size and darkness). A partial pupil is only replaced by a whole one (WHOLE_PUPIL_VIS), a sparse
+                // one (SPARSE_PUPIL_VIS) too or, when no level has a whole one, by the best of those that reached
+                // SPARSE_PUPIL_VIS. What this pass saw stays out of the diagnosis, as the extended search's does.
+                f.diag.fallback_tried = true;
+                let (usual, usual_left) = (p, f.diag.left_edge);
+                let (min_vis, floor) = match p {
+                    None => (0.0, 0.0),
+                    Some(u) if u.vis < SPARSE_PUPIL_VIS => (WHOLE_PUPIL_VIS, SPARSE_PUPIL_VIS),
+                    Some(_) => (WHOLE_PUPIL_VIS, WHOLE_PUPIL_VIS),
+                };
+                let check = ExtCheck { min_vis, min_ba: 0.0, ..search.ext };
+                let mut spare = Spare { floor, level: f64::NAN, best: None };
+                let mut d = Diag::default();
+                // (the same window as the usual levels': its dark level is theirs)
+                let lo = f.diag.lo;
+                for level in fallback_levels(last_level) {
+                    self.find_pupil_blob_at(search.x_min, xmax, prev, &mut d, &[level], Some(lo));
+                    // No edge zone (an infinite one): a pupil anywhere in the window
+                    let zone = Some((f64::INFINITY, check));
+                    spare.level = level;
+                    let q = self.refine_candidates_with(xmax, None, zone, FALLBACK_RAY_STEP, &mut d, Some(&mut spare));
+                    if q.is_some() {
+                        p = q;
+                        f.diag.fallback = true;
+                        f.diag.left_edge = d.left_edge;
+                        spare.best = None;
+                        self.fb_level = level;
+                        break;
+                    }
+                }
+                if let Some((q, left_edge, level)) = spare.best {
+                    p = Some(q);
+                    f.diag.fallback = true;
+                    f.diag.left_edge = left_edge;
+                    self.fb_level = level;
+                }
+                f.diag.fallback_partial = f.diag.fallback && p.is_some_and(|q| q.vis < WHOLE_PUPIL_VIS);
+                // A partial one far from the last pupil that was not (Search::partial_near) is no pupil: the usual
+                // levels' result stands
+                if f.diag.fallback_partial
+                    && let Some((x, y, d)) = search.partial_near
+                    && !p.is_some_and(|q| (q.cx - x).hypot(q.cy - y) <= d)
+                {
+                    p = usual;
+                    (f.diag.fallback, f.diag.fallback_partial, f.diag.left_edge) = (false, false, usual_left);
+                    self.fb_level = f64::NAN;
+                }
+            }
             if p.is_none()
                 && let Some(pv) = prev
             {
@@ -911,38 +1080,57 @@ impl Extractor {
     /// prototype's rules keep only the best one and drop blobs that touch the window's left edge; the live ones keep up
     /// to MAX_CANDIDATES and keep blobs cut by the left edge (`refine_candidates` decides).
     fn find_pupil_blob(&mut self, xs: f64, xmax: f64, prev: Option<(f64, f64)>, diag: &mut Diag) {
+        self.find_pupil_blob_at(xs, xmax, prev, diag, &BLOB_LEVELS, None);
+    }
+
+    /// `find_pupil_blob` with the blob thresholds at these grey steps above the window's dark level instead, and that
+    /// dark level given (`lo`, a search over the same window had it) or worked out.
+    fn find_pupil_blob_at(
+        &mut self,
+        xs: f64,
+        xmax: f64,
+        prev: Option<(f64, f64)>,
+        diag: &mut Diag,
+        levels: &[f64],
+        lo: Option<f64>,
+    ) {
         let legacy = self.search.legacy;
         let (x0, y0, x1, y1) = (xs as usize, SEARCH_Y0, (pint(xmax).clamp(xs as isize + 1, W as isize)) as usize, SEARCH_Y1);
         let (sw, sh) = (x1 - x0, y1 - y0);
         let opf = &self.opf;
         let at = |x: usize, y: usize| opf[(y0 + y) * W + x0 + x];
-        let mut hist = [0u32; 256];
-        let window = |xa: usize, ya: usize, xb: usize, yb: usize, hist: &mut [u32; 256]| {
-            for y in ya..yb {
-                for x in xa..xb {
-                    hist[at(x, y) as usize] += 1;
+        let lo = match lo.filter(|v| v.is_finite()) {
+            Some(lo) => lo,
+            None => {
+                let mut hist = [0u32; 256];
+                let window = |xa: usize, ya: usize, xb: usize, yb: usize, hist: &mut [u32; 256]| {
+                    for y in ya..yb {
+                        for x in xa..xb {
+                            hist[at(x, y) as usize] += 1;
+                        }
+                    }
+                };
+                match prev {
+                    Some((px, py)) => {
+                        let wx0 = pint(px - 70.0 - x0 as f64).max(0) as usize;
+                        let wy0 = pint(py - 70.0 - y0 as f64).max(0) as usize;
+                        let (wx1, wy1) = ((wx0 + 140).min(sw), (wy0 + 140).min(sh));
+                        if wx0 < wx1 && wy0 < wy1 {
+                            window(wx0, wy0, wx1, wy1, &mut hist);
+                        } else {
+                            window(0, 0, sw, sh, &mut hist);
+                        }
+                    }
+                    None => window(0, 0, sw, sh, &mut hist),
                 }
+                diag.p50 = vision::percentile_hist(&hist, 50.0);
+                vision::percentile_hist(&hist, 0.5)
             }
         };
-        match prev {
-            Some((px, py)) => {
-                let wx0 = pint(px - 70.0 - x0 as f64).max(0) as usize;
-                let wy0 = pint(py - 70.0 - y0 as f64).max(0) as usize;
-                let (wx1, wy1) = ((wx0 + 140).min(sw), (wy0 + 140).min(sh));
-                if wx0 < wx1 && wy0 < wy1 {
-                    window(wx0, wy0, wx1, wy1, &mut hist);
-                } else {
-                    window(0, 0, sw, sh, &mut hist);
-                }
-            }
-            None => window(0, 0, sw, sh, &mut hist),
-        }
-        let lo = vision::percentile_hist(&hist, 0.5);
         diag.lo = lo;
-        diag.p50 = vision::percentile_hist(&hist, 50.0);
         self.cands.clear();
         let mut best: Option<Cand> = None;
-        for dth in [14.0, 22.0, 32.0] {
+        for &dth in levels {
             let th = lo + self.levels.step(dth);
             self.mask.clear();
             self.mask.extend((0..sh).flat_map(|y| (0..sw).map(move |x| (y, x))).map(|(y, x)| (at(x, y) as f64) < th));
@@ -1013,12 +1201,26 @@ impl Extractor {
         edge_zone: Option<(f64, ExtCheck)>,
         diag: &mut Diag,
     ) -> Option<Pupil> {
+        self.refine_candidates_with(xmax, away_from, edge_zone, RAY_STEP, diag, None)
+    }
+
+    /// `refine_candidates` with the rays' step (`refine_pupil_at`), and `spare` collecting what the check refused for
+    /// its `vis` alone (`Spare`).
+    fn refine_candidates_with(
+        &mut self,
+        xmax: f64,
+        away_from: Option<(f64, f64)>,
+        edge_zone: Option<(f64, ExtCheck)>,
+        ray_step: f64,
+        diag: &mut Diag,
+        mut spare: Option<&mut Spare>,
+    ) -> Option<Pupil> {
         for i in 0..self.cands.len() {
             let c = self.cands[i];
             if away_from.is_some_and(|(x, y)| (c.c.0 - x).hypot(c.c.1 - y) < RETRY_MIN_JUMP) {
                 continue;
             }
-            let Some((p, left_share)) = self.refine_pupil(c.c, c.r, xmax) else { continue };
+            let Some((p, left_share)) = self.refine_pupil_at(c.c, c.r, xmax, ray_step) else { continue };
             let left_ok = !c.left || left_share >= EDGE_LEFT_SHARE;
             if !left_ok {
                 diag.left_refused = true;
@@ -1032,6 +1234,12 @@ impl Extractor {
                 Some((z, _)) if p.cx - p.a >= z => continue,
                 Some((_, check)) if !check.accepts(&p) => {
                     diag.ext_refused = true;
+                    if let Some(s) = spare.as_deref_mut()
+                        && (ExtCheck { min_vis: s.floor, ..check }).accepts(&p)
+                        && s.best.is_none_or(|(b, _, _)| p.vis > b.vis)
+                    {
+                        s.best = Some((p, c.left, s.level));
+                    }
                     continue;
                 }
                 _ => {}
@@ -1048,6 +1256,13 @@ impl Extractor {
     /// Rays that reach left of the columns computed for this frame (a tall blob cut by the window's left edge) are
     /// skipped and not counted among the left ones: those columns hold nothing of this frame.
     fn refine_pupil(&self, c: (f64, f64), r0: f64, xmax: f64) -> Option<(Pupil, f64)> {
+        self.refine_pupil_at(c, r0, xmax, RAY_STEP)
+    }
+
+    /// `refine_pupil` with a ray's edge needing its outer band `ray_step` grey steps over the inside (RAY_STEP for the
+    /// usual passes, FALLBACK_RAY_STEP for the fallback's, whose outline is then its own fit: FALLBACK_RAY_STEP). With
+    /// the live rules a fit whose semi-axis is over RAY_REACH r0 is refused.
+    fn refine_pupil_at(&self, c: (f64, f64), r0: f64, xmax: f64, ray_step: f64) -> Option<(Pupil, f64)> {
         let (cx, cy) = c;
         let (start, stop) = (0.4 * r0, 2.0 * r0 + 6.0);
         let nr = ((stop - start) / 0.5).ceil().max(0.0) as usize;
@@ -1092,7 +1307,7 @@ impl Extractor {
         let floor = usual - OUTLINE_FLOOR * (usual - inner);
         // The crossing of the middle level between the pupil and `outer` on ray k, at most `r_max` from the centre
         let crossing = |k: usize, outer: f64, r_max: f64| -> Option<(f64, f64)> {
-            if outer - inner < self.levels.step(14.0) || outer.is_nan() || last_x[k] >= xmax {
+            if outer - inner < self.levels.step(ray_step) || outer.is_nan() || last_x[k] >= xmax {
                 return None;
             }
             let row = &prof[k * nr..(k + 1) * nr];
@@ -1111,13 +1326,13 @@ impl Extractor {
             Some((cx + ang.cos() * r, cy + ang.sin() * r))
         };
         // The crossing on ray k past its last dip back below the middle level to `outer` within `r_max` (OUTLINE_FLOOR)
-        // (the dip looked for within 1.9 r0, as for the pupil's own rays, also on a floored ray, whose crossing may lie
-        // out to the end of the ray; the first crossing kept wherever no later one is found)
+        // (the dip looked for within RAY_REACH r0, as for the pupil's own rays, also on a floored ray, whose crossing
+        // may lie out to the end of the ray; the first crossing kept wherever no later one is found)
         let past_dip = |k: usize, outer: f64, r_max: f64| -> Option<(f64, f64)> {
             let first = crossing(k, outer, r_max)?;
             let row = &prof[k * nr..(k + 1) * nr];
             let th = inner + 0.5 * (outer - inner);
-            let reach = rs.iter().position(|&r| r > 1.9 * r0).unwrap_or(nr);
+            let reach = rs.iter().position(|&r| r > RAY_REACH * r0).unwrap_or(nr);
             let Some(dip) = (0..reach).rev().find(|&j| row[j] as f64 <= th) else { return Some(first) };
             // (only past a patch lighter than the pupil but darker than the iris: not past the iris to a shadow)
             let top = inner + OUTLINE_DIP_TOP * (usual - inner);
@@ -1147,7 +1362,7 @@ impl Extractor {
             }
             let left = (k as f64 * (std::f64::consts::TAU / NRAY as f64)).cos() < -0.5;
             left_n += left as usize;
-            let point = crossing(k, outers[k], 1.9 * r0);
+            let point = crossing(k, outers[k], RAY_REACH * r0);
             if let Some(p) = point {
                 left_ok += left as usize;
                 pts.push(p);
@@ -1155,7 +1370,8 @@ impl Extractor {
             // (only a ray that found an edge against its own band: one whose band is as dark as the pupil, lashes or
             // a lid over the rim, has no rim to find further out)
             let low = point.is_some() && floor.is_finite() && outers[k] < floor;
-            let outline_point = if low { past_dip(k, floor, stop) } else { point.and_then(|_| past_dip(k, outers[k], 1.9 * r0)) };
+            let outline_point =
+                if low { past_dip(k, floor, stop) } else { point.and_then(|_| past_dip(k, outers[k], RAY_REACH * r0)) };
             raised |= outline_point != point;
             if point.is_none() {
                 missed.push(k);
@@ -1170,10 +1386,15 @@ impl Extractor {
         if pts.len() < 10 {
             return None;
         }
+        // (at the fallback's step the outline is the pupil's own fit: FALLBACK_RAY_STEP)
+        if ray_step != RAY_STEP {
+            raised = false;
+            missed.clear();
+        }
         let vis = pts.len() as f64 / NRAY as f64;
         let e = fit_ellipse_robust(pts)?;
         let (a, b) = (e.a.max(e.b) / 2.0, e.a.min(e.b) / 2.0);
-        if !(5.0 < b && a < 60.0 && b / a > 0.35) {
+        if !(5.0 < b && a < 60.0 && b / a > 0.35) || (!self.search.legacy && a > RAY_REACH * r0) {
             return None;
         }
         // A ray that found no edge where the pupil's fit reaches well past the blob's radius: its band measured out
@@ -2192,8 +2413,9 @@ mod tests {
     }
 
     /// Issue 52's picture: the eye at the small-x edge of the lit part, the pupil (9) in the dim part with its iris
-    /// there only 10 levels brighter (19), dark shading (8) further out, and the sclera and skin bright from x 230 on.
-    fn dim_side_eye(px: f64, py: f64, pr: f64) -> Vec<u8> {
+    /// there only 10 levels brighter (`iris` 19), dark shading (8) further out, and the sclera and skin bright from
+    /// x 230 on.
+    fn dim_side_eye(px: f64, py: f64, pr: f64, iris: u8) -> Vec<u8> {
         let mut img = vec![0u8; W * H];
         for y in 0..H {
             for x in 0..W {
@@ -2201,7 +2423,7 @@ mod tests {
                 let lit = x >= 230;
                 let mut v = if x < 150 { 8.0 } else if lit { 130.0 } else { 28.0 };
                 if d < 50.0 {
-                    v = if lit { 60.0 } else { 19.0 };
+                    v = if lit { 60.0 } else { f64::from(iris) };
                 }
                 if d < pr {
                     v = 9.0;
@@ -2217,7 +2439,9 @@ mod tests {
 
     #[test]
     fn the_dim_side_search_finds_a_pupil_in_the_dim_part_of_the_picture() {
-        let img = dim_side_eye(198.0, 200.0, 17.0);
+        // The iris 4 levels brighter than the pupil, not issue 52's 10 (below): neither the fallback levels' blob nor
+        // their ray step (9) separate the pupil from it, so only the dim side's levels find it
+        let img = dim_side_eye(198.0, 200.0, 17.0, 13);
         let cm = column_means(&img);
         let levels = Levels::for_profile(&cm);
         let dim = levels.dim_side(&cm, 162.0, 206.0).expect("the dim side is much dimmer than the picture");
@@ -2225,7 +2449,14 @@ mod tests {
         // The usual passes: the pupil merges with the shaded iris and the shading
         let mut ex = Extractor { search: Search::live_ext(186.0, 162.0, ExtCheck::ANY), ..Extractor::default() };
         let (f, p) = ex.extract(&img, 347.0, None, None, None);
-        assert!(p.is_none() && f.diag.ext_tried && !f.diag.dim, "{:?}", f.diag);
+        assert!(p.is_none() && f.diag.ext_tried && !f.diag.dim && f.diag.fallback_tried, "{:?}", f.diag);
+        // Issue 52's own picture (the iris 10 levels brighter): the fallback levels take the pupil off the iris and
+        // find its edge before the dim side's pass is asked
+        let mut ex19 = Extractor { search: Search::live_ext(186.0, 162.0, ExtCheck::ANY), ..Extractor::default() };
+        let (f, p) = ex19.extract(&dim_side_eye(198.0, 200.0, 17.0, 19), 347.0, None, None, None);
+        let p = p.expect("pupil");
+        assert!((p.cx - 198.0).abs() < 1.5 && (p.cy - 200.0).abs() < 1.5 && (p.a - 17.0).abs() < 1.5, "{p:?}");
+        assert!(f.diag.fallback && !f.diag.dim && !f.diag.ext_tried, "{:?}", f.diag);
         // With the dim side's levels: found, and only by that pass; the lids and the box still from x_min
         ex.search.dim = Some(DimSearch { x0: 162.0, levels: dim, check: ExtCheck::ANY });
         let (f, p) = ex.extract(&img, 347.0, None, None, None);
@@ -2254,6 +2485,323 @@ mod tests {
         let even = synthetic_eye(250.0, 200.0, 22.0);
         let cm = column_means(&even);
         assert_eq!(Levels::for_profile(&cm).dim_side(&cm, 162.0, 206.0), None);
+    }
+
+    /// The pupil (24) turned toward the temple: shading (8) from the window's edge to x 215, the iris (radius 45) 10
+    /// levels brighter than the pupil (34) on its small-x half and bright (90) on the other half, skin (150) beyond; a
+    /// dark channel (28) 9 px wide across the temporal half of the iris joins the pupil to the shading.
+    fn temple_eye(px: f64, py: f64, pr: f64) -> Vec<u8> {
+        let mut img = vec![0u8; W * H];
+        for y in 0..H {
+            for x in 0..W {
+                let d = (x as f64 - px).hypot(y as f64 - py);
+                let mut v = if x < 215 { 8.0 } else { 150.0 };
+                if d < 45.0 {
+                    v = if (x as f64) < px { 34.0 } else { 90.0 };
+                    if (y as f64 - py).abs() < 5.0 && (x as f64) < px {
+                        v = 28.0;
+                    }
+                }
+                if d < pr {
+                    v = 24.0;
+                }
+                if x >= 350 {
+                    v = 4.0;
+                }
+                img[y * W + x] = v as u8;
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn the_fallback_levels_find_a_pupil_the_usual_ones_merge_with_the_shading() {
+        let img = temple_eye(250.0, 200.0, 20.0);
+        let mut ex = Extractor { search: Search::live(186.0), ..Extractor::default() };
+        // The usual levels (22, 30, 40 on this picture): the shading alone, then the shading joined by the channel and
+        // the pupil (a blob from the window's top to its bottom), then by the temporal iris as well; the fallback's 26
+        // is under the channel, and the temporal iris is 10 brighter than the pupil, enough for its ray step (9) but
+        // not for the usual one (14)
+        let (f, p) = ex.extract(&img, 347.0, None, None, None);
+        let p = p.expect("pupil");
+        assert!((p.cx - 250.0).abs() < 1.5 && (p.cy - 200.0).abs() < 1.5 && (p.a - 20.0).abs() < 2.0, "{p:?}");
+        assert!(p.vis > 0.8, "the temporal rays count: {p:?}");
+        assert!(f.ok_pupil && f.diag.fallback && !f.diag.extended && !f.diag.dim, "{:?}", f.diag);
+        assert!(f.diag.rejected & (REJ_TOP | REJ_BOTTOM) != 0 && f.diag.candidates == 0, "{:?}", f.diag);
+        // Whole (WHOLE_PUPIL_VIS): for the gaze as well, with its outline
+        assert!(!f.diag.fallback_partial && f.gaze_pupil() && f.outline_vis.is_finite(), "{:?}", f.diag);
+        // Refused by the extended search's check (too small for the open pupil: a lash shadow, a crease): not found
+        ex.search = Search::live_ext(186.0, 186.0, ExtCheck { a: (30.0, 40.0), ..ExtCheck::ANY });
+        let (f, p) = ex.extract(&img, 347.0, None, None, None);
+        assert!(p.is_none() && !f.ok_pupil && !f.diag.fallback && f.diag.fallback_tried, "{:?}", f.diag);
+        // Not on the prototype's rules either: they keep the usual levels
+        ex.search = Search::LEGACY;
+        let (f, p) = ex.extract(&img, 347.0, None, None, None);
+        assert!(p.is_none() && !f.diag.fallback && !f.diag.fallback_tried, "{:?}", f.diag);
+        // Nor with the fallback left out for this frame (the live engine's call: Search::fallback)
+        ex.search = Search { fallback: false, ..Search::live(186.0) };
+        let (f, p) = ex.extract(&img, 347.0, None, None, None);
+        assert!(p.is_none() && !f.diag.fallback && !f.diag.fallback_tried, "{:?}", f.diag);
+        // A pupil the usual levels find is theirs, as before
+        ex.search = Search::live(186.0);
+        let (f, p) = ex.extract(&synthetic_eye(250.0, 200.0, 22.0), 347.0, None, None, None);
+        assert!(p.is_some() && !f.diag.fallback && !f.diag.fallback_tried, "{:?}", f.diag);
+        // Nothing there (skin): no pupil from the fallback either
+        let (f, p) = ex.extract(&vec![120u8; W * H], 347.0, None, None, None);
+        assert!(p.is_none() && !f.diag.fallback && f.diag.fallback_tried, "{:?}", f.diag);
+    }
+
+    #[test]
+    fn the_fallback_ray_step_takes_the_rays_toward_an_iris_only_11_levels_brighter() {
+        // A pupil (24, radius 20) at (250, 200), its iris (radius 45) 35 on the small-x half and 90 on the other.
+        let mut ex = Extractor { opf: vec![150; W * H], opf_x0: 0, ..Extractor::default() };
+        for y in 0..H {
+            for x in 0..W {
+                let d = (x as f64 - 250.0).hypot(y as f64 - 200.0);
+                ex.opf[y * W + x] = if d < 20.0 { 24 } else if d < 45.0 { if x < 250 { 35 } else { 90 } } else { 150 };
+            }
+        }
+        let (usual, _) = ex.refine_pupil_at((250.0, 200.0), 20.0, 347.0, RAY_STEP).expect("the nasal rays");
+        let (fallback, _) = ex.refine_pupil_at((250.0, 200.0), 20.0, 347.0, FALLBACK_RAY_STEP).expect("all rays");
+        assert!(usual.vis < 0.6 && fallback.vis > 0.95, "{usual:?} {fallback:?}");
+        assert!((fallback.cx - 250.0).abs() < 1.0 && (fallback.cy - 200.0).abs() < 1.0, "{fallback:?}");
+        assert!((fallback.a - 20.0).abs() < 1.0 && (fallback.b - 20.0).abs() < 1.0, "{fallback:?}");
+        // The outline is measured at the same step: the whole round rim, as the pupil's own fit
+        let (o, share) = fallback.outline.expect("outline");
+        assert!(share > 0.95 && (o.a / 2.0 - 20.0).abs() < 1.0 && (o.b / 2.0 - 20.0).abs() < 1.0, "{o:?} {share}");
+    }
+
+    /// A pupil (grey `pupil`, radius `pr`) at (px, py) with a darker core (16, radius `core`) and an iris (radius
+    /// 2.25 `pr`) of grey `iris(phi, d)`: `phi` the angle in degrees from the x axis toward small x (the temporal
+    /// side), `d` the distance from the centre in pupil radii. Skin (150) outside the iris, the lens edge at x 350.
+    fn eye(px: f64, py: f64, pr: f64, (pupil, core): (u8, f64), iris: impl Fn(f64, f64) -> u8) -> Vec<u8> {
+        let mut img = vec![150u8; W * H];
+        for y in 0..H {
+            for x in 0..W {
+                let (dx, dy) = (x as f64 - px, y as f64 - py);
+                let d = dx.hypot(dy);
+                let mut v = 150;
+                if d < 2.25 * pr {
+                    v = iris(dy.abs().atan2(-dx).to_degrees(), d / pr);
+                }
+                if d < pr {
+                    v = if d < core { 16 } else { pupil };
+                }
+                if x >= 350 {
+                    v = 4;
+                }
+                img[y * W + x] = v;
+            }
+        }
+        img
+    }
+
+    /// `eye` with the pupil 24 (a core of radius 11, 16, keeps the window's dark level there when the pupil is 30 or
+    /// more: the rays' inside starts beyond it), the iris `iris` within `half` degrees of the x axis and 90 beyond.
+    fn core_eye(px: f64, py: f64, pr: f64, iris: u8, half: f64) -> Vec<u8> {
+        eye(px, py, pr, (24, 11.0), |phi, _| if phi < half { iris } else { 90 })
+    }
+
+    /// The pupil of the usual levels on a picture (`extract` fills the opened and smoothed one first).
+    fn usual(ex: &mut Extractor, img: &[u8]) -> Option<Pupil> {
+        ex.extract(img, 347.0, None, None, None);
+        let mut d = Diag::default();
+        ex.find_pupil_blob(186.0, 347.0, None, &mut d);
+        ex.refine_candidates(347.0, None, None, &mut d)
+    }
+
+    #[test]
+    fn a_partial_pupil_of_the_usual_levels_is_replaced_by_the_fallbacks_whole_one() {
+        // The window's dark level is the core's, so the usual levels' first threshold (core + 14) takes the pupil
+        // alone, but its temporal iris, 35, is only 11 brighter than it: the rays toward it stop at the usual step
+        // (14) and the fit is the nasal half's arc. The fallback's step (9) sees the whole circle, at each of its
+        // levels (core + 18, + 16, + 10: none of them reaches the iris).
+        let img = core_eye(250.0, 200.0, 30.0, 35, 90.0);
+        let mut ex = Extractor { search: Search::live(186.0), ..Extractor::default() };
+        let (f, p) = ex.extract(&img, 347.0, None, None, None);
+        let p = p.expect("pupil");
+        assert!(f.ok_pupil && f.diag.fallback && !f.diag.fallback_partial, "{:?}", f.diag);
+        assert!(p.vis >= WHOLE_PUPIL_VIS, "{p:?}");
+        assert!((p.cx - 250.0).abs() < 1.0 && (p.cy - 200.0).abs() < 1.0 && (p.a - 30.0).abs() < 1.0, "{p:?}");
+        let u = usual(&mut ex, &img).expect("the nasal half");
+        assert!(u.vis < PARTIAL_PUPIL_VIS, "{u:?}");
+        // A whole one of the fallback levels that the extended search's check refuses (too small for the open pupil)
+        // leaves the partial one of the usual levels where it was, and so do the prototype's rules
+        ex.search = Search::live_ext(186.0, 186.0, ExtCheck { a: (40.0, 50.0), ..ExtCheck::ANY });
+        let (f, q) = ex.extract(&img, 347.0, None, None, None);
+        assert!(!f.diag.fallback && q.is_some_and(|q| q.vis < PARTIAL_PUPIL_VIS), "{:?}", f.diag);
+        assert!(f.gaze_pupil(), "a pupil of the usual levels is the gaze's, partial or not");
+        ex.search = Search::LEGACY;
+        let (f, q) = ex.extract(&img, 347.0, None, None, None);
+        assert!(!f.diag.fallback && q.is_some_and(|q| q.vis < PARTIAL_PUPIL_VIS), "{:?}", f.diag);
+        // The shading only within 20 deg of the x axis: 7 of the 64 rays miss the edge, 0.89, not partial though not
+        // whole either. The fallback would find the whole circle (its step takes those rays), but does not run, unless
+        // the last frame's pupil was the fallback's (STICKY_PUPIL_VIS).
+        ex.search = Search::live(186.0);
+        let band = core_eye(250.0, 200.0, 30.0, 35, 20.0);
+        let u = usual(&mut ex, &band).expect("57 rays");
+        assert!((PARTIAL_PUPIL_VIS..WHOLE_PUPIL_VIS).contains(&u.vis), "{u:?}");
+        let (f, q) = ex.extract(&band, 347.0, None, None, None);
+        assert!(!f.diag.fallback && q.is_some_and(|q| q.vis == u.vis && q.a == u.a), "{:?} {q:?}", f.diag);
+        ex.fb_level = FALLBACK_BLOB_LEVELS[0];
+        let (f, q) = ex.extract(&band, 347.0, None, None, None);
+        assert!(f.diag.fallback && q.is_some_and(|q| q.vis >= WHOLE_PUPIL_VIS), "{:?} {q:?}", f.diag);
+        let (w, _) = ex.refine_pupil_at((250.0, 200.0), 30.0, 347.0, FALLBACK_RAY_STEP).expect("all rays");
+        assert!(w.vis >= WHOLE_PUPIL_VIS, "{w:?}");
+        // The same pupil with its iris 36 brighter on the temporal side is whole at the usual step: theirs, as before
+        let (f, p) = ex.extract(&core_eye(250.0, 200.0, 30.0, 60, 90.0), 347.0, None, None, None);
+        assert!(!f.diag.fallback && p.is_some_and(|p| p.vis >= WHOLE_PUPIL_VIS), "{:?}", f.diag);
+    }
+
+    #[test]
+    fn a_sparse_pupil_of_the_usual_levels_is_replaced_by_the_best_the_fallback_has() {
+        // A big pupil (24, radius 36; its core of radius 11 keeps the window's dark level at 16 and the usual levels'
+        // first threshold at 30) whose temporal iris is in three parts. Within 40 deg of the x axis a bright band 13 px
+        // wide (as thin as the 9 px opening lets through) and 31 beyond it, only 7 brighter than the pupil: the ring
+        // the rays compare with the pupil is mostly that dark, so no ray sees the edge at either step. From there to
+        // 110 deg 35, 11 brighter: the fallback's step (9) sees the edge, the usual (14) does not. Nasal of that 90.
+        // So the usual levels get the nasal arc (25 of the 64 rays, a fit 49 px long), the fallback levels that and the
+        // second part's (49 rays): a pupil that is not whole.
+        let wedge = |flat: f64, rim: f64| {
+            eye(270.0, 200.0, 36.0, (24, 11.0), move |phi, d| {
+                if phi < flat { if d < 1.36 { 60 } else { 31 } } else if phi < rim { 35 } else { 90 }
+            })
+        };
+        let img = wedge(40.0, 110.0);
+        let mut ex = Extractor { search: Search::live(186.0), ..Extractor::default() };
+        let u = usual(&mut ex, &img).expect("the nasal arc");
+        assert!(u.vis < SPARSE_PUPIL_VIS, "{u:?}");
+        let (f, p) = ex.extract(&img, 347.0, None, None, None);
+        let p = p.expect("pupil");
+        assert!(f.diag.fallback && (SPARSE_PUPIL_VIS..WHOLE_PUPIL_VIS).contains(&p.vis), "{:?} {p:?}", f.diag);
+        assert!((p.cx - 270.0).abs() < 2.0 && (p.cy - 200.0).abs() < 2.0 && (p.a - 36.0).abs() < 2.0, "{p:?}");
+        assert!(p.vis > u.vis && (p.a - 36.0).abs() < (u.a - 36.0).abs(), "{p:?} {u:?}");
+        // Not whole: kept for the lids and the box (`ok_pupil`), not for the gaze
+        assert!(f.ok_pupil && f.diag.fallback_partial && !f.gaze_pupil(), "{:?}", f.diag);
+        // ... and only near the last pupil that was not one (Search::partial_near): further off, or with none known,
+        // the usual levels' sparse pupil stands
+        for (near, taken) in [((272.0, 195.0), true), ((330.0, 200.0), false), ((f64::NAN, f64::NAN), false)] {
+            let search = Search { partial_near: Some((near.0, near.1, 40.0)), ..Search::live(186.0) };
+            let mut e2 = Extractor { search, ..Extractor::default() };
+            let (f, q) = e2.extract(&img, 347.0, None, None, None);
+            let q = q.expect("a pupil either way");
+            assert_eq!((f.diag.fallback_partial, q.vis == p.vis && q.a == p.a), (taken, taken), "{near:?} {:?}", f.diag);
+            assert!(taken || (q.vis == u.vis && q.a == u.a && e2.fb_level.is_nan()), "{near:?} {q:?}");
+        }
+        // The spare keeps the fallback's best from its floor on only: 0.8 is above the 49 rays of 64 it has (at the
+        // level that gave it: the others merge with the bands, or reach fewer rays)
+        let mut d = Diag::default();
+        assert!(FALLBACK_BLOB_LEVELS.contains(&ex.fb_level), "{}", ex.fb_level);
+        let level = ex.fb_level;
+        ex.find_pupil_blob_at(186.0, 347.0, None, &mut d, &[level], None);
+        let check = ExtCheck { min_vis: WHOLE_PUPIL_VIS, min_ba: 0.0, ..ExtCheck::ANY };
+        let zone = Some((f64::INFINITY, check));
+        let mut spare = Spare { floor: 0.8, level, best: None };
+        let q = ex.refine_candidates_with(347.0, None, zone, FALLBACK_RAY_STEP, &mut d, Some(&mut spare));
+        assert!(q.is_none() && spare.best.is_none(), "{q:?} {:?}", spare.best);
+        spare.floor = SPARSE_PUPIL_VIS;
+        let q = ex.refine_candidates_with(347.0, None, zone, FALLBACK_RAY_STEP, &mut d, Some(&mut spare));
+        let kept = spare.best.is_some_and(|(s, _, l)| s.vis == p.vis && s.a == p.a && l == level);
+        assert!(q.is_none() && kept, "{q:?} {:?}", spare.best);
+        // A usual pupil that reached SPARSE_PUPIL_VIS (a partial one: with the nasal part from 80 deg it has 0.58) is
+        // only replaced by a whole one, and the fallback's best is only a sparse one
+        let band = wedge(40.0, 80.0);
+        let u = usual(&mut ex, &band).expect("most of the nasal rays");
+        assert!((SPARSE_PUPIL_VIS..PARTIAL_PUPIL_VIS).contains(&u.vis), "{u:?}");
+        let (f, q) = ex.extract(&band, 347.0, None, None, None);
+        assert!(!f.diag.fallback && q.is_some_and(|q| q.vis == u.vis && q.a == u.a), "{:?} {q:?}", f.diag);
+        // A fallback pupil that the extended search's check refuses (too big for the open pupil) leaves the usual
+        // one, as do the prototype's rules
+        ex.search = Search::live_ext(186.0, 186.0, ExtCheck { a: (10.0, 20.0), ..ExtCheck::ANY });
+        let (f, q) = ex.extract(&img, 347.0, None, None, None);
+        assert!(!f.diag.fallback && q.is_some_and(|q| q.vis < SPARSE_PUPIL_VIS), "{:?}", f.diag);
+        ex.search = Search::LEGACY;
+        let (f, q) = ex.extract(&img, 347.0, None, None, None);
+        assert!(!f.diag.fallback && q.is_some_and(|q| q.vis < SPARSE_PUPIL_VIS), "{:?}", f.diag);
+    }
+
+    #[test]
+    fn the_fallback_level_that_gave_the_last_pupil_is_tried_first() {
+        // The last level first, the others as they are; none of the set's (a last pupil that was not the fallback's:
+        // NaN) leaves them as they are
+        assert_eq!(fallback_levels(f64::NAN), FALLBACK_BLOB_LEVELS);
+        assert_eq!(fallback_levels(1.0), FALLBACK_BLOB_LEVELS);
+        for (i, &last) in FALLBACK_BLOB_LEVELS.iter().enumerate() {
+            let rest = FALLBACK_BLOB_LEVELS.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, &l)| l);
+            let order = fallback_levels(last);
+            assert!(order[0] == last && order[1..].iter().copied().eq(rest), "{last}: {order:?}");
+        }
+        // On a frame: a partial pupil of the usual levels is replaced by a whole one of the first fallback level, which
+        // the extractor keeps; started from each level in turn (they all have the whole pupil here) it keeps that one
+        let img = core_eye(250.0, 200.0, 30.0, 35, 90.0);
+        let mut ex = Extractor { search: Search::live(186.0), ..Extractor::default() };
+        let (f, p) = ex.extract(&img, 347.0, None, None, None);
+        assert!(p.is_some() && f.diag.fallback, "{:?}", f.diag);
+        assert_eq!(ex.fb_level, FALLBACK_BLOB_LEVELS[0]);
+        let mut kept = 0;
+        for last in FALLBACK_BLOB_LEVELS {
+            ex.fb_level = last;
+            let (f, p) = ex.extract(&img, 347.0, None, None, None);
+            assert!(p.is_some() && f.diag.fallback, "{:?}", f.diag);
+            kept += (ex.fb_level == last) as usize;
+        }
+        assert_eq!(kept, FALLBACK_BLOB_LEVELS.len());
+        // It forgets the level on a frame whose pupil is the usual levels', on one without a pupil, and on one the
+        // fallback was left out of
+        let (f, p) = ex.extract(&core_eye(250.0, 200.0, 30.0, 60, 90.0), 347.0, None, None, None);
+        assert!(p.is_some() && !f.diag.fallback && ex.fb_level.is_nan(), "{:?} {}", f.diag, ex.fb_level);
+        ex.extract(&img, 347.0, None, None, None);
+        assert!(!ex.fb_level.is_nan());
+        let (_, p) = ex.extract(&vec![120u8; W * H], 347.0, None, None, None);
+        assert!(p.is_none() && ex.fb_level.is_nan(), "{}", ex.fb_level);
+        ex.extract(&img, 347.0, None, None, None);
+        ex.search.fallback = false;
+        let (f, _) = ex.extract(&img, 347.0, None, None, None);
+        assert!(!f.diag.fallback_tried && ex.fb_level.is_nan(), "{:?} {}", f.diag, ex.fb_level);
+    }
+
+    #[test]
+    fn the_fallback_takes_the_usual_search_s_dark_level() {
+        // The same window, so the same dark level: given, or worked out again, the blobs come out the same
+        let img = core_eye(250.0, 200.0, 30.0, 35, 90.0);
+        let mut ex = Extractor { search: Search::live(186.0), ..Extractor::default() };
+        ex.extract(&img, 347.0, None, None, None);
+        let prev = Some((250.0, 200.0));
+        let mut d = Diag::default();
+        ex.find_pupil_blob(186.0, 347.0, prev, &mut d);
+        let lo = d.lo;
+        let mut a = Diag::default();
+        ex.find_pupil_blob_at(186.0, 347.0, prev, &mut a, &[FALLBACK_BLOB_LEVELS[0]], None);
+        let worked_out = ex.cands.iter().map(|c| (c.c, c.r)).collect::<Vec<_>>();
+        let mut b = Diag::default();
+        ex.find_pupil_blob_at(186.0, 347.0, prev, &mut b, &[FALLBACK_BLOB_LEVELS[0]], Some(lo));
+        let given = ex.cands.iter().map(|c| (c.c, c.r)).collect::<Vec<_>>();
+        assert!(!given.is_empty() && format!("{worked_out:?}") == format!("{given:?}"), "{worked_out:?} {given:?}");
+        assert_eq!((a.lo, b.lo), (lo, lo));
+    }
+
+    #[test]
+    fn a_fit_beyond_the_rays_reach_is_refused_by_the_live_rules() {
+        // A dark ellipse (12) of semi-axes 26 and 12, the long one along x, at (250, 200) on skin, and a blob of radius
+        // 10 in its middle: the rays toward the top and bottom reach its edge within 1.9 r0 = 19 px, those along the
+        // long axis do not.
+        let mut ex = Extractor { opf: vec![120; W * H], opf_x0: 0, search: Search::LEGACY, ..Extractor::default() };
+        for y in 0..H {
+            for x in 0..W {
+                if ((x as f64 - 250.0) / 26.0).powi(2) + ((y as f64 - 200.0) / 12.0).powi(2) < 1.0 {
+                    ex.opf[y * W + x] = 12;
+                }
+            }
+        }
+        // The prototype's rules take the ellipse the two arcs give (2.7 r0), the live ones refuse a semi-axis beyond
+        // 1.9 r0
+        let (p, _) = ex.refine_pupil((250.0, 200.0), 10.0, 347.0).expect("the prototype fits the arcs");
+        assert!(p.a > RAY_REACH * 10.0 && (p.a - 26.0).abs() < 2.0 && (p.b - 12.0).abs() < 1.5, "{p:?}");
+        ex.search = Search::live(186.0);
+        assert!(ex.refine_pupil((250.0, 200.0), 10.0, 347.0).is_none());
+        // A blob of the ellipse's own size (r0 = sqrt(26 * 12), 17.7): found, as before
+        let (p, _) = ex.refine_pupil((250.0, 200.0), 17.7, 347.0).expect("the whole ellipse");
+        assert!((p.a - 26.0).abs() < 1.5 && (p.b - 12.0).abs() < 1.5, "{p:?}");
     }
 
     #[test]

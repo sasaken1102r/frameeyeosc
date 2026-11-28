@@ -130,8 +130,9 @@ const OUTLINE_BAND_NEAR: f64 = 0.2;
 /// the pupil's own share.)
 const OUTLINE_ON_RIM_SD: f64 = 3.0;
 const OUTLINE_ON_RIM_PX: f64 = 1.5;
-/// With the pupil seen whole, a line found lower than ABOVE_PUPIL_B of its minor semi-axis above its centre is searched
-/// for again above the pupil (rows from the band's top to ABOVE_PUPIL_PX px above the pupil), and the line found there
+/// With the pupil seen whole, a line found lower than ABOVE_PUPIL_B of its height above its centre (Pupil::half_height,
+/// written b below: the minor semi-axis for a pupil lying flat) is searched for again above the pupil (rows from the
+/// band's top to ABOVE_PUPIL_PX px above the pupil), and the line found there
 /// replaces it if it is not pushed against that band's edge and its inlier share is at least the first one's: a
 /// stronger bright -> dark step lower down took the search there. It was 0.5 b up to 0.8.2-beta.3: on a wide-open eye
 /// the first line can sit on the pupil's own blurred top edge, 1.05 to 1.21 b above its centre (two recordings from
@@ -142,6 +143,11 @@ const OUTLINE_ON_RIM_PX: f64 = 1.5;
 /// more and more shallow squints, where a lid that grazes the pupil's top (vis still over UPPER_WHOLE_VIS) has its edge
 /// outside the second band, which then takes a crease or the lashes above: at 1.3 b on 61% of the developer's squint
 /// frames, and 1.4 b loses 0.47 pt of squint and a blink.
+/// The height, not the minor semi-axis: a pupil fitted standing up (a wearer's right eye, 2026-11-28: 23 px tall and
+/// 17 px wide) has its top edge 1.27 to 1.33 minor semi-axes above its centre, and the first line sat there on 57 idle
+/// frames away from blinks: the skin line dropped from 0.73 to 0.40 for one to six frames at a time. With the height
+/// none of them do. Over 16 recordings of that wearer, 4.7% of the frames get another line (81% of them a higher one),
+/// and their dips of the skin line by more than 0.15 from its 0.4 s median fall from 850 to 751.
 /// A tester with lens inserts (a recording of 2026-10-23, a brightly lit sclera and glints from the inserts, long upper
 /// lashes) had the line under the pupil's centre in 76% / 77% of the normal frames and 86% / 96% of the widen frames,
 /// and most of the rest just above the centre: live read the widened eye as nearly shut (skin line 0.05 R), and its
@@ -461,6 +467,14 @@ fn ray_to_ellipse(c: (f64, f64), th: f64, e: &Ellipse) -> f64 {
         return f64::NAN;
     }
     (-be + disc.sqrt()) / (2.0 * al)
+}
+
+impl Pupil {
+    /// How far the ellipse reaches above (and below) its centre: `b` for a pupil lying flat, `a` for one standing up.
+    fn half_height(&self) -> f64 {
+        let t = self.ell.angle_deg.to_radians();
+        0.5 * (self.ell.a * t.sin()).hypot(self.ell.b * t.cos())
+    }
 }
 
 /// One lid line: quadratic over the iris columns, its height at the pupil column, inlier share, edge strength, and
@@ -1501,8 +1515,9 @@ impl Extractor {
             *slot = self.lid_line(p, (xa, xb), (ya, yb), gy_ok, which == 0);
         }
         let [mut upper, lower] = out;
-        if whole && let Some(low) = upper.filter(|u| !u.on_edge() && u.y_at > cy - ABOVE_PUPIL_B * p.b) {
-            let band = (pint((cy - 2.1 * r).max(4.0)), pint(cy - p.b - ABOVE_PUPIL_PX));
+        let h = p.half_height();
+        if whole && let Some(low) = upper.filter(|u| !u.on_edge() && u.y_at > cy - ABOVE_PUPIL_B * h) {
+            let band = (pint((cy - 2.1 * r).max(4.0)), pint(cy - h - ABOVE_PUPIL_PX));
             if let Some(u) = self.lid_line(p, (xa, xb), band, gy_ok, true).filter(|u| !u.on_edge() && u.frac >= low.frac) {
                 upper = Some(u);
             }

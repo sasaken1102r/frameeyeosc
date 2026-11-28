@@ -267,7 +267,7 @@ const RIDGE_SCALES: [usize; 3] = [3, 5, 7];
 /// from the ratio), and by less than 0.01 elsewhere; on the normal steps and in the free recordings by -0.111 (night
 /// cue right eye), -0.032 (2026-11-27 right eye), -0.019 (11-28 left eye), -0.011 (night free left eye), +0.003 (clean
 /// inserts' right eye) and +0.001 (2026-11-27 left eye, relaxed free left eye), the rest by 0.001 or less.
-pub const WIDE_LINE_FAR: f64 = 0.55;
+const WIDE_LINE_FAR: f64 = 0.55;
 const WIDE_LINE_NEAR: f64 = 8.0;
 const WIDE_LINE_FRAC: f64 = 0.7;
 const WIDE_LINE_REL: f64 = 0.4;

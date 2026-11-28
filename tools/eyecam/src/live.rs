@@ -1941,16 +1941,19 @@ impl Sample {
         // A frame whose upper lid line was pushed against its band's edge is left out (its 5-frame medians may still
         // have a value from the frames around it).
         let edge = o.f.upper_edge;
+        // A partial pupil of the fallback levels (feat::Diag::fallback_partial) counts for the lids, as live, but gives
+        // no pupil size or iris radius
+        let whole = o.f.ok_pupil && !o.f.diag.fallback_partial;
         Sample {
             label,
             ok: o.f.ok_pupil,
             skin: if edge { f64::NAN } else { o.skin_up },
             ap: if edge { f64::NAN } else { o.aperture },
-            pd: if o.f.ok_pupil { 2.0 * o.f.pupil_a / o.r } else { f64::NAN },
+            pd: if whole { 2.0 * o.f.pupil_a / o.r } else { f64::NAN },
             pitch: o.pitch,
             lower_px: o.f.lower_y,
             r: o.r,
-            iris_r: if o.f.ok_pupil && o.f.iris_n >= 4 { o.f.iris_r } else { f64::NAN },
+            iris_r: if whole && o.f.iris_n >= 4 { o.f.iris_r } else { f64::NAN },
             t,
             seen: Seen::of(o),
             frac: o.f.upper_frac,
@@ -4528,6 +4531,37 @@ mod tests {
         img
     }
 
+    /// feat's `temple_eye` (a pupil at (250, 200), radius 20, the iris on its temporal side 10 over it and joined to the
+    /// shading by a dark channel: only the fallback finds it), with `lidded` a lid (26) over it above y 192 (feat's
+    /// `lidded_temple_eye`: only part of the pupil).
+    fn temple_frame(lidded: bool) -> Vec<u8> {
+        let (px, py) = (250.0, 200.0);
+        let mut img = vec![0u8; vision::W * vision::H];
+        for y in 0..vision::H {
+            for x in 0..vision::W {
+                let d = (x as f64 - px).hypot(y as f64 - py);
+                let mut v = if x < 215 { 8 } else { 150 };
+                if d < 45.0 {
+                    v = if (x as f64) < px { 34 } else { 90 };
+                    if (y as f64 - py).abs() < 5.0 && (x as f64) < px {
+                        v = 28;
+                    }
+                }
+                if d < 20.0 {
+                    v = 24;
+                }
+                if lidded && d < 45.0 && (y as f64) < py - 8.0 {
+                    v = 26;
+                }
+                if x >= 350 {
+                    v = 4;
+                }
+                img[y * vision::W + x] = v;
+            }
+        }
+        img
+    }
+
     #[test]
     fn partial_pupils_of_the_fallback_levels_do_not_teach_the_open_eye() {
         let p = Params::default();
@@ -4554,22 +4588,18 @@ mod tests {
         assert!(outs.iter().all(whole), "{:?}", outs[0].f.diag);
         let after = learnt(&e);
         assert!(after.0 > before.0 && after.3 > before.3 && after.4 > before.4, "{before:?} {after:?}");
-        // A partial one (feat's sparse wedge: the fallback's best reaches 49 of 64 rays) is kept for the lids and the
-        // box, but the open eye's pupil, iris and box levels are not learnt from it, and it is no pupil for the gaze or
-        // the pupil's size
+        // A partial one where no pass finds anything (feat's lidded temple picture: the lower part of the pupil) is
+        // kept for the lids and the box, but the open eye's pupil, iris and box levels are not learnt from it, and it
+        // is no pupil for the gaze or the pupil's size
         let mut e = EyeEngine::default();
-        let round = cored_frame(270.0, 36.0, |_, _| 90);
-        let wedge = cored_frame(270.0, 36.0, |phi, d| {
-            if phi < 40.0 { if d < 1.36 { 60 } else { 31 } } else if phi < 110.0 { 35 } else { 90 }
-        });
-        assert!(run(&mut e, &round, 180).iter().all(|o| o.f.ok_pupil && !o.f.diag.fallback));
-        // (frame by frame: now and then the fallback's best on this picture is whole, and then counts)
+        let (open, lidded) = (temple_frame(false), temple_frame(true));
+        assert!(run(&mut e, &open, 180).iter().all(|o| o.f.ok_pupil && o.f.diag.fallback && o.f.gaze_pupil()));
         let bits = |e: &EyeEngine| [e.a_open.value, e.r_est.value, e.box_open.value, e.last_pd].map(f64::to_bits);
         assert!(e.last_pd.is_finite() && e.r_est.value.is_finite());
         let mut partial = 0;
         for _ in 0..90 {
             let (before, values) = (learnt(&e), bits(&e));
-            let o = run(&mut e, &wedge, 1).remove(0);
+            let o = run(&mut e, &lidded, 1).remove(0);
             assert!(o.f.ok_pupil && o.f.diag.fallback && !o.closed, "{:?}", o.f.diag);
             if o.f.diag.fallback_partial {
                 partial += 1;

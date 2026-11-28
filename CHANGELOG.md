@@ -2,11 +2,13 @@
 
 ## Unreleased
 
-- Fixed: with the eye cameras, a headset whose proximity sensor reads low while worn could be taken as put on again over and over, each time starting over on what the eye cameras learn for each wear (the open-eye levels, learnt again only from about 30 s of open eyes; until then Valve's values are used). This happened when the reading stayed at or below the worn line (`--prox-min`, 20) for 10 s and then went above it while the eyes were shut or not seen. Now such a dip no longer counts as putting the headset on again when the eye cameras' frames kept coming all through it: taking the headset off normally stops SteamVR's eye tracker, and with it the frames. The line stays at 20. Taking the headset off so the frames stop is a new wear as before
-  - In one person's night asleep in the headset (SteamVR saw it worn all along), the reading was at or below 20 for 68% of the time and this happened 863 times in 10 h.
-  - Not seen any more: a headset set aside with SteamVR's eye tracker still running, then put back on without the frames stopping. That wear keeps the levels learnt before; "Relearn my eyes" on the Eye cameras tab learns them again (about 30 s)
+- Fixed: with the eye cameras, a headset whose proximity sensor reads low while worn could be taken as put on again over and over, each time starting over on what the eye cameras learn for each wear (the open-eye levels, learnt again only from about 30 s of open eyes; until then Valve's values are used). This happened when the reading stayed at or below the worn line (`--prox-min`, 20) for 10 s and then went above it while the eyes were shut or not seen. Two changes:
+  - The worn line is now your headset's own, the one SteamVR itself uses: 0.8 times the proximity value SteamVR's server log gives for the headset (`Proximity sensing enable: proxfar N` in `~/.local/share/Steam/logs/vrserver.txt`, a per-headset factory value), for example 11.2 or 7.2. SteamVR's eye tracker, and with it the eye cameras, normally runs and stops on that same line. When the log doesn't say (or the line would come out above 20), it stays 20. The journal says which line is used when the eye-camera tool starts, and the panel's Diagnostics shows it beside the reading. `--prox-min` still sets it by hand
+  - A dip under the line no longer counts as putting the headset on again (or as taking it off, for `headset_off_count`) when the eye cameras' frames kept coming all through it: taking the headset off normally stops SteamVR's eye tracker, and with it the frames. Taking it off so the frames stop is a new wear as before
+  - In one person's night asleep in the headset (SteamVR saw it worn all along), the reading was at or below 20 for 68% of the time and this happened 863 times in 10 h. Their headset's own line is 7.2, and their readings stayed at or below it for only a few seconds at a time
+  - Still not seen: a headset set aside with SteamVR's eye tracker still running, then put back on without the frames stopping. That wear keeps the levels learnt before; "Relearn my eyes" on the Eye cameras tab learns them again (about 30 s)
   - The journal says `proximity: worn again after … but the eye frames kept coming all along: no new-wear hint` for each such dip
-- Panel, Diagnostics: the proximity row shows a `--prox-min` with a fraction as it is (12.5, not 13)
+- Panel, Diagnostics: the proximity row shows a worn line with a fraction as it is (11.2, not 11)
 
 ## 0.11.0-beta.2 (2026-11-28)
 

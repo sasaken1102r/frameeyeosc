@@ -118,15 +118,16 @@ pub enum CollectKind {
 /// `headset_off_count`; the panel's "Help train the AI" tells recordings made in one wear from ones with the headset
 /// taken off between). Off for NEW_WEAR_OFF_S or more, as the new-wear hints see it: the eye frames stopped (idle with
 /// live processing on, which keeps looking at them), or the proximity sensor read not worn after it had read worn (a
-/// face it never reaches the threshold on never counts by it). Measured on a clock that runs through suspend
-/// (taking the headset off lets the Frame sleep). One taking-off counts once, when the headset is worn again: the
-/// frames back, or the sensor reading worn, whichever comes first. (Unlike the proximity hint, ProxOff, the sensor
-/// counts here even when the eye frames kept coming.)
+/// face it never reaches the threshold on never counts by it) while the eye frames didn't keep coming all through it
+/// (the same rule as the proximity hint, ProxOff: a dip under the threshold while SteamVR's eye tracker kept running is
+/// no taking-off). Measured on a clock that runs through suspend (taking the headset off lets the Frame sleep). One
+/// taking-off counts once, when the headset is worn again: the frames back, or the sensor reading worn, whichever
+/// comes first.
 #[derive(Debug, Default)]
 pub struct OffCount {
     count: u64,
     frames_lost: Option<f64>,
-    prox_off: Option<f64>,
+    prox_off: ProxOff,
     prox_worn_seen: bool,
 }
 
@@ -143,19 +144,12 @@ impl OffCount {
         }
     }
 
-    /// A proximity reading: worn (above --prox-min), not worn, or None when it can't be read.
-    pub fn prox(&mut self, worn: Option<bool>, now: f64) {
-        match worn {
-            Some(true) => {
-                self.prox_worn_seen = true;
-                if self.prox_off.take().is_some_and(|t| now - t >= NEW_WEAR_OFF_S) {
-                    self.worn_again();
-                }
-            }
-            Some(false) if self.prox_worn_seen => {
-                self.prox_off.get_or_insert(now);
-            }
-            _ => {}
+    /// A proximity reading: worn (above --prox-min), not worn, or None when it can't be read (ignored), with whether
+    /// the eye frames kept coming since the last one (as ProxOff::reading).
+    pub fn prox(&mut self, worn: Option<bool>, frames: bool, now: f64) {
+        self.prox_worn_seen |= worn == Some(true);
+        if worn.is_some() && self.prox_worn_seen && self.prox_off.reading(worn, frames, now) == Some(WornAgain::Hint) {
+            self.worn_again();
         }
     }
 
@@ -168,22 +162,25 @@ impl OffCount {
     fn worn_again(&mut self) {
         self.count += 1;
         self.frames_lost = None;
-        self.prox_off = None;
+        self.prox_off.forget();
     }
 }
 
 /// The proximity sensor's new-wear hint ("the proximity sensor says worn again", `Msg::NewWear`): worn after
-/// NEW_WEAR_OFF_S or more of not worn, unless the eye frames kept coming all through the not-worn stretch. Taking the
-/// headset off normally stops them: SteamVR stops its eye tracker, and idle loses the ring LOST_AFTER later (on the
-/// developer's Frame, 2026-11-26..28, 11 of SteamVR's "HMD off" with a ring locked, each followed by "eye frames
-/// stopped" 2 s later). A reading that only dips while the frames run is a face the sensor reads low on. One person's Frame worn overnight (SteamVR said
-/// worn for 9.9 h without a break) read a median of 17.5, at or below the default --prox-min 20 in 68% of the
-/// samples, and the hint came 909 times in 10 h, 863 of them taken as a new wear (the eyes shut: the engines and the
-/// wear's open-eye levels reset, learnt again only from 30 s of open eyes). On the developer's Frame 221 of 236 hints
-/// over a week (2026-11-21..28) came with the frames running for at least 10 s before them, 216 taken as a new wear.
-/// A taking-off the frames show is a new wear by its own hints: "the eye frames came back", and the worker's
-/// NEW_WEAR_GAP. What isn't seen: a headset set aside with SteamVR's eye tracker still running (its own threshold is
-/// lower than --prox-min) and put back on without the frames stopping.
+/// NEW_WEAR_OFF_S or more of not worn, unless the eye frames kept coming all through the not-worn stretch (idle: a
+/// ring locked, and no slot without a change for its FRAMES_PAUSE, 1 s). Taking the headset off normally stops them:
+/// SteamVR stops its eye tracker, and idle loses the ring LOST_AFTER later (on the developer's Frame, 2026-11-26..28,
+/// 11 of SteamVR's "HMD off" with a ring locked, each followed by "eye frames stopped" 2 s later); a stop of a second
+/// or more counts even when the ring isn't lost (the empty-headset put-on below NEW_WEAR_OFF_S stopped them for 5 s).
+/// A reading that only dips while the frames run is a face the sensor reads low on: with --prox-min at SteamVR's own
+/// cut (eyecam-rec's default) such dips are short, but at the old fixed 20 one person's Frame worn overnight (SteamVR
+/// said worn for 9.9 h without a break) read a median of 17.5, at or below 20 in 68% of the samples, and the hint
+/// came 909 times in 10 h, 863 of them taken as a new wear (the eyes shut: the engines and the wear's open-eye levels
+/// reset, learnt again only from 30 s of open eyes). On the developer's Frame 221 of 236 hints over a week
+/// (2026-11-21..28, at 20) came with the frames running for at least 10 s before them, 216 taken as a new wear. A
+/// taking-off the frames show is a new wear by its own hints: "the eye frames came back" (after LOST_AFTER), and the
+/// worker's NEW_WEAR_GAP. What isn't seen: a headset set aside with SteamVR's eye tracker still running (the sensor
+/// above SteamVR's cut with nobody in it) and put back on without the frames stopping for a second.
 #[derive(Debug, Default)]
 pub struct ProxOff {
     /// Since when the sensor says not worn, and whether the eye frames have kept coming since.
@@ -1512,24 +1509,24 @@ mod tests {
     fn off_count_counts_each_taking_off_once() {
         let mut o = OffCount::default();
         // The frames stop for 30 s (the sensor reading off meanwhile too): one, when either says worn again
-        o.prox(Some(true), 0.0);
+        o.prox(Some(true), false, 0.0);
         o.frames_lost(1.0);
-        o.prox(Some(false), 2.0);
-        o.prox(Some(false), 20.0);
+        o.prox(Some(false), false, 2.0);
+        o.prox(Some(false), false, 20.0);
         o.frames_back(31.0);
         assert_eq!(o.count(), 1);
-        o.prox(Some(true), 32.0);
+        o.prox(Some(true), false, 32.0);
         assert_eq!(o.count(), 1);
         // A short gap (the tracker pausing, a glance under the headset) is no taking-off
         o.frames_lost(40.0);
         o.frames_back(45.0);
-        o.prox(Some(false), 50.0);
-        o.prox(Some(true), 55.0);
+        o.prox(Some(false), false, 50.0);
+        o.prox(Some(true), false, 55.0);
         assert_eq!(o.count(), 1);
         // The sensor alone (live processing off: no frames to go by)
-        o.prox(Some(false), 60.0);
-        o.prox(Some(false), 75.0);
-        o.prox(Some(true), 76.0);
+        o.prox(Some(false), false, 60.0);
+        o.prox(Some(false), false, 75.0);
+        o.prox(Some(true), false, 76.0);
         assert_eq!(o.count(), 2);
         // Asleep in between: the boot clock jumped, the frames come back after it
         o.frames_lost(100.0);
@@ -1537,16 +1534,39 @@ mod tests {
         assert_eq!(o.count(), 3);
         // A sensor that can't be read, or one that never read worn, doesn't count
         let mut low = OffCount::default();
-        low.prox(Some(false), 0.0);
-        low.prox(Some(false), 60.0);
-        low.prox(None, 61.0);
-        low.prox(Some(true), 62.0);
+        low.prox(Some(false), false, 0.0);
+        low.prox(Some(false), false, 60.0);
+        low.prox(None, false, 61.0);
+        low.prox(Some(true), false, 62.0);
         assert_eq!(low.count(), 0);
     }
 
     #[test]
+    fn off_count_leaves_out_dips_with_the_frames_coming() {
+        // One reading a second; `frames`: the eye frames kept coming since the last one (idle's FRAMES_PAUSE)
+        let mut o = OffCount::default();
+        o.prox(Some(true), true, 0.0);
+        // Asleep in it: 12 s under the threshold while SteamVR's eye tracker kept running, twice
+        for start in [1, 30] {
+            for k in start..start + 12 {
+                o.prox(Some(false), true, k as f64);
+            }
+            o.prox(Some(true), true, (start + 12) as f64);
+        }
+        assert_eq!(o.count(), 0);
+        // The same dip with the frames pausing once (SteamVR's eye tracker off and on again, the ring not lost):
+        // taken off
+        for k in 60..72 {
+            o.prox(Some(false), k != 65, k as f64);
+        }
+        o.prox(Some(true), true, 72.0);
+        assert_eq!(o.count(), 1);
+    }
+
+    #[test]
     fn prox_hint_only_when_the_frames_did_not_keep_coming() {
-        // One reading a second, as idle's; `frames` is idle's pump (a ring locked, its frames not stopped)
+        // One reading a second, as idle's; `frames`: a ring locked, no slot without a change for FRAMES_PAUSE since
+        // the last reading
         let run = |readings: &[(Option<bool>, bool)]| {
             let mut p = ProxOff::default();
             readings.iter().enumerate().filter_map(|(k, &(worn, frames))| p.reading(worn, frames, k as f64)).collect::<Vec<_>>()
@@ -1566,6 +1586,13 @@ mod tests {
         off[3..].fill(true);
         off[4..7].fill(false);
         assert_eq!(run(&stretch(&off)), [WornAgain::Hint]);
+        // The empty-headset put-on (2026-10-24: the frames stopped for about 5 s): seen at every check from the first
+        // second without a slot change (FRAMES_PAUSE) to the last, so 4 of them; one is enough: the hint
+        for gap in [4..8, 6..7] {
+            let mut put_on = [true; 12];
+            put_on[gap].fill(false);
+            assert_eq!(run(&stretch(&put_on)), [WornAgain::Hint]);
+        }
         // Stopped only at the very reading that says worn again (the pump lost just then): the hint
         let mut last = stretch(&[true; 12]);
         last.last_mut().unwrap().1 = false;

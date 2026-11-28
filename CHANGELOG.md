@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Eye cameras: where the usual search finds no pupil, or only part of it, it searches once more at lower dark thresholds with a finer edge test, so a pupil turned toward the ear, where the iris is shaded about as dark as the pupil, can be found. The idea and its first numbers come from @koma-cute's PR #59, measured on their own eyes (with lens inserts the pupil was found looking 10-30° toward the ear on 96-98% of frames, against 20-62% before; the pulsing pupil circle fell to about a quarter). Rebuilt for 0.11 with these changes:
+  - A pupil it sees only partly (a squint, a half-open eye) is used for the eyelids, but not for the gaze, the pupil size or what the eye cameras learn about the open eye, and only near where the pupil last was
+  - While the eye reads closed, and once no pupil has been found for 0.3 s, it runs only every 0.1 s
+  - A pupil ellipse much larger than the dark blob it came from is no longer taken
+  - In the developer's own replays (one person, 7 recordings), the eye cameras have probably found the pupil a little more often (80.5% to 84.2% of frames). A held squint has mostly gone out as a squint rather than closed (the left eye's closed share in its second 30 s fell from 25% to 10%), and one eye's false squint in normal steps went away. Blinks and closes looked as before, and the gaze recordings gave the same pupil centres for the gaze. It costs about 1-9% more processing per frame. Neither of us has seen it on other faces yet
+
 ## 0.11.0-beta.2 (2026-11-28)
 
 New in the panel: "Enlarge cameras" on the eye preview shows only the two eye cameras' pictures, large over the whole panel, for taking screenshots of them. Everything else is as in 0.11.0-beta.1.

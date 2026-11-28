@@ -1215,10 +1215,10 @@ fn idle(
     let mut deferred: Vec<Request> = Vec::new();
     let mut next_check = 0.0;
     let mut next_search = 0.0;
-    // The eye frames stopped and have not come back yet, and since when the proximity sensor says not worn: either
-    // ending may be a new wear (livesvc::NEW_WEAR_OFF_S).
+    // The eye frames stopped and have not come back yet, and the proximity sensor saying not worn: either ending may
+    // be a new wear (livesvc::NEW_WEAR_OFF_S; the sensor's only when the frames didn't keep coming, livesvc::ProxOff).
     let mut came_back = false;
-    let mut prox_off_since: Option<f64> = None;
+    let mut prox_off = livesvc::ProxOff::default();
     let waiting = || if live.on { status::search_message("") } else { "待機中" };
     let mut state: (&'static str, String) = ("idle", waiting().into());
     // The buffers are held from here on: say so right away (the first search can take a while).
@@ -1362,7 +1362,7 @@ fn idle(
             }
             next_check = 0.0;
             // The sensor was not watched meanwhile.
-            prox_off_since = None;
+            prox_off.forget();
         }
 
         let now = now_raw();
@@ -1427,16 +1427,17 @@ fn idle(
             }
             off.prox(reading.map(|v| v > args.prox_min), eyecam::now_boot());
             let off_count = off.count();
-            match reading {
-                Some(v) if v > args.prox_min => {
-                    if prox_off_since.take().is_some_and(|off| now - off >= livesvc::NEW_WEAR_OFF_S) && live.on {
-                        live.send(Msg::NewWear("the proximity sensor says worn again"));
-                    }
+            // (a pump lost since the last check is seen here: losing it sets next_check to 0)
+            match prox_off.reading(reading.map(|v| v > args.prox_min), pump.is_some(), now) {
+                Some(livesvc::WornAgain::Hint) if live.on => {
+                    live.send(Msg::NewWear("the proximity sensor says worn again"));
                 }
-                Some(_) => {
-                    prox_off_since.get_or_insert(now);
-                }
-                None => prox_off_since = None,
+                Some(livesvc::WornAgain::FramesKept(secs)) if live.on => eprintln!(
+                    "proximity: worn again after {secs:.0} s not above {}, but the eye frames kept coming all along: \
+                     no new-wear hint",
+                    args.prox_min
+                ),
+                _ => {}
             }
             let locked = pump.as_ref().is_some_and(|p| now - p.last_change < 1.0);
             let searching = live.on && pump.is_none();

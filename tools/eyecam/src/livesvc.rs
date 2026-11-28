@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 /// re-center that followed failed three times on an eye the eye server read shut).
 const NEW_WEAR_GAP: f64 = 10.0;
 /// eyecam-rec also says when a new wear may have begun (`Msg::NewWear`): the eye frames came back after they stopped,
-/// however short the gap, or the proximity sensor says worn after NEW_WEAR_OFF_S of not worn. It is taken as one
+/// however short the gap, or the proximity sensor says worn after NEW_WEAR_OFF_S of not worn while the frames didn't
+/// keep coming all through it (ProxOff). It is taken as one
 /// (as after NEW_WEAR_GAP) unless an eye looks worn: the pupil in at least NEW_WEAR_KEEP_SHARE of its frames over the
 /// last NEW_WEAR_LOOK_S, and the engine's iris radius within NEW_WEAR_R of the wear history's median (when there is a
 /// history). Then the HMD was worn all along (the sensor reads 0 to 15 for a second or two while worn, looking up,
@@ -119,7 +120,8 @@ pub enum CollectKind {
 /// live processing on, which keeps looking at them), or the proximity sensor read not worn after it had read worn (a
 /// face it never reaches the threshold on never counts by it). Measured on a clock that runs through suspend
 /// (taking the headset off lets the Frame sleep). One taking-off counts once, when the headset is worn again: the
-/// frames back, or the sensor reading worn, whichever comes first.
+/// frames back, or the sensor reading worn, whichever comes first. (Unlike the proximity hint, ProxOff, the sensor
+/// counts here even when the eye frames kept coming.)
 #[derive(Debug, Default)]
 pub struct OffCount {
     count: u64,
@@ -167,6 +169,63 @@ impl OffCount {
         self.count += 1;
         self.frames_lost = None;
         self.prox_off = None;
+    }
+}
+
+/// The proximity sensor's new-wear hint ("the proximity sensor says worn again", `Msg::NewWear`): worn after
+/// NEW_WEAR_OFF_S or more of not worn, unless the eye frames kept coming all through the not-worn stretch. Taking the
+/// headset off normally stops them: SteamVR stops its eye tracker, and idle loses the ring LOST_AFTER later (on the
+/// developer's Frame, 2026-11-26..28, 11 of SteamVR's "HMD off" with a ring locked, each followed by "eye frames
+/// stopped" 2 s later). A reading that only dips while the frames run is a face the sensor reads low on. One person's Frame worn overnight (SteamVR said
+/// worn for 9.9 h without a break) read a median of 17.5, at or below the default --prox-min 20 in 68% of the
+/// samples, and the hint came 909 times in 10 h, 863 of them taken as a new wear (the eyes shut: the engines and the
+/// wear's open-eye levels reset, learnt again only from 30 s of open eyes). On the developer's Frame 221 of 236 hints
+/// over a week (2026-11-21..28) came with the frames running for at least 10 s before them, 216 taken as a new wear.
+/// A taking-off the frames show is a new wear by its own hints: "the eye frames came back", and the worker's
+/// NEW_WEAR_GAP. What isn't seen: a headset set aside with SteamVR's eye tracker still running (its own threshold is
+/// lower than --prox-min) and put back on without the frames stopping.
+#[derive(Debug, Default)]
+pub struct ProxOff {
+    /// Since when the sensor says not worn, and whether the eye frames have kept coming since.
+    since: Option<(f64, bool)>,
+}
+
+/// What ProxOff::reading says when the sensor reads worn again after NEW_WEAR_OFF_S or more of not worn.
+#[derive(Debug, PartialEq)]
+pub enum WornAgain {
+    /// Send the hint: the frames stopped meanwhile, or weren't coming at the start (no ring locked yet, live off).
+    Hint,
+    /// No hint: the frames kept coming all through these seconds of not worn.
+    FramesKept(f64),
+}
+
+impl ProxOff {
+    /// A proximity reading at `now` (worn above --prox-min, not worn, None when it can't be read), with whether the
+    /// eye frames are coming in (a ring locked whose frames haven't stopped). Some at the end of a not-worn stretch of
+    /// NEW_WEAR_OFF_S or more.
+    pub fn reading(&mut self, worn: Option<bool>, frames: bool, now: f64) -> Option<WornAgain> {
+        match worn {
+            Some(true) => {
+                let (since, kept) = self.since.take()?;
+                let off = now - since;
+                let kept = kept && frames;
+                (off >= NEW_WEAR_OFF_S).then_some(if kept { WornAgain::FramesKept(off) } else { WornAgain::Hint })
+            }
+            Some(false) => {
+                let s = self.since.get_or_insert((now, frames));
+                s.1 &= frames;
+                None
+            }
+            None => {
+                self.since = None;
+                None
+            }
+        }
+    }
+
+    /// The sensor wasn't watched meanwhile (a recording or calibration): start over.
+    pub fn forget(&mut self) {
+        self.since = None;
     }
 }
 
@@ -1483,6 +1542,62 @@ mod tests {
         low.prox(None, 61.0);
         low.prox(Some(true), 62.0);
         assert_eq!(low.count(), 0);
+    }
+
+    #[test]
+    fn prox_hint_only_when_the_frames_did_not_keep_coming() {
+        // One reading a second, as idle's; `frames` is idle's pump (a ring locked, its frames not stopped)
+        let run = |readings: &[(Option<bool>, bool)]| {
+            let mut p = ProxOff::default();
+            readings.iter().enumerate().filter_map(|(k, &(worn, frames))| p.reading(worn, frames, k as f64)).collect::<Vec<_>>()
+        };
+        let worn = (Some(true), true);
+        let low = |frames| (Some(false), frames);
+        let stretch = |frames: &[bool]| -> Vec<(Option<bool>, bool)> {
+            [worn].into_iter().chain(frames.iter().map(|&f| low(f))).chain([worn]).collect()
+        };
+        // A dip of 12 s with the frames coming all along (a face the sensor reads low on): no hint
+        assert_eq!(run(&stretch(&[true; 12])), [WornAgain::FramesKept(12.0)]);
+        // The same dip with the frames stopped from its 4th second (the headset taken off): the hint
+        let mut off = [true; 12];
+        off[3..].fill(false);
+        assert_eq!(run(&stretch(&off)), [WornAgain::Hint]);
+        // Stopped for a while and back before the end (taken off, put back on with the sensor still low): the hint
+        off[3..].fill(true);
+        off[4..7].fill(false);
+        assert_eq!(run(&stretch(&off)), [WornAgain::Hint]);
+        // Stopped only at the very reading that says worn again (the pump lost just then): the hint
+        let mut last = stretch(&[true; 12]);
+        last.last_mut().unwrap().1 = false;
+        assert_eq!(run(&last), [WornAgain::Hint]);
+        // No frames yet when the stretch began (starting up, no ring locked; live processing off): the hint, as before
+        let mut start = vec![low(false), low(false)];
+        start.extend([low(true); 10]);
+        start.push(worn);
+        assert_eq!(run(&start), [WornAgain::Hint]);
+        // Under NEW_WEAR_OFF_S: nothing either way
+        assert!(run(&stretch(&[true; 9])).is_empty());
+        assert!(run(&stretch(&[false; 9])).is_empty());
+        // Exactly NEW_WEAR_OFF_S counts
+        assert_eq!(run(&stretch(&[false; 10])), [WornAgain::Hint]);
+        // A sensor that can't be read forgets the stretch
+        let mut lost = stretch(&[false; 12]);
+        lost[6] = (None, false);
+        assert!(run(&lost).is_empty());
+        // Worn all along: nothing
+        assert!(run(&[worn; 30]).is_empty());
+        // Two dips in a row: each judged on its own frames
+        let mut two = stretch(&[true; 11]);
+        two.extend(stretch(&[false; 11]));
+        assert_eq!(run(&two), [WornAgain::FramesKept(11.0), WornAgain::Hint]);
+        // forget (a recording or calibration ran): the stretch starts over from the next reading
+        let mut p = ProxOff::default();
+        p.reading(Some(false), false, 0.0);
+        p.forget();
+        for k in 1..=10 {
+            assert_eq!(p.reading(Some(false), true, 100.0 + k as f64), None);
+        }
+        assert_eq!(p.reading(Some(true), true, 111.0), Some(WornAgain::FramesKept(10.0)));
     }
 
     #[test]

@@ -41,10 +41,11 @@ pub const NEW_WEAR_OFF_S: f64 = 10.0;
 const NEW_WEAR_LOOK_S: f64 = 10.0;
 const NEW_WEAR_KEEP_SHARE: f64 = 0.2;
 const NEW_WEAR_R: (f64, f64) = (0.75, 1.33);
-/// A taking-off ends (a new wear, counted in headset_off_count) only once the eyes are seen again: both eyes' pupil in
-/// at least EYES_SEEN_SHARE of their frames over the last EYES_SEEN_S, each eye's frames running without a break of
-/// EYES_SEEN_BREAK through it (EyeSeen). Until then the headset stays off: frames coming in without the eyes are an
-/// HMD lying somewhere with its eye cameras on. On the developer's Frame (2026-11-29) a headset put on the desk read
+/// A taking-off ends (a new wear, counted in headset_off_count) only once the eyes are seen again (EyesSeen): both eyes'
+/// pupil in at least EYES_SEEN_SHARE of their frames over the last EYES_SEEN_S, or, the slow way in for eyes whose pupil
+/// is found less often, in at least EYES_SEEN_SLOW_SHARE over the last EYES_SEEN_SLOW_S; each eye's frames running
+/// without a break of EYES_SEEN_BREAK through it (EyeSeen). Until then the headset stays off: frames coming in without
+/// the eyes are an HMD lying somewhere with its eye cameras on. On the developer's Frame (2026-11-29) a headset put on the desk read
 /// 11.5 on the proximity sensor, just above SteamVR's cut (11.2), SteamVR started its eye cameras again, and 4 minutes
 /// of desk frames came in: taken as worn again, counted, and this wear's calibration dropped, while the real pick-up
 /// after it (a 4 s stop) went uncounted. Those desk frames had the pupil in 49% of the left eye's frames (iris radius
@@ -55,12 +56,22 @@ const NEW_WEAR_R: (f64, f64) = (0.75, 1.33);
 /// recording), so there is no radius check here. In those recordings (guided steps, 37 to 447 s each) the rule held
 /// at the first full second of every one, and its longest miss while worn was 1 to 17 s (eyes shut, looking far
 /// aside, one eye losing the pupil): a re-wear is counted about a second after the eyes are first seen, later if they
-/// are shut or squinted just then. Limits: an eye whose pupil is never found (a camera that doesn't see that eye) keeps
-/// the headset off for good after the first taking-off (no count, and the new wear waits; a calibration or `relearn`
-/// still ends it); a desk or case that gives both eyes pupils in most frames would still count. Squint, half-shut or
-/// shut eyes while worn never start an off: this only holds back the end of one the frames or the sensor began.
+/// are shut or squinted just then. The slow way in: eyes found in only a quarter to a half of their frames (a fit the
+/// pupil search struggles with) can go seconds without the fast rule holding. Pupils dropped at random from the second
+/// tester's two recordings and three of the developer's, down to about 37% of frames found: the fast rule alone took
+/// 1 to 6 s and then missed for 8 to 45 s; at about 25% it never held. The slow one holds after 9 s (its window full),
+/// and on all 31 of the developer's recordings and the tester's two, read with the fast one, the longest miss after
+/// the first "seen" went from 17 s to 13 s (most under 3 s). The desk's right eye (no pupil at all) fails both. The
+/// slow window starts over at the same break as the fast one: a stop of the frames is a stop whatever the window, and a
+/// blink or a squint doesn't stop them. Limits: an eye whose pupil is found in under about a quarter of its frames, or
+/// never (a camera that doesn't see that eye), keeps the headset off after the first taking-off for as long as that
+/// lasts (no count, and the new wear waits; a calibration or `relearn` still ends it); a desk or case that gives both
+/// eyes pupils in a quarter of their frames would still count. Squint, half-shut or shut eyes while worn never start an
+/// off: this only holds back the end of one the frames or the sensor began.
 const EYES_SEEN_S: f64 = 1.0;
 const EYES_SEEN_SHARE: f64 = 0.5;
+const EYES_SEEN_SLOW_S: f64 = 10.0;
+const EYES_SEEN_SLOW_SHARE: f64 = 0.25;
 const EYES_SEEN_BREAK: f64 = 0.25;
 /// An eye's published values are marked invalid when its frames stop for this long.
 const STALE_AFTER: f64 = 0.25;
@@ -553,15 +564,20 @@ impl PupilSeen {
     }
 }
 
-/// One eye's frames over the last EYES_SEEN_S, for "the eyes seen again" after a taking-off (EYES_SEEN_S): started over
-/// at a break of EYES_SEEN_BREAK in its frames.
-#[derive(Default)]
+/// One eye's frames over the last `span` s, for "the eyes seen again" after a taking-off (EyesSeen): started over at a
+/// break of EYES_SEEN_BREAK in its frames.
 struct EyeSeen {
+    span: f64,
+    share: f64,
     recent: std::collections::VecDeque<(f64, bool)>,
     seen: usize,
 }
 
 impl EyeSeen {
+    fn new(span: f64, share: f64) -> Self {
+        Self { span, share, recent: std::collections::VecDeque::new(), seen: 0 }
+    }
+
     /// A frame at `t` (camera clock, s), with the pupil or not.
     fn push(&mut self, t: f64, ok: bool) {
         if self.recent.back().is_some_and(|x| !(t - x.0 < EYES_SEEN_BREAK)) {
@@ -570,23 +586,49 @@ impl EyeSeen {
         }
         self.recent.push_back((t, ok));
         self.seen += ok as usize;
-        while self.recent.front().is_some_and(|x| t - x.0 > EYES_SEEN_S) {
+        while self.recent.front().is_some_and(|x| t - x.0 > self.span) {
             let (_, old) = self.recent.pop_front().unwrap();
             self.seen -= old as usize;
         }
     }
 
-    /// Seen at `t`: frames up to it (the last within EYES_SEEN_BREAK) running for nearly all of EYES_SEEN_S, the pupil
-    /// in at least EYES_SEEN_SHARE of them.
+    /// Seen at `t`: frames up to it (the last within EYES_SEEN_BREAK) running for nearly all of the span, the pupil
+    /// in at least its share of them.
     fn seen(&self, t: f64) -> bool {
         match (self.recent.front(), self.recent.back()) {
             (Some(first), Some(last)) => {
                 (t - last.0).abs() < EYES_SEEN_BREAK
-                    && last.0 - first.0 >= 0.9 * EYES_SEEN_S
-                    && self.seen as f64 >= EYES_SEEN_SHARE * self.recent.len() as f64
+                    && last.0 - first.0 >= 0.9 * self.span
+                    && self.seen as f64 >= self.share * self.recent.len() as f64
             }
             _ => false,
         }
+    }
+}
+
+/// Both eyes seen (EYES_SEEN_S): over the last second at EYES_SEEN_SHARE, or over the last EYES_SEEN_SLOW_S at
+/// EYES_SEEN_SLOW_SHARE.
+struct EyesSeen {
+    fast: [EyeSeen; 2],
+    slow: [EyeSeen; 2],
+}
+
+impl Default for EyesSeen {
+    fn default() -> Self {
+        let fast = || EyeSeen::new(EYES_SEEN_S, EYES_SEEN_SHARE);
+        let slow = || EyeSeen::new(EYES_SEEN_SLOW_S, EYES_SEEN_SLOW_SHARE);
+        Self { fast: [fast(), fast()], slow: [slow(), slow()] }
+    }
+}
+
+impl EyesSeen {
+    fn push(&mut self, eye: usize, t: f64, ok: bool) {
+        self.fast[eye].push(t, ok);
+        self.slow[eye].push(t, ok);
+    }
+
+    fn seen(&self, t: f64) -> bool {
+        self.fast.iter().all(|e| e.seen(t)) || self.slow.iter().all(|e| e.seen(t))
     }
 }
 
@@ -716,8 +758,8 @@ struct Worker {
     /// The same over NEW_WEAR_LOOK_S, and each engine's last iris radius (px), for `new_wear_hint`.
     wear_seen: [PupilSeen; 2],
     wear_r: [f64; 2],
-    /// Each eye's last second of frames (EYES_SEEN_S), and a taking-off waiting for the eyes before its new wear.
-    eyes: [EyeSeen; 2],
+    /// Each eye's last frames (EYES_SEEN_S), and a taking-off waiting for the eyes before its new wear.
+    eyes: EyesSeen,
     away: Option<Away>,
     pupil_offset: PupilOffset,
     pub pupil_conflicts: u64,
@@ -779,7 +821,7 @@ impl Worker {
             pupil_seen: [PupilSeen::default(), PupilSeen::default()],
             wear_seen: [PupilSeen::default(), PupilSeen::default()],
             wear_r: [f64::NAN; 2],
-            eyes: [EyeSeen::default(), EyeSeen::default()],
+            eyes: EyesSeen::default(),
             away: None,
             pupil_offset: PupilOffset::default(),
             pupil_conflicts: 0,
@@ -979,14 +1021,14 @@ impl Worker {
     /// Both eyes seen at their latest frames (EYES_SEEN_S).
     fn eyes_seen_now(&self) -> bool {
         let t = self.last_t[0].max(self.last_t[1]);
-        self.eyes.iter().all(|e| e.seen(t))
+        self.eyes.seen(t)
     }
 
     /// This eye's frame for EYES_SEEN_S: both eyes seen adds to Shared::eyes_seen (OffCount), and ends a taking-off
     /// waited on.
     fn eyes_frame(&mut self, eye: usize, t: f64, ok: bool) {
-        self.eyes[eye].push(t, ok);
-        if self.eyes.iter().all(|e| e.seen(t)) {
+        self.eyes.push(eye, t, ok);
+        if self.eyes.seen(t) {
             self.shared.eyes_seen.fetch_add(1, Ordering::Relaxed);
             self.end_away("both eyes seen again");
         }
@@ -1010,7 +1052,7 @@ impl Worker {
 
     /// The frames stopped (or aren't taken): the eyes are seen again only from frames after it.
     fn eyes_unseen(&mut self) {
-        self.eyes = [EyeSeen::default(), EyeSeen::default()];
+        self.eyes = EyesSeen::default();
     }
 
     /// eyecam-rec's hint that a new wear may have begun (NEW_WEAR_OFF_S): a new wear unless a calibration is running
@@ -2405,6 +2447,53 @@ mod tests {
         assert!(w.engines.iter().all(|e| !e.baseline_ready() && !e.relearning()));
         drop(w);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn eyes_seen_fast_and_slow_ways_in() {
+        // When both eyes first count as seen, with each eye's pupil in its `share` of the frames (spread evenly), `secs`
+        // s of frames at `fps` a second; None: never
+        let first = |share: [f64; 2], secs: f64, fps: f64| {
+            let mut e = EyesSeen::default();
+            for k in 0..(secs * fps) as usize {
+                let t = k as f64 / fps;
+                for (eye, share) in share.iter().enumerate() {
+                    e.push(eye, t, ((k + 1) as f64 * share).floor() > (k as f64 * share).floor());
+                }
+                if e.seen(t) {
+                    return Some(t);
+                }
+            }
+            None
+        };
+        for fps in [90.0, 15.0] {
+            // A wearer whose pupils are found as usual (70 to 78% on 2026-11-29): about a second
+            let t = first([0.75, 0.72], 30.0, fps).unwrap();
+            assert!((0.85..1.0).contains(&t), "{fps}: {t}");
+            // One whose pupils are found in about 30% of the frames: the slow way in, about 10 s
+            let t = first([0.3, 0.32], 30.0, fps).unwrap();
+            assert!((8.9..9.2).contains(&t), "{fps}: {t}");
+            // The desk of 2026-11-29 (the left eye's "pupil" in 49% of its frames, the right eye's in none), and one
+            // with a pupil-like spot in every left frame: never, by either rule, in 4 minutes
+            assert_eq!(first([0.49, 0.0], 240.0, fps), None);
+            assert_eq!(first([1.0, 0.0], 240.0, fps), None);
+            // Under a quarter on one eye: never either (the limit of the slow way in)
+            assert_eq!(first([0.75, 0.2], 60.0, fps), None);
+        }
+        // A stop of the frames starts both windows over: 8.5 s of a 30% wearer, a 0.3 s stop, then 10.5 s more
+        let mut e = EyesSeen::default();
+        let mut seen_at = None;
+        for k in 0..(19.0 * 90.0) as usize {
+            let t = k as f64 / 90.0 + if k as f64 / 90.0 >= 8.5 { 0.3 } else { 0.0 };
+            for eye in 0..2 {
+                e.push(eye, t, k % 10 < 3);
+            }
+            if seen_at.is_none() && e.seen(t) {
+                seen_at = Some(t);
+            }
+        }
+        let t = seen_at.unwrap();
+        assert!(t > 8.5 + 0.3 + 8.9, "only from the frames after the stop: {t}");
     }
 
     #[test]

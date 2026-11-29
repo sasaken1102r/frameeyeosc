@@ -1400,12 +1400,16 @@ fn idle(
             if let Some(p) = pump.take() {
                 cached = Some(p.ring);
             }
+            // The worker's new wears up to now count; those it pushes while this runs are dropped when it ends
+            // (livesvc::OffCount::worker_wears says why)
+            off.worker_wears(&live.shared, eyecam::now_boot(), true);
             let feed = if live.on { Some(&mut *live) } else { None };
             let back = std::mem::take(&mut came_back);
             let ended = record(b, &mut cached, args, Some(steps), &name, prox, Some(d), feed, mode, back).unwrap_or_else(|e| {
                 eprintln!("eyecam-rec: {e}");
                 Ended { dir: None, abort: None, failure: Some(format!("失敗した: {e}")), aborted: true, calib: None }
             });
+            off.worker_wears(&live.shared, eyecam::now_boot(), false);
             match ended.abort {
                 Some(a) if a.needs_grab() => return Some(a),
                 Some(Abort::Interrupted) => return None,
@@ -1501,9 +1505,7 @@ fn idle(
             // processing off there is nothing to wait for)
             // The worker's new wears from its hints first (each with Shared::eyes_seen then, so none is newer than the
             // count read after them): a taking-off the stretches here may not see (livesvc::OffCount::worker_wear)
-            for seen_at in live.shared.take_worker_wears() {
-                off.worker_wear(seen_at, eyecam::now_boot());
-            }
+            off.worker_wears(&live.shared, eyecam::now_boot(), true);
             let seen = live.on.then(|| live.shared.eyes_seen.load(Ordering::SeqCst));
             off.prox(reading.map(|v| v > args.prox_min), frames, eyecam::now_boot(), seen);
             off.eyes(seen);

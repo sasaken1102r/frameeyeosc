@@ -220,10 +220,30 @@ impl OffCount {
         if let Some(at) = self.waiting.take() {
             // (a taking-off here waits for the eyes: these are they)
             self.counted(at, seen_at.max(at));
-        } else if self.last.is_some_and(|(_, from, to)| (from..=to).contains(&seen_at)) {
-            // (the eyes that ended a wait here already counted)
+        } else if self.last.is_some_and(|(t, from, to)| (from..=to).contains(&seen_at) || now - t < NEW_WEAR_OFF_S) {
+            // (the eyes that ended a wait here already counted; or a new wear within NEW_WEAR_OFF_S of the last count,
+            // the same taking-off: the frames came back with the eyes and it was counted, then the sensor's hint a few
+            // seconds later finds both eyes seen but no eye looking worn over the last NEW_WEAR_LOOK_S, as the engines
+            // were just started fresh and have no iris radius yet. No taking-off of its own is that short: none here
+            // counts under NEW_WEAR_OFF_S, and the worker's needs NEW_WEAR_LOOK_S without a pupil.)
         } else {
             self.counted(seen_at, seen_at);
+        }
+    }
+
+    /// The worker's new wears waiting in `shared` (Shared::take_worker_wears), taken at `now` (boot clock s): counted
+    /// (worker_wear) when `counting`, else dropped. Idle counts them at each of its checks and just before a recording
+    /// or calibration starts, and drops those pushed while one ran: nothing is counted during them (as the stretches
+    /// here aren't watched then), and one counted afterwards would read as the headset taken off between two takes
+    /// when it was in the middle of one (the panel's "Help train the AI" compares the counts at a take's start and end).
+    /// What that can lose: a hint taken as a new wear just before the start whose eyes are seen only once it runs (the
+    /// start then read waiting_for_eyes, so that take's start count was unknown anyway), or a calibration started while
+    /// the worker waited (its start counts as the eyes seen).
+    pub fn worker_wears(&mut self, shared: &Shared, now: f64, counting: bool) {
+        for seen_at in shared.take_worker_wears() {
+            if counting {
+                self.worker_wear(seen_at, now);
+            }
         }
     }
 
@@ -2117,6 +2137,49 @@ mod tests {
         n += 500;
         o.worker_wear(n, 400.0);
         assert_eq!(o.count(), 6);
+    }
+
+    #[test]
+    fn off_count_takes_one_worker_wear_per_taking_off() {
+        let mut o = OffCount::default();
+        let mut n = 0u64;
+        for k in 0..10 {
+            n += 90;
+            o.prox(Some(true), true, k as f64, Some(n));
+            o.eyes(Some(n));
+        }
+        // A plain taking-off of 15 to 20 s: the frames stop for over 10 s and come back, both eyes are seen and it is
+        // counted; then the sensor's hint 1 to 5 s later, taken by the worker as a new wear with both eyes seen now
+        // (the engines just fresh, no iris radius: no eye "looks worn"), pushed past the counted span: still one
+        for late in [1.0, 3.0, 5.0] {
+            let t0 = 100.0 * (late + 1.0);
+            o.frames_lost(t0);
+            o.frames_back(t0 + 17.0, Some(n));
+            n += 90;
+            o.prox(Some(true), true, t0 + 18.0, Some(n));
+            o.eyes(Some(n));
+            let before = o.count();
+            n += 90 * late as u64;
+            o.worker_wear(n, t0 + 18.0 + late);
+            o.eyes(Some(n));
+            assert_eq!(o.count(), before, "the sensor's hint {late} s later");
+        }
+        assert_eq!(o.count(), 3);
+        // The worker's alone, 10 s or more after the last count: its own
+        n += 900;
+        o.worker_wear(n, 1000.0);
+        assert_eq!(o.count(), 4);
+        // Pushed while a recording or calibration ran: dropped (worker_wears with counting off), the ones after count
+        let shared = Shared::default();
+        shared.worker_wear();
+        shared.worker_wear();
+        o.worker_wears(&shared, 2000.0, false);
+        assert_eq!(o.count(), 4);
+        assert!(shared.take_worker_wears().is_empty(), "dropped, not kept for later");
+        shared.eyes_seen.store(n + 5000, Ordering::SeqCst);
+        shared.worker_wear();
+        o.worker_wears(&shared, 3000.0, true);
+        assert_eq!(o.count(), 5);
     }
 
     #[test]

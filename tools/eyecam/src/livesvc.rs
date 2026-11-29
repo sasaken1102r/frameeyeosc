@@ -1695,8 +1695,8 @@ mod tests {
         // (seen None: live processing off, nothing to wait for; with the eyes: off_count_waits_for_the_eyes)
         let mut o = OffCount::default();
         // The frames stop for 30 s (the sensor reading off meanwhile too): one, when either says worn again
-        o.prox(Some(true), false, 0.0);
-        o.frames_lost(1.0, None);
+        o.prox(Some(true), false, 0.0, None);
+        o.frames_lost(1.0);
         o.prox(Some(false), false, 2.0, None);
         o.prox(Some(false), false, 20.0, None);
         o.frames_back(31.0, None);

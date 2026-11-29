@@ -552,6 +552,10 @@ impl Lid {
     }
 }
 
+/// What `Extractor::lids` finds: the upper and lower lid lines, the margin's offset, and the widened lid's margin with
+/// its firm flag.
+type LidLines = (Option<Lid>, Option<Lid>, Option<f64>, Option<(Lid, bool)>);
+
 /// Where `Extractor::lid_line_in` looks for a line above another one (`wide_line`): rows `top` and below, down to
 /// `near` px above `curve`, the edges taken against `nrm`.
 struct Strip {
@@ -1698,7 +1702,7 @@ impl Extractor {
         xmax: f64,
         whole: bool,
         wide: bool,
-    ) -> (Option<Lid>, Option<Lid>, Option<f64>, Option<(Lid, bool)>) {
+    ) -> LidLines {
         self.lid_r = r;
         let cy = p.cy;
         let (xa, xb) = self.lid_cols(p, r, xmax);

@@ -605,6 +605,7 @@ impl FrameRate {
 ///   firm margin is found with the hold on and the line is less than twice that under it.
 /// - Frames without a pupil, and with a partial pupil of the fallback levels (whose lids read high), count as frames
 ///   without a margin: a blink keeps the hold, a close does not.
+///
 /// The open-eye levels are learnt from the usual line, not this one (EyeEngine::process).
 #[derive(Clone, Debug)]
 struct WideLine {

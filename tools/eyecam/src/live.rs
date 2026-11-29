@@ -602,7 +602,8 @@ impl FrameRate {
 ///   novelty rule, WIDE_LINE_NOVEL_S): a fold that stays put above a relaxed lid starts none. Only margins seen while no
 ///   hold was on feed that history, and the start of a hold clears it (the margins before it were the widen's), so a
 ///   second widen soon after the first is new again; frames without a pupil or with a partial pupil of the fallback
-///   levels feed none, and a look away, a new wear and a relearn clear it.
+///   levels feed none, and a new wear and a relearn clear it. A look away ends the hold but keeps the history (a fold
+///   seen before it is still seen before after it).
 /// - Once on, a fainter line (`wide_weak_y`) keeps it, and so does a usual line above `feat::WIDE_LINE_FIRST`.1 (the
 ///   raised lid itself, the line flickering between it and the iris's top); neither starts one.
 /// - Only with a level gaze (Valve pitch within PITCH_GATE of the wearer's typical one: looking down and up gave
@@ -612,9 +613,9 @@ impl FrameRate {
 ///   without a margin: a blink keeps the hold, a close does not.
 ///
 /// What the novelty rule does not do:
-/// - It guards the start of a hold only, and only while the fold keeps being seen: each time the history empties (a
-///   look away, WIDE_LINE_NOVEL_S without a sighting, a hold starting) a fold has a fresh WIDE_LINE_RECENT_S to start
-///   one, and once a hold is on the history is not consulted.
+/// - It guards the start of a hold only, and only while the fold keeps being seen: each time the history empties
+///   (WIDE_LINE_NOVEL_S without a sighting, a hold starting, a new wear, a relearn) a fold has a fresh
+///   WIDE_LINE_RECENT_S to start one, and once a hold is on the history is not consulted.
 /// - A real widen whose margin is found on fewer than about a quarter of its frames may not reach WIDE_LINE_ON within
 ///   its first WIDE_LINE_RECENT_S, and after that its own sightings count as seen before: it is not taken.
 ///
@@ -641,9 +642,16 @@ impl WideLine {
         Self { share: 0.0, height: f64::NAN, held: false, quiet: 0.0, t: 0.0, seen: VecDeque::new() }
     }
 
-    /// Forget the hold and the novelty history (a look away, a new wear, a relearn).
+    /// Forget the hold and the novelty history (a new wear, a relearn, the trial switched off).
     fn clear(&mut self) {
         *self = Self { t: self.t, ..Self::new() };
+    }
+
+    /// Forget the hold but keep the novelty history (a look away).
+    fn let_go(&mut self) {
+        let seen = std::mem::take(&mut self.seen);
+        self.clear();
+        self.seen = seen;
     }
 
     /// This frame's skin line (px) for iris radius `r`, Valve pitch `pitch` against the wearer's typical `p_typ` (NaN:
@@ -652,7 +660,7 @@ impl WideLine {
         self.t += dt;
         let first = f.upper_skin_y;
         if f.ok_pupil && pitch.is_finite() && p_typ.is_finite() && (pitch - p_typ).abs() >= PITCH_GATE {
-            self.clear();
+            self.let_go();
             return first;
         }
         let level = f.ok_pupil && !f.diag.fallback_partial && first.is_finite() && (!pitch.is_finite() || p_typ.is_finite());
@@ -3850,18 +3858,22 @@ mod tests {
     }
 
     #[test]
-    fn the_novelty_history_takes_no_frame_without_a_pupil_or_with_a_partial_one_and_a_look_away_or_relearn_clears_it() {
+    fn the_novelty_history_takes_no_frame_without_a_pupil_or_with_a_partial_one_and_a_relearn_or_new_wear_clears_it() {
         let mut partial = wide_frame(0.9, 1.2);
         partial.diag.fallback_partial = true;
         let mut w = WideLine::new();
         // A partial pupil of the fallback levels is a frame without a pupil here: the usual line, nothing kept
         assert_eq!(wide_step(&mut w, &partial), partial.upper_skin_y);
         assert!(w.seen.is_empty() && w.share == 0.0, "{w:?}");
-        // A margin seen with no hold on goes into the history; a look away clears it
-        wide_step(&mut w, &wide_frame(0.9, 1.2));
-        assert_eq!(w.seen.len(), 1);
+        // A margin seen with no hold on goes into the history; a look away ends a hold but keeps it, so the fold seen
+        // before it is still seen before after it
+        let mut w = WideLine::new();
+        (0..90).for_each(|i| _ = wide_step(&mut w, &wide_frame(0.9, if i % 10 == 0 { 1.2 } else { f64::NAN })));
+        let kept = w.seen.len();
+        assert!(kept > 0);
         w.line(&wide_frame(0.9, 1.2), 50.0, -45.0, -5.0, 45.0, 1.0 / FPS);
-        assert!(w.seen.is_empty() && !w.held, "{w:?}");
+        assert!(w.seen.len() == kept && !w.held, "{w:?}");
+        assert_eq!(wide_step(&mut w, &wide_frame(0.9, 1.2)), 200.0 - 0.9 * 50.0);
         // A relearn of the engine's levels clears it, and a new wear (reset) does too
         let mut e = EyeEngine::default();
         wide_step(&mut e.wide_line, &wide_frame(0.9, 1.2));

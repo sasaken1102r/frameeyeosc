@@ -131,7 +131,7 @@ uid 1000（steamos）前提で `/run/user/1000` は固定（`XDG_RUNTIME_DIR` �
 {"version":1,"state":"recording","message":"録画中","message_en":"Recording","has_buffers":true,"locked":true,"fps_l":90.000,"fps_r":90.000,
  "step_index":2,"step_count":17,"step_label":"normal","step_remaining_s":3.412,"elapsed_s":6.588,"total_s":84.500,
  "session_dir":"/home/steamos/eyecam/rec_2026-10-04_10-00-00","protocol":"widen","prox":31.000,"search":"",
- "last_session_aborted":false,"calib_state":6,"waiting_for_eyes":false,"recalib_suggested":false,"baseline":"ready","warmup_remaining_s":0.000,
+ "last_session_aborted":false,"calib_state":6,"recalib_suggested":false,"baseline":"ready","warmup_remaining_s":0.000,
  "calib_saved":true,"widen_sensitivity":0.500,"dev":false,"setup_done":true,"last_calib_widen":"measured",
  "calib_failed_eye":"","user_look_down_default":[false,false],"user_look_down_previous":[false,false],"user_squint_default":[false,false],"user_squint_previous":[false,false],"live":true,"live_ms":1.05,"pupil_l":0.967,"pupil_r":0.978,"cam_fps":[90.012,89.987],"prox_min":20.000,
  "search_detail":{"candidates":8,"refresh_hz":90.000,"slots":8,"both_eyes":true,"stopped_at":"","changed_blocks":128,"unix":1791099990.000},

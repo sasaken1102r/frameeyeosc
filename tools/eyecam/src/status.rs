@@ -373,8 +373,8 @@ impl Status {
     pub fn to_json(&self, updated_unix: f64, pid: u32) -> String {
         format!(
             "{{\"version\":1,\"state\":{},\"message\":{},\"message_en\":{},\"has_buffers\":{},\"auto_grab\":{},\"grab_outdated\":{},\"grab_state\":{},\"source\":{},\"source_setting\":{},\"locked\":{},\"fps_l\":{},\"fps_r\":{},\
-\"step_index\":{},\"step_count\":{},\"step_label\":{},\"step_remaining_s\":{},\"elapsed_s\":{},\"total_s\":{},\
-\"session_dir\":{},\"protocol\":{},\"prox\":{},\"search\":{},\"last_session_aborted\":{},\"calib_state\":{},\"waiting_for_eyes\":{},\
+\"step_index\":{},\"step_count\":{},\"step_label\":{},\"step_remaining_s\":{},\"elapsed_s\":{},\"total_s\":{},\"waiting_for_eyes\":{},\
+\"session_dir\":{},\"protocol\":{},\"prox\":{},\"search\":{},\"last_session_aborted\":{},\"calib_state\":{},\
 \"recalib_suggested\":{},\"baseline\":{},\"warmup_remaining_s\":{},\"calib_saved\":{},\"widen_sensitivity\":{},\"dev\":{},\"setup_done\":{},\"last_calib_widen\":{},\"calib_failed_eye\":{},\"user_look_down_default\":[{},{}],\"user_look_down_previous\":[{},{}],\"user_squint_default\":[{},{}],\"user_squint_previous\":[{},{}],\"live\":{},\"live_ms\":{},\"preview\":{},\"pupil_l\":{},\"pupil_r\":{},\"cam_fps\":[{},{}],\"prox_min\":{},\"search_detail\":{},\"last_calib\":{},\"last_error\":{},\"last_error_en\":{},\"last_error_unix\":{},\"lid_veto\":{},\"lower_lid\":{},\"glints\":{},\"driftlog\":{},\"started_unix\":{},\"headset_off_count\":{},\"stored\":{},\"pid\":{pid},\"updated_unix\":{}}}",
             json_str(self.state),
             json_str(&self.message),
@@ -394,13 +394,13 @@ impl Status {
             num(self.step_remaining_s),
             num(self.elapsed_s),
             num(self.total_s),
+            self.off_waiting || self.away,
             json_str(&self.session_dir),
             json_str(&self.protocol),
             num(self.prox),
             json_str(self.search),
             self.last_session_aborted,
             self.calib_state,
-            self.off_waiting || self.away,
             self.recalib_suggested,
             json_str(self.baseline),
             num(self.warmup_remaining_s),
@@ -678,7 +678,7 @@ mod tests {
         assert!(off.contains(",\"started_unix\":1790000000.250,\"headset_off_count\":3,\"stored\":{"), "{off}");
         assert!(json.contains(",\"started_unix\":0.000,\"headset_off_count\":0,\"stored\":{\"scanned_unix\":0.000,"), "{json}");
         // waiting_for_eyes: idle's OffCount waiting, or the worker's new wear (either)
-        assert!(json.contains(",\"calib_state\":0,\"waiting_for_eyes\":false,\"recalib_suggested\":"), "{json}");
+        assert!(json.contains(",\"waiting_for_eyes\":false,\"session_dir\":"), "{json}");
         for (off_waiting, away) in [(true, false), (false, true), (true, true)] {
             let w = Status { off_waiting, away, ..Status::default() }.to_json(1.5, 7);
             assert!(w.contains(",\"waiting_for_eyes\":true,") && crate::json::parse(&w).is_ok(), "{w}");

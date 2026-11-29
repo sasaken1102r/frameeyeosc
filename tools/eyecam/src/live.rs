@@ -465,6 +465,10 @@ pub struct Out {
     /// How far (px) above the usual upper lid line (`f.upper_skin_y`) this frame's skin line lay, before the median: a
     /// raised lid's margin taken for it (`Tune::wide_line`, WideLine); 0 on the other frames and with the trial off.
     pub skin_lift: f64,
+    /// The usual line's skin height (iris radii, the same median as `skin_up`): `skin_up` itself with the widened-lid
+    /// trial off. Calibrations take their samples from it (`Sample::from_out`), so one made with the trial on stores
+    /// the same levels and widen step as with it off.
+    pub skin_usual: f64,
     pub aperture: f64,
     pub lower: f64,
     pub box_f: f64,
@@ -605,6 +609,13 @@ impl FrameRate {
 ///   firm margin is found with the hold on and the line is less than twice that under it.
 /// - Frames without a pupil, and with a partial pupil of the fallback levels (whose lids read high), count as frames
 ///   without a margin: a blink keeps the hold, a close does not.
+///
+/// What the novelty rule does not do:
+/// - It guards the start of a hold only, and only while the fold keeps being seen: each time the history empties (a
+///   look away, WIDE_LINE_NOVEL_S without a sighting, a hold starting) a fold has a fresh WIDE_LINE_RECENT_S to start
+///   one, and once a hold is on the history is not consulted.
+/// - A real widen whose margin is found on fewer than about a quarter of its frames may not reach WIDE_LINE_ON within
+///   its first WIDE_LINE_RECENT_S, and after that its own sightings count as seen before: it is not taken.
 ///
 /// The open-eye levels are learnt from the usual line, not this one (EyeEngine::process).
 #[derive(Clone, Debug)]
@@ -1889,6 +1900,7 @@ impl EyeEngine {
             confidence,
             skin_up: skin,
             skin_lift: if (f.upper_skin_y - skin_y).is_finite() { f.upper_skin_y - skin_y } else { 0.0 },
+            skin_usual: usual_px / r,
             aperture: ap,
             lower: lo,
             box_f,
@@ -2105,7 +2117,8 @@ impl Label {
 impl Sample {
     pub fn from_out(label: Label, o: &Out, t: f64) -> Self {
         // A frame whose upper lid line was pushed against its band's edge is left out (its 5-frame medians may still
-        // have a value from the frames around it).
+        // have a value from the frames around it). The skin line is the usual one (`Out::skin_usual`): while the
+        // widened-lid trial is a trial, a calibration made with it on stores what one made with it off would.
         let edge = o.f.upper_edge;
         // A partial pupil of the fallback levels (feat::Diag::fallback_partial) counts for the lids, as live, but gives
         // no pupil size or iris radius
@@ -2113,7 +2126,7 @@ impl Sample {
         Sample {
             label,
             ok: o.f.ok_pupil,
-            skin: if edge { f64::NAN } else { o.skin_up },
+            skin: if edge { f64::NAN } else { o.skin_usual },
             ap: if edge { f64::NAN } else { o.aperture },
             pd: if whole { 2.0 * o.f.pupil_a / o.r } else { f64::NAN },
             pitch: o.pitch,
@@ -3902,8 +3915,12 @@ mod tests {
         assert!((oa.f.wide_skin_y - 120.0).abs() < 3.0 && ob.f.wide_skin_y.is_nan(), "{oa:?}");
         assert!(oa.skin_lift > 20.0 && ob.skin_lift == 0.0 && oa.skin_up > ob.skin_up + 0.3, "{oa:?} {ob:?}");
         assert!(oa.eye_wide > ob.eye_wide, "{} {}", oa.eye_wide, ob.eye_wide);
-        // The levels learnt the same either way: from the usual line, not the lifted one
+        // The levels learnt the same either way: from the usual line, not the lifted one; and a calibration's sample
+        // takes the usual line too
         assert_eq!(a.base.b, b.base.b);
+        assert!(oa.skin_usual == ob.skin_up && ob.skin_usual == ob.skin_up, "{} {}", oa.skin_usual, ob.skin_up);
+        let t = 179.0 / FPS;
+        assert_eq!(Sample::from_out(Label::Widen, &oa, t).skin, Sample::from_out(Label::Widen, &ob, t).skin);
     }
 
     #[test]

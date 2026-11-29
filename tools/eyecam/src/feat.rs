@@ -531,7 +531,8 @@ struct Lid {
     /// searched in a `Strip` above it).
     nrm: f64,
     /// Its edge's contrast: `grad` over twice the mean grey level on its inliers (blurred as the edges are), which is
-    /// 0.8 of the Michelson contrast (a - b) / (a + b) of a step between two grey levels, whatever the exposure.
+    /// 0.8 of the Michelson contrast (a - b) / (a + b) of a step between two grey levels, whatever the exposure. NaN
+    /// with the widened-lid trial off (`Search::wide_line`), which nothing else reads it for.
     contrast: f64,
 }
 
@@ -1807,16 +1808,21 @@ impl Extractor {
         let edge = at_edge as f64 / n_in.max(1) as f64;
         let at_far = path.iter().zip(&w).filter(|(y, k)| **k && **y + 1 + LID_EDGE_ROWS >= ny).count();
         let edge_far = at_far as f64 / n_in.max(1) as f64;
-        // The mean grey level on the inliers' path points, from the blur the edges come from.
-        let lum = path
-            .iter()
-            .zip(&w)
-            .enumerate()
-            .filter(|(_, (_, k))| **k)
-            .map(|(j, (&y, _))| f64::from(self.smf[(y + ya) * W + xa + j]))
-            .sum::<f64>()
-            / n_in.max(1) as f64;
-        let contrast = grad / (2.0 * lum.max(1.0));
+        // The mean grey level on the inliers' path points, from the blur the edges come from (only for the widened-lid
+        // trial, which is all that reads it)
+        let contrast = if self.search.wide_line {
+            let lum = path
+                .iter()
+                .zip(&w)
+                .enumerate()
+                .filter(|(_, (_, k))| **k)
+                .map(|(j, (&y, _))| f64::from(self.smf[(y + ya) * W + xa + j]))
+                .sum::<f64>()
+                / n_in.max(1) as f64;
+            grad / (2.0 * lum.max(1.0))
+        } else {
+            f64::NAN
+        };
         Some(Lid { coef, cols: (xa as f64, (xb - 1) as f64), y_at: coef.at(p.cx), frac, grad, edge, edge_far, nrm, contrast })
     }
 

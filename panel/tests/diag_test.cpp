@@ -327,7 +327,12 @@ void testCards() {
         CHECK(blocks.bad);
         SAME(rowOf(cards, en.diagRowProx).value, "2.9 / 12.5");
         // (taken off and worn again, both eyes not seen yet; an older eyecam-rec without the count: unknown)
-        SAME(rowOf(cards, en.diagRowRewear).value, "3 times (maybe on again: waiting to see both eyes)");
+        SAME(rowOf(cards, en.diagRowRewear).value, "3 (maybe on again: waiting to see both eyes)");
+        PanelModel once = stuck();
+        once.eyecam.status.headsetOffCount = 1;
+        once.eyecam.status.waitingForEyes = false;
+        SAME(rowOf(diag::cards(en, once), en.diagRowRewear).value, "1");
+        SAME(rowOf(diag::cards(ja, once), ja.diagRowRewear).value, "1 回");
         PanelModel older = stuck();
         older.eyecam.status.hasHeadsetOff = older.eyecam.status.waitingForEyes = false;
         SAME(rowOf(diag::cards(en, older), en.diagRowRewear).value, "—");

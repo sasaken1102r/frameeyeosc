@@ -1956,7 +1956,8 @@ UiText makeEnglish() {
     t.diagRowBlocks = "Changed blocks";
     t.diagRowProx = "Proximity";
     t.diagRowRewear = "Put back on";
-    t.diagRewearFormat = "%lld times";
+    // (the number alone: "1 times" read wrong, and the row's name says what is counted)
+    t.diagRewearFormat = "%lld";
     t.diagRewearWaiting = " (maybe on again: waiting to see both eyes)";
     t.diagRowPupil = "Pupil seen";
     t.diagRowLoad = "Processing";

@@ -328,6 +328,15 @@ std::string newestCalibResult(const std::string& home);
  */
 std::string headsetOffBetween(const Recording& before, long long offCountStart, double eyecamStarted);
 
+/**
+ * eyecam-rec's headset_off_count as a recording's start or end count, or -1 (unknown): unknown also while it waits to
+ * see both eyes after a taking-off (waiting_for_eyes), as that taking-off isn't counted yet and lands later (eyecam-rec
+ * counts it only once the eyes are seen, which may be during or after the recording).
+ * @param s eyecam-rec's status
+ * @return the count, or -1
+ */
+long long offCountOf(const eyecam::Status& s);
+
 /** How a recording ended. */
 enum class Outcome {
     Running,  ///< not yet

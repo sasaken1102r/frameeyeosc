@@ -618,6 +618,10 @@ std::string newestCalibResult(const std::string& home) {
     return "";
 }
 
+long long offCountOf(const eyecam::Status& s) {
+    return s.hasHeadsetOff && !s.waitingForEyes ? s.headsetOffCount : -1;
+}
+
 std::string headsetOffBetween(const Recording& before, long long offCountStart, double eyecamStarted) {
     if (before.offCountEnd < 0 || offCountStart < 0 || before.eyecamStarted <= 0 || eyecamStarted <= 0 ||
         std::fabs(before.eyecamStarted - eyecamStarted) > 1.0) {
@@ -1107,7 +1111,7 @@ void Session::started(View& view, const eyecam::View& eyecam, const Snapshot& sn
     r.cameraLids = snapshot.cameraLids ? "on" : "off";
     r.eyewear = eyewearName(view.info.eyewear);
     r.fps = eyecam::cameraFps(s);
-    r.offCountStart = s.hasHeadsetOff ? s.headsetOffCount : -1;
+    r.offCountStart = offCountOf(s);
     r.eyecamStarted = s.hasHeadsetOff ? s.startedUnix : 0.0;
     if (view.info.recordings.empty()) {
         r.sincePrevious = "none";
@@ -1246,8 +1250,7 @@ void Session::ended(View& view, const RunEnd& end, const eyecam::View& eyecam, d
             r.endUnix = nowUnix;
             r.bytes = folderBytes(view.dir + "/" + name);
             const eyecam::Status& s = eyecam.status;
-            r.offCountEnd = s.hasHeadsetOff && std::fabs(s.startedUnix - r.eyecamStarted) <= 1.0 ? s.headsetOffCount
-                                                                                                   : -1;
+            r.offCountEnd = std::fabs(s.startedUnix - r.eyecamStarted) <= 1.0 ? offCountOf(s) : -1;
             const auto copy = [&](const std::string& text, const char* suffix) {
                 const std::string file = name + suffix;
                 return !text.empty() && writeFile(view.dir + "/" + file, text) ? file : std::string("none");

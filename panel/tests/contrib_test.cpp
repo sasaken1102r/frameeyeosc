@@ -370,6 +370,19 @@ void testHeadsetOff() {
     contrib::Recording before;
     before.offCountEnd = 2;
     before.eyecamStarted = kNow - 3600;
+    // A count while eyecam-rec waits to see both eyes after a taking-off is no count (it isn't in yet, it lands
+    // later): unknown, as for an older eyecam-rec without one
+    {
+        eyecam::Status s;
+        s.hasHeadsetOff = true;
+        s.headsetOffCount = 4;
+        CHECK(contrib::offCountOf(s) == 4);
+        s.hasWaitingForEyes = s.waitingForEyes = true;
+        CHECK(contrib::offCountOf(s) == -1);
+        s.hasHeadsetOff = s.waitingForEyes = false;
+        CHECK(contrib::offCountOf(s) == -1);
+        SAME(contrib::headsetOffBetween(before, contrib::offCountOf(s), kNow - 3600), "unknown");
+    }
     // Within one run of eyecam-rec: the count went up, or it didn't
     SAME(contrib::headsetOffBetween(before, 3, kNow - 3600), "yes");
     SAME(contrib::headsetOffBetween(before, 2, kNow - 3600.4), "no");

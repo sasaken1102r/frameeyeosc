@@ -375,6 +375,8 @@ pub struct Shared {
     /// The frames so far at which both eyes were seen (EYES_SEEN_S; a calibration or `relearn` ending a taking-off
     /// adds one too): OffCount counts a taking-off once this has risen after it ended.
     pub eyes_seen: AtomicU64,
+    /// The worker waits to see both eyes before it starts a new wear (Worker::away; status.json waiting_for_eyes).
+    pub away: AtomicBool,
     pub live_on: AtomicBool,
     /// Per eye, the share of the last PUPIL_SHARE_S of frames with the pupil (f32 bits; NaN: no frames, or live
     /// processing off). Counted as the calibration counts them.
@@ -432,6 +434,7 @@ impl Default for Shared {
             us_per_frame: AtomicU32::new(0),
             frames: AtomicU64::new(0),
             eyes_seen: AtomicU64::new(0),
+            away: AtomicBool::new(false),
             live_on: AtomicBool::new(false),
             pupil_share: [AtomicU32::new(f32::NAN.to_bits()), AtomicU32::new(f32::NAN.to_bits())],
             cam_fps: [AtomicU32::new(f32::NAN.to_bits()), AtomicU32::new(f32::NAN.to_bits())],
@@ -996,15 +999,26 @@ impl Worker {
         self.shared.eyes_seen.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A `calib wear` went through: it saw this wear's eyes, so a taking-off begun in its middle (the frames stopped
+    /// for over NEW_WEAR_GAP) is over, and doesn't drop the calibration just made once the eyes are seen.
+    fn wear_calibrated(&mut self) {
+        if let Some(a) = self.away.take() {
+            eprintln!("live: a wear calibration went through; no new wear after all ({})", a.why);
+            self.shared.eyes_seen.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// The frames stopped (or aren't taken): the eyes are seen again only from frames after it.
     fn eyes_unseen(&mut self) {
         self.eyes = [EyeSeen::default(), EyeSeen::default()];
     }
 
     /// eyecam-rec's hint that a new wear may have begun (NEW_WEAR_OFF_S): a new wear unless a calibration is running
-    /// or an eye looks worn (its pupil share and iris radius), started at once when both eyes are seen now, else once
-    /// they are (EYES_SEEN_S: until then the hint may be an HMD lying somewhere with its eye cameras on). A hint while
-    /// a taking-off is already waited on is part of it. Returns whether it was taken as one.
+    /// or an eye looks worn (its pupil share and iris radius), started once both eyes are seen (EYES_SEEN_S: until then
+    /// the hint may be an HMD lying somewhere with its eye cameras on). At once only when they are seen already, which
+    /// only the proximity sensor's hint can find (frames that kept coming with the eyes in them): "the eye frames came
+    /// back" comes after Msg::Stale, which started the eyes' seconds over, so it always waits for the frames after it.
+    /// A hint while a taking-off is already waited on is part of it. Returns whether it was taken as one.
     fn new_wear_hint(&mut self, why: &str) -> bool {
         let (eyes, seen) = self.worn_eyes();
         if self.collect.is_some() {
@@ -1347,6 +1361,9 @@ impl Worker {
         if kind == CollectKind::Wear && result.is_err() {
             self.shared.last_calib_widen.store(0, Ordering::Relaxed);
         }
+        if kind == CollectKind::Wear && result.is_ok() {
+            self.wear_calibrated();
+        }
         let failed_eye = match kind {
             CollectKind::Wear => ["", "L", "R", "LR"][(self.shared.calib_failed_eye.load(Ordering::Relaxed) & 3) as usize],
             _ => "",
@@ -1671,6 +1688,7 @@ pub fn spawn(
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
                 w.housekeeping();
+                w.shared.away.store(w.away.is_some(), Ordering::Relaxed);
             }
             // The drift log's last part written and its file closed (waited for once the lock is let go)
             let closing = w.shared.driftlog.lock().unwrap().off(unix_now());
@@ -2484,6 +2502,23 @@ mod tests {
         let n = seen(&shared);
         w.worn_now("a calibration started");
         assert!(w.away.is_none() && seen(&shared) == n + 1);
+        // A `calib wear` that went through with the frames stopping for over NEW_WEAR_GAP in its middle: no new wear
+        // after it, its calibration kept when the eyes are seen
+        for (p, e) in w.params.iter_mut().zip(&mut w.engines) {
+            p.wear = Some(wear);
+            e.seed(&wear);
+        }
+        w.collect = Some(CollectKind::Wear);
+        w.frames_stopped_for(15.0);
+        assert!(w.away.is_some());
+        w.collect = None;
+        w.wear_calibrated();
+        assert!(w.away.is_none() && seen(&shared) == n + 2);
+        frames(&mut w, 500.0, 2.0, 90.0, [0.8, 0.8]);
+        assert!(w.params.iter().all(|p| p.wear == Some(wear)));
+        // (the worker's state reaches status.json waiting_for_eyes through Shared::away, stored after each message)
+        w.frames_stopped_for(15.0);
+        assert!(w.away.is_some());
         drop(w);
         std::fs::remove_dir_all(&dir).unwrap();
     }

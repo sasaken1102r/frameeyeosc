@@ -619,6 +619,7 @@ impl StatusFile {
                     ms_max: l.veto_us_max.load(Ordering::Relaxed) as f64 / 1000.0,
                 };
                 s.calib_state = l.calib_state.load(Ordering::Relaxed);
+                s.away = l.away.load(Ordering::Relaxed);
                 s.recalib_suggested = l.recalib_suggested.load(Ordering::Relaxed);
                 s.live = l.live_on.load(Ordering::Relaxed);
                 s.live_ms = l.us_per_frame.load(Ordering::Relaxed) as f64 / 1000.0;
@@ -1510,6 +1511,7 @@ fn idle(
                 off_was = (off.count(), off.waiting());
             }
             let off_count = off.count();
+            let off_waiting = off.waiting();
             match prox_off.reading(reading.map(|v| v > args.prox_min), frames, now) {
                 Some(livesvc::WornAgain::Hint) if live.on => {
                     live.send(Msg::NewWear("the proximity sensor says worn again"));
@@ -1531,6 +1533,7 @@ fn idle(
                 s.locked = locked;
                 s.prox = reading.unwrap_or(-1.0);
                 s.headset_off_count = off_count;
+                s.off_waiting = off_waiting;
                 if !searching {
                     s.search = "";
                 }

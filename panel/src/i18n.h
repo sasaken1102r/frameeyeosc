@@ -547,6 +547,9 @@ struct UiText {
     const char* diagRowSearch;
     const char* diagRowBlocks;
     const char* diagRowProx;
+    const char* diagRowRewear;           ///< taken off and put back on: eyecam-rec's headset_off_count...
+    const char* diagRewearFormat;        ///< ...the count ("%lld")
+    const char* diagRewearWaiting;       ///< ...after it while waiting_for_eyes (both eyes not seen yet)
     const char* diagRowPupil;
     const char* diagRowLoad;
     const char* diagRowWhen;

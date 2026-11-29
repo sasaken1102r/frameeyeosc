@@ -190,6 +190,11 @@ pub struct Status {
     /// Bits (as in the live shared memory): 1 wear calibrated this wear, 2 user calibrated, 4 auto baseline ready
     /// (EyeWide works without a calibration).
     pub calib_state: u32,
+    /// The headset looked taken off and worn again, but both eyes haven't been seen in the frames since: not counted in
+    /// headset_off_count yet (`off_waiting`, idle's OffCount), or the new wear not started yet (`away`, the worker's).
+    /// status.json `waiting_for_eyes` is either.
+    pub off_waiting: bool,
+    pub away: bool,
     pub recalib_suggested: bool,
     /// The auto baseline: "warming" (EyeWide still 0) or "ready".
     pub baseline: &'static str,
@@ -306,6 +311,8 @@ impl Default for Status {
             search: "",
             last_session_aborted: false,
             calib_state: 0,
+            off_waiting: false,
+            away: false,
             recalib_suggested: false,
             baseline: "warming",
             warmup_remaining_s: crate::live::WARMUP_S,
@@ -367,7 +374,7 @@ impl Status {
         format!(
             "{{\"version\":1,\"state\":{},\"message\":{},\"message_en\":{},\"has_buffers\":{},\"auto_grab\":{},\"grab_outdated\":{},\"grab_state\":{},\"source\":{},\"source_setting\":{},\"locked\":{},\"fps_l\":{},\"fps_r\":{},\
 \"step_index\":{},\"step_count\":{},\"step_label\":{},\"step_remaining_s\":{},\"elapsed_s\":{},\"total_s\":{},\
-\"session_dir\":{},\"protocol\":{},\"prox\":{},\"search\":{},\"last_session_aborted\":{},\"calib_state\":{},\
+\"session_dir\":{},\"protocol\":{},\"prox\":{},\"search\":{},\"last_session_aborted\":{},\"calib_state\":{},\"waiting_for_eyes\":{},\
 \"recalib_suggested\":{},\"baseline\":{},\"warmup_remaining_s\":{},\"calib_saved\":{},\"widen_sensitivity\":{},\"dev\":{},\"setup_done\":{},\"last_calib_widen\":{},\"calib_failed_eye\":{},\"user_look_down_default\":[{},{}],\"user_look_down_previous\":[{},{}],\"user_squint_default\":[{},{}],\"user_squint_previous\":[{},{}],\"live\":{},\"live_ms\":{},\"preview\":{},\"pupil_l\":{},\"pupil_r\":{},\"cam_fps\":[{},{}],\"prox_min\":{},\"search_detail\":{},\"last_calib\":{},\"last_error\":{},\"last_error_en\":{},\"last_error_unix\":{},\"lid_veto\":{},\"lower_lid\":{},\"glints\":{},\"driftlog\":{},\"started_unix\":{},\"headset_off_count\":{},\"stored\":{},\"pid\":{pid},\"updated_unix\":{}}}",
             json_str(self.state),
             json_str(&self.message),
@@ -393,6 +400,7 @@ impl Status {
             json_str(self.search),
             self.last_session_aborted,
             self.calib_state,
+            self.off_waiting || self.away,
             self.recalib_suggested,
             json_str(self.baseline),
             num(self.warmup_remaining_s),
@@ -669,6 +677,12 @@ mod tests {
         let off = Status { started_unix: 1_790_000_000.25, headset_off_count: 3, ..Status::default() }.to_json(1.5, 7);
         assert!(off.contains(",\"started_unix\":1790000000.250,\"headset_off_count\":3,\"stored\":{"), "{off}");
         assert!(json.contains(",\"started_unix\":0.000,\"headset_off_count\":0,\"stored\":{\"scanned_unix\":0.000,"), "{json}");
+        // waiting_for_eyes: idle's OffCount waiting, or the worker's new wear (either)
+        assert!(json.contains(",\"calib_state\":0,\"waiting_for_eyes\":false,\"recalib_suggested\":"), "{json}");
+        for (off_waiting, away) in [(true, false), (false, true), (true, true)] {
+            let w = Status { off_waiting, away, ..Status::default() }.to_json(1.5, 7);
+            assert!(w.contains(",\"waiting_for_eyes\":true,") && crate::json::parse(&w).is_ok(), "{w}");
+        }
         assert!(json.contains("\"widen_sensitivity\":0.500,\"dev\":false,\"setup_done\":false,"));
         assert!(Status { dev: true, ..Status::default() }.to_json(1.5, 7).contains(",\"dev\":true,"));
         assert!(json.contains("\"last_calib_widen\":\"\",\"calib_failed_eye\":\"\","));

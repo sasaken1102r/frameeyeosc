@@ -87,6 +87,8 @@ PanelModel healthy() {
     e.autoGrab = "ok";
     e.prox = 31.2;
     e.proxMin = 20;
+    e.hasHeadsetOff = e.hasWaitingForEyes = true;
+    e.headsetOffCount = 2;
     e.hasSearch = true;
     e.hasPupil = true;
     e.pupil[0] = 0.87;
@@ -125,6 +127,8 @@ PanelModel stuck() {
     e.search = "not_worn";
     e.prox = 2.9;
     e.proxMin = 12.5;  // (a --prox-min given by hand, with a fraction)
+    e.headsetOffCount = 3;
+    e.waitingForEyes = true;
     e.pupil[0] = e.pupil[1] = NAN;
     e.camFps[0] = e.camFps[1] = NAN;
     e.searchDetail = {true, true, 0, 0.0, 0, false, "no_candidates", 0};
@@ -296,6 +300,7 @@ void testCards() {
         SAME(rowOf(cards, ja.diagRowSearch).value, "候補 8 · 毎秒 90 · 8 スロット · 両目");
         SAME(rowOf(cards, ja.diagRowBlocks).value, "128");
         SAME(rowOf(cards, ja.diagRowProx).value, "31.2 / 20");
+        SAME(rowOf(cards, ja.diagRowRewear).value, "2 回");
         SAME(rowOf(cards, ja.diagRowPupil).value, "左 87% · 右 84%");
         SAME(rowOf(cards, ja.diagRowCamera).value, "90 枚/秒");
         SAME(rowOf(cards, ja.diagRowLoad).value, "1.6 ms/枚");
@@ -321,6 +326,11 @@ void testCards() {
         SAME(blocks.value, "0");
         CHECK(blocks.bad);
         SAME(rowOf(cards, en.diagRowProx).value, "2.9 / 12.5");
+        // (taken off and worn again, both eyes not seen yet; an older eyecam-rec without the count: unknown)
+        SAME(rowOf(cards, en.diagRowRewear).value, "3 times (maybe on again: waiting to see both eyes)");
+        PanelModel older = stuck();
+        older.eyecam.status.hasHeadsetOff = older.eyecam.status.waitingForEyes = false;
+        SAME(rowOf(diag::cards(en, older), en.diagRowRewear).value, "—");
         SAME(rowOf(cards, en.diagRowPupil).value, "L — · R —");
         SAME(rowOf(cards, en.diagRowResult).value, "right eye: previous values");
         SAME(rowOf(cards, en.diagRowPupilFrames).value, "L 470/486 · R 0/486");
@@ -490,7 +500,8 @@ void testTexts() {
         &UiText::diagCardVersions, &UiText::diagCardEyeData, &UiText::diagCardCameras, &UiText::diagCardCalib,
         &UiText::diagRowTool, &UiText::diagRowOutput, &UiText::diagRowGaze, &UiText::diagRowSend, &UiText::diagRowCap,
         &UiText::diagRowLids, &UiText::diagRowCoreError, &UiText::diagRowState, &UiText::diagRowSearch,
-        &UiText::diagRowProx, &UiText::diagRowPupil, &UiText::diagRowLoad, &UiText::diagRowWhen, &UiText::diagRowResult,
+        &UiText::diagRowProx, &UiText::diagRowRewear, &UiText::diagRewearFormat, &UiText::diagRewearWaiting,
+        &UiText::diagRowPupil, &UiText::diagRowLoad, &UiText::diagRowWhen, &UiText::diagRowResult,
         &UiText::diagRowPupilFrames, &UiText::diagRowPupilAt, &UiText::diagRowWindow, &UiText::diagRowBlocks,
         &UiText::diagRowLastError, &UiText::diagSameAsResult, &UiText::diagToolOutdated,
         &UiText::diagToolMissing, &UiText::diagToolBundledFormat, &UiText::diagModeAuto, &UiText::diagModeFixed,

@@ -131,7 +131,7 @@ uid 1000（steamos）前提で `/run/user/1000` は固定（`XDG_RUNTIME_DIR` �
 {"version":1,"state":"recording","message":"録画中","message_en":"Recording","has_buffers":true,"locked":true,"fps_l":90.000,"fps_r":90.000,
  "step_index":2,"step_count":17,"step_label":"normal","step_remaining_s":3.412,"elapsed_s":6.588,"total_s":84.500,
  "session_dir":"/home/steamos/eyecam/rec_2026-10-04_10-00-00","protocol":"widen","prox":31.000,"search":"",
- "last_session_aborted":false,"calib_state":6,"recalib_suggested":false,"baseline":"ready","warmup_remaining_s":0.000,
+ "last_session_aborted":false,"calib_state":6,"waiting_for_eyes":false,"recalib_suggested":false,"baseline":"ready","warmup_remaining_s":0.000,
  "calib_saved":true,"widen_sensitivity":0.500,"dev":false,"setup_done":true,"last_calib_widen":"measured",
  "calib_failed_eye":"","user_look_down_default":[false,false],"user_look_down_previous":[false,false],"user_squint_default":[false,false],"user_squint_previous":[false,false],"live":true,"live_ms":1.05,"pupil_l":0.967,"pupil_r":0.978,"cam_fps":[90.012,89.987],"prox_min":20.000,
  "search_detail":{"candidates":8,"refresh_hz":90.000,"slots":8,"both_eyes":true,"stopped_at":"","changed_blocks":128,"unix":1791099990.000},
@@ -175,6 +175,7 @@ uid 1000（steamos）前提で `/run/user/1000` は固定（`XDG_RUNTIME_DIR` �
 | `search` | string | 映像を探していて `locked` が false のとき、見つからない理由: `not_worn`（近接センサーが「かぶっていない」と言っていて、Valve の視線トラッカーも新しいサンプルを出しておらず、映像も見つからない。`message` は `HMD をかぶってね（目の映像を待ってるよ）`）/ `no_video`（かぶっている〔近接センサーがそう言っている・センサーが読めない・センサーは「かぶっていない」でも Valve の視線トラッカーが新しいサンプルを出している（センサーが低く読む顔がある）のどれか〕のに、バッファに目の映像が流れていない。`message` は `目の映像がまだ流れていない（SteamVR の視線トラッキングはオン？）`）/ `one_eye`（片方のカメラの映像しか見つからない。`message` は `片目しか映っていない（ちゃんとかぶれてる？）`）。ロックしているとき・探していないとき（ライブ処理がオフなど）・探し始めて最初に見るまでは `""`。このフィールドがない古い eyecam-rec もある |
 | `last_session_aborted` | bool | 直前の録画が最後まで行かなかった（stop など）。その meta.txt は `aborted=1` |
 | `calib_state` | int | ビットの和: 1 このかぶりで `calib wear` した / 2 ユーザー校正済み（`calib user`）/ **4 自動の基準線ができた（校正しなくても `eye_wide` などが使える）**。かぶり直す（映像が 10 秒以上止まるなど）と 1 と 4 は落ちる。**4 は `setup_done` が true になるまで立たない**（最初の準備が済むまで frameeyeosc はカメラを使わない。基準線を覚える計算は裏で続けている） |
+| `waiting_for_eyes` | bool | HMD を外してまたかぶったように見えたが、そのあと映像にまだ両目が見えていない（`livesvc::EYES_SEEN_S`）: `headset_off_count` にまだ数えていない、または新しいかぶりをまだ始めていない。置いてある HMD でカメラが動いているあいだもこれ。パネルの診断の「かぶり直し」の行に出る。このフィールドがない古い eyecam-rec もある |
 | `recalib_suggested` | bool | 今は常に false（基準線がかぶっている間ずっと追従するので、やり直しをすすめる必要がなくなった。互換のため残している） |
 | `baseline` | string | 自動の基準線（ふだんの目の開き）: `warming`（覚えているところ。`eye_wide` は 0）/ `ready`。かぶり直すと `warming` に戻る |
 | `warmup_remaining_s` | number | `warming` のとき、あと何秒ぶんの「使えるフレーム」（目を開けて、ふつうに前を見ている）が要るか。`ready` なら 0。かぶってから約 35 秒で使えるようになる |

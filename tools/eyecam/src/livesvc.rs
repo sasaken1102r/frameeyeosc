@@ -825,7 +825,9 @@ impl Worker {
         let veto_on = self.shared.lid_veto.load(Ordering::Relaxed);
         let small_pupil = self.shared.small_pupil.load(Ordering::Relaxed);
         let lower_on = self.shared.lower_lid.load(Ordering::Relaxed);
-        let wide_on = self.shared.wide_line.load(Ordering::Relaxed);
+        // (the widened-lid trial off while a calibration collects its frames: while it is a trial, a calibration made
+        // with it on stores what one made with it off would)
+        let wide_on = self.shared.wide_line.load(Ordering::Relaxed) && self.collect.is_none();
         for p in &mut self.params {
             p.tune.lid_veto = veto_on;
             p.tune.small_pupil = small_pupil;

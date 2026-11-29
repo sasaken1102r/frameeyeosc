@@ -790,6 +790,8 @@ pub fn replay_calib(s: &Session, kind: CalibRun, calib: &crate::live::CalibFile,
     use crate::live::{self, EyeEngine, Label, Params, Sample};
     let hist = calib.history_params();
     let mut engines = [EyeEngine::default(), EyeEngine::default()];
+    // (with the widened-lid trial off, as live calibrates)
+    let tune = crate::live::Tune { wide_line: false, ..tune };
     let mut params = [Params { tune, ..Params::default() }; 2];
     for (e, p) in params.iter_mut().enumerate() {
         p.user = calib.user.map(|u| u[e]);

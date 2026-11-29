@@ -410,7 +410,8 @@ pub struct Tune {
     /// else uses it.
     pub lower_lid: bool,
     /// The widened-lid trial (`WideLine`, feat::Search::wide_line): a raised upper lid's margin above the usual line
-    /// taken for the skin line (replay's `--wide-line`, live's settings.json `wide_line`). Off by default.
+    /// taken for the skin line (replay's `--wide-line`, live's settings.json `wide_line`). Off by default, and off while
+    /// a calibration collects its frames (livesvc, replay::replay_calib).
     pub wide_line: bool,
 }
 

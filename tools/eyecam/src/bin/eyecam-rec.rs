@@ -1499,7 +1499,12 @@ fn idle(
             let frames = pump.as_mut().is_some_and(|p| p.gaps.take(now) < FRAMES_PAUSE);
             // (a taking-off counts only once the worker has seen both eyes after it: livesvc::EYES_SEEN_S; with live
             // processing off there is nothing to wait for)
-            let seen = live.on.then(|| live.shared.eyes_seen.load(Ordering::Relaxed));
+            // The worker's new wears from its hints first (each with Shared::eyes_seen then, so none is newer than the
+            // count read after them): a taking-off the stretches here may not see (livesvc::OffCount::worker_wear)
+            for seen_at in live.shared.take_worker_wears() {
+                off.worker_wear(seen_at, eyecam::now_boot());
+            }
+            let seen = live.on.then(|| live.shared.eyes_seen.load(Ordering::SeqCst));
             off.prox(reading.map(|v| v > args.prox_min), frames, eyecam::now_boot(), seen);
             off.eyes(seen);
             if (off.count(), off.waiting()) != off_was {

@@ -247,6 +247,8 @@ pub struct Status {
     pub lid_veto: LidVeto,
     /// The lower-lid trial is on (settings.json `lower_lid`; live::LowerLid, published in the live shared memory).
     pub lower_lid: bool,
+    /// The widened-lid trial is on (settings.json `wide_line`; live::WideLine).
+    pub wide_line: bool,
     /// The glint tracking runs (settings.json `glints`, or a `glint template` since the start; livesvc::glints_on).
     pub glints: bool,
     /// When this eyecam-rec started (Unix seconds): a `headset_off_count` only compares within one run.
@@ -332,6 +334,7 @@ impl Default for Status {
             driftlog: Default::default(),
             lid_veto: LidVeto::default(),
             lower_lid: false,
+            wide_line: false,
             glints: false,
             started_unix: 0.0,
             headset_off_count: 0,
@@ -368,7 +371,7 @@ impl Status {
             "{{\"version\":1,\"state\":{},\"message\":{},\"message_en\":{},\"has_buffers\":{},\"auto_grab\":{},\"grab_outdated\":{},\"grab_state\":{},\"source\":{},\"source_setting\":{},\"locked\":{},\"fps_l\":{},\"fps_r\":{},\
 \"step_index\":{},\"step_count\":{},\"step_label\":{},\"step_remaining_s\":{},\"elapsed_s\":{},\"total_s\":{},\
 \"session_dir\":{},\"protocol\":{},\"prox\":{},\"search\":{},\"last_session_aborted\":{},\"calib_state\":{},\
-\"recalib_suggested\":{},\"baseline\":{},\"warmup_remaining_s\":{},\"calib_saved\":{},\"widen_sensitivity\":{},\"dev\":{},\"setup_done\":{},\"last_calib_widen\":{},\"calib_failed_eye\":{},\"user_look_down_default\":[{},{}],\"user_look_down_previous\":[{},{}],\"user_squint_default\":[{},{}],\"user_squint_previous\":[{},{}],\"live\":{},\"live_ms\":{},\"preview\":{},\"pupil_l\":{},\"pupil_r\":{},\"cam_fps\":[{},{}],\"prox_min\":{},\"search_detail\":{},\"last_calib\":{},\"last_error\":{},\"last_error_en\":{},\"last_error_unix\":{},\"lid_veto\":{},\"lower_lid\":{},\"glints\":{},\"driftlog\":{},\"started_unix\":{},\"headset_off_count\":{},\"stored\":{},\"pid\":{pid},\"updated_unix\":{}}}",
+\"recalib_suggested\":{},\"baseline\":{},\"warmup_remaining_s\":{},\"calib_saved\":{},\"widen_sensitivity\":{},\"dev\":{},\"setup_done\":{},\"last_calib_widen\":{},\"calib_failed_eye\":{},\"user_look_down_default\":[{},{}],\"user_look_down_previous\":[{},{}],\"user_squint_default\":[{},{}],\"user_squint_previous\":[{},{}],\"live\":{},\"live_ms\":{},\"preview\":{},\"pupil_l\":{},\"pupil_r\":{},\"cam_fps\":[{},{}],\"prox_min\":{},\"search_detail\":{},\"last_calib\":{},\"last_error\":{},\"last_error_en\":{},\"last_error_unix\":{},\"lid_veto\":{},\"lower_lid\":{},\"glints\":{},\"driftlog\":{},\"wide_line\":{},\"started_unix\":{},\"headset_off_count\":{},\"stored\":{},\"pid\":{pid},\"updated_unix\":{}}}",
             json_str(self.state),
             json_str(&self.message),
             json_str(&crate::message_en::message_en(&self.message)),
@@ -427,6 +430,7 @@ impl Status {
             self.lower_lid,
             self.glints,
             self.driftlog.to_json(),
+            self.wide_line,
             num(self.started_unix),
             self.headset_off_count,
             self.stored.to_json(),
@@ -699,7 +703,7 @@ mod tests {
             "{json}"
         );
         assert!(
-            json.contains(",\"driftlog\":{\"on\":false,\"path\":\"\",\"rows\":0,\"bytes\":0,\"full\":false,\"error\":\"\"},\"started_unix\":"),
+            json.contains(",\"driftlog\":{\"on\":false,\"path\":\"\",\"rows\":0,\"bytes\":0,\"full\":false,\"error\":\"\"},\"wide_line\":false,\"started_unix\":"),
             "{json}"
         );
         assert!(json.contains(",\"lid_veto\":{\"on\":false,\"runs_per_s\":0.000,\"fired\":0,\"ms_mean\":0.000,\"ms_max\":0.000},\"lower_lid\":false,\"glints\":false,\"driftlog\":"), "{json}");

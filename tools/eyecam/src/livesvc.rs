@@ -286,6 +286,8 @@ pub struct Shared {
     pub veto_us_max: AtomicU32,
     /// The lower-lid trial is on (settings.json `lower_lid`, followed while running).
     pub lower_lid: AtomicBool,
+    /// The widened-lid trial is on (settings.json `wide_line`, followed while running).
+    pub wide_line: AtomicBool,
 }
 
 impl Default for Shared {
@@ -324,6 +326,7 @@ impl Default for Shared {
             veto_us_mean: AtomicU32::new(0),
             veto_us_max: AtomicU32::new(0),
             lower_lid: AtomicBool::new(false),
+            wide_line: AtomicBool::new(false),
         }
     }
 }
@@ -822,10 +825,12 @@ impl Worker {
         let veto_on = self.shared.lid_veto.load(Ordering::Relaxed);
         let small_pupil = self.shared.small_pupil.load(Ordering::Relaxed);
         let lower_on = self.shared.lower_lid.load(Ordering::Relaxed);
+        let wide_on = self.shared.wide_line.load(Ordering::Relaxed);
         for p in &mut self.params {
             p.tune.lid_veto = veto_on;
             p.tune.small_pupil = small_pupil;
             p.tune.lower_lid = lower_on;
+            p.tune.wide_line = wide_on;
         }
         let started = Instant::now();
         let mut o = self.engines[eye].process_open(img, pitch as f64, open as f64, t, &self.params[eye]);

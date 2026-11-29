@@ -430,6 +430,11 @@ glints,slip_x,slip_y,slip_tracked,slip_matches,slip_since,template_id,pupil_angl
 /// dark line and the line the raise was measured on (px, `lower_ridge`, `lower_line`).
 pub const LOWER_LID_HEADER: &str = "lower_y,upper_y,ref_cy,lower_edge,lower_raise,lower_lid,lower_ridge,lower_line";
 
+/// The columns `write_live` adds with `Tune::wide_line` on (the widened-lid trial), after the lower-lid trial's: the
+/// usual upper line, the raised lid's margin and the fainter line above it (px, `feat::Features::upper_skin_y`,
+/// `wide_skin_y`, `wide_weak_y`), and how far the skin line was lifted above the usual one (px, `live::Out::skin_lift`).
+pub const WIDE_LINE_HEADER: &str = "upper_skin_raw,wide_skin_y,wide_weak_y,skin_lift";
+
 /// The live engine over a session, both eyes in step, causally. Returns ms per processed frame.
 pub fn write_live(s: &Session, out: &Path, opts: &LiveOpts) -> Result<f64, String> {
     use crate::live::{self, EyeEngine, Label, Params, Sample};
@@ -438,11 +443,9 @@ pub fn write_live(s: &Session, out: &Path, opts: &LiveOpts) -> Result<f64, Strin
         return Err(format!("--preview {}: not a folder on tmpfs (the eye pictures are only written to memory; use one under /dev/shm)", dir.display()));
     }
     let mut w = BufWriter::new(File::create(out).map_err(|e| format!("{}: {e}", out.display()))?);
-    if opts.tune.lower_lid {
-        writeln!(w, "{LIVE_HEADER},{LOWER_LID_HEADER}").map_err(|e| e.to_string())?;
-    } else {
-        writeln!(w, "{LIVE_HEADER}").map_err(|e| e.to_string())?;
-    }
+    let lower = if opts.tune.lower_lid { format!(",{LOWER_LID_HEADER}") } else { String::new() };
+    let wide = if opts.tune.wide_line { format!(",{WIDE_LINE_HEADER}") } else { String::new() };
+    writeln!(w, "{LIVE_HEADER}{lower}{wide}").map_err(|e| e.to_string())?;
     let mut engines = [EyeEngine::default(), EyeEngine::default()];
     let mut params = [Params { tune: opts.tune, ..Params::default() }; 2];
     if let Some(c) = &opts.calib {
@@ -683,6 +686,9 @@ pub fn write_live(s: &Session, out: &Path, opts: &LiveOpts) -> Result<f64, Strin
                     f(o.lower_ridge),
                     f(o.lower_line),
                 ]);
+            }
+            if params[e].tune.wide_line {
+                row.extend([f(o.f.upper_skin_y), f(o.f.wide_skin_y), f(o.f.wide_weak_y), f(o.skin_lift)]);
             }
             writeln!(w, "{}", row.join(",")).map_err(|e| e.to_string())?;
         }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New, a trial and off by default (eye cameras, `wide_line` in eyecam's settings.json): when the eyes are opened wide, the raised upper eyelid's edge can be found above the line the usual search settles on and used for widening, which may read wide eyes better on some faces. It is tuned on few recordings, may do nothing on others, and with it off nothing changes
 - Eye cameras: where the usual search finds no pupil, or only part of it, it searches once more at lower dark thresholds with a finer edge test, so a pupil turned toward the ear, where the iris is shaded about as dark as the pupil, can be found. The idea and its first numbers come from @koma-cute's PR #59, measured on their own eyes (with lens inserts the pupil was found looking 10-30° toward the ear on 96-98% of frames, against 20-62% before; the pulsing pupil circle fell to about a quarter). Rebuilt for 0.11 with these changes:
   - A pupil it sees only partly (a squint, a half-open eye) is taken only when no other search found one, and is used for the eyelids (never as widened), but not for the gaze, the pupil size or what the eye cameras learn about the open eye, and only near where the pupil last was
   - While the eye reads closed, and once no pupil has been found for 0.3 s, it runs only every 0.1 s

@@ -386,7 +386,8 @@ pub struct Shared {
     /// The frames so far at which both eyes were seen (EYES_SEEN_S; a calibration or `relearn` ending a taking-off
     /// adds one too): OffCount counts a taking-off once this has risen after it ended.
     pub eyes_seen: AtomicU64,
-    /// The worker waits to see both eyes before it starts a new wear (Worker::away; status.json waiting_for_eyes).
+    /// The worker waits to see both eyes before it starts a new wear (Worker::away; status.json waiting_for_eyes), with
+    /// live processing on.
     pub away: AtomicBool,
     pub live_on: AtomicBool,
     /// Per eye, the share of the last PUPIL_SHARE_S of frames with the pupil (f32 bits; NaN: no frames, or live
@@ -592,6 +593,11 @@ impl EyeSeen {
         }
     }
 
+    /// The share of the frames kept with the pupil (0 without any).
+    fn share_now(&self) -> f64 {
+        if self.recent.is_empty() { 0.0 } else { self.seen as f64 / self.recent.len() as f64 }
+    }
+
     /// Seen at `t`: frames up to it (the last within EYES_SEEN_BREAK) running for nearly all of the span, the pupil
     /// in at least its share of them.
     fn seen(&self, t: f64) -> bool {
@@ -628,7 +634,20 @@ impl EyesSeen {
     }
 
     fn seen(&self, t: f64) -> bool {
-        self.fast.iter().all(|e| e.seen(t)) || self.slow.iter().all(|e| e.seen(t))
+        self.way(t).is_some()
+    }
+
+    /// Which way in holds at `t` ("fast" first), with each eye's share of frames with the pupil over its span, and the
+    /// span: for the journal.
+    fn way(&self, t: f64) -> Option<(&'static str, [f64; 2], f64)> {
+        let shares = |w: &[EyeSeen; 2]| [w[0].share_now(), w[1].share_now()];
+        if self.fast.iter().all(|e| e.seen(t)) {
+            Some(("fast", shares(&self.fast), EYES_SEEN_S))
+        } else if self.slow.iter().all(|e| e.seen(t)) {
+            Some(("slow", shares(&self.slow), EYES_SEEN_SLOW_S))
+        } else {
+            None
+        }
     }
 }
 
@@ -1028,9 +1047,17 @@ impl Worker {
     /// waited on.
     fn eyes_frame(&mut self, eye: usize, t: f64, ok: bool) {
         self.eyes.push(eye, t, ok);
-        if self.eyes.seen(t) {
+        if let Some((way, share, span)) = self.eyes.way(t) {
             self.shared.eyes_seen.fetch_add(1, Ordering::Relaxed);
-            self.end_away("both eyes seen again");
+            if self.away.is_some() {
+                // (which way in, and each eye's share over it: the journal says how the wait ended)
+                let how = format!(
+                    "both eyes seen again ({way}: the pupil in L {:.0}% / R {:.0}% of the frames over the last {span:.0} s)",
+                    100.0 * share[0],
+                    100.0 * share[1]
+                );
+                self.end_away(&how);
+            }
         }
     }
 
@@ -1048,6 +1075,12 @@ impl Worker {
             eprintln!("live: a wear calibration went through; no new wear after all ({})", a.why);
             self.shared.eyes_seen.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Shared::away (status.json waiting_for_eyes), after each message: only while live processing is on (off, nothing
+    /// looks at the frames, so it doesn't say it waits for the eyes; the wait itself stays, for when it is on again).
+    fn publish_away(&self) {
+        self.shared.away.store(self.away.is_some() && self.live, Ordering::Relaxed);
     }
 
     /// The frames stopped (or aren't taken): the eyes are seen again only from frames after it.
@@ -1730,7 +1763,7 @@ pub fn spawn(
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
                 w.housekeeping();
-                w.shared.away.store(w.away.is_some(), Ordering::Relaxed);
+                w.publish_away();
             }
             // The drift log's last part written and its file closed (waited for once the lock is let go)
             let closing = w.shared.driftlog.lock().unwrap().off(unix_now());
@@ -2605,9 +2638,18 @@ mod tests {
         assert!(w.away.is_none() && seen(&shared) == n + 2);
         frames(&mut w, 500.0, 2.0, 90.0, [0.8, 0.8]);
         assert!(w.params.iter().all(|p| p.wear == Some(wear)));
-        // (the worker's state reaches status.json waiting_for_eyes through Shared::away, stored after each message)
+        // (the worker's state reaches status.json waiting_for_eyes through Shared::away, stored after each message,
+        // and only while live processing is on)
         w.frames_stopped_for(15.0);
         assert!(w.away.is_some());
+        w.publish_away();
+        assert!(shared.away.load(Ordering::Relaxed));
+        w.live = false;
+        w.publish_away();
+        assert!(!shared.away.load(Ordering::Relaxed) && w.away.is_some());
+        w.live = true;
+        w.publish_away();
+        assert!(shared.away.load(Ordering::Relaxed));
         drop(w);
         std::fs::remove_dir_all(&dir).unwrap();
     }

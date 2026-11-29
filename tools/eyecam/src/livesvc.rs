@@ -663,7 +663,12 @@ impl EyesSeen {
 /// frames), the frames stopped and came back, the hint that used to start the engines fresh was folded into the
 /// wait, and no pupil pair was found through 7 minutes of guided wears, until one slowly came back at 22:08:42
 /// (a_taking_off_starts_the_engines_fresh draws it: a search window learnt from a dark band at x 282 never finds a
-/// pupil at x 300; the 2026-10-24 empty HMD shows what 5 minutes of one do).
+/// pupil at x 300; the 2026-10-24 empty HMD shows what 5 minutes of one do). Limits, as before 4189387: the frames
+/// running on from a desk to a face without a stop start nothing over (no hint); and a hint keeps "same wear" when one
+/// eye shows a pupil-like spot in NEW_WEAR_KEEP_SHARE of the last NEW_WEAR_LOOK_S and there is no iris-radius history to
+/// refuse it (the 2026-11-29 19:11 desk gave the left eye 49%), so a wearer who never calibrated, picking the headset up
+/// after such a desk stretch, goes on with engines taught by the desk (and is counted once the eyes are seen, if they
+/// are).
 struct Away {
     why: String,
     levels: [Option<(f64, f64)>; 2],
@@ -1090,10 +1095,12 @@ impl Worker {
     }
 
     /// A `calib wear` went through: it saw this wear's eyes, so a taking-off begun in its middle (the frames stopped
-    /// for over NEW_WEAR_GAP) is over, and doesn't drop the calibration just made once the eyes are seen.
+    /// for over NEW_WEAR_GAP) is over and counted. (Its new wear began at the stop, before the calibration's fit; the
+    /// calibration just made stays.)
     fn wear_calibrated(&mut self) {
         if let Some(a) = self.away.take() {
-            eprintln!("live: a wear calibration went through; no new wear after all ({})", a.why);
+            // (the engines' new wear began at the stop: this only lets the count go in)
+            eprintln!("live: a wear calibration went through; counted as worn again ({})", a.why);
             self.shared.eyes_seen.fetch_add(1, Ordering::Relaxed);
         }
     }

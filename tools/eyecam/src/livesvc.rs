@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 /// A new wear (HMD taken off and put back on) when an eye's frames stop for this long. An eye that looked worn over
 /// its last frames before they stopped (as new_wear_hint sees it) keeps its open-eye levels in use while the new wear
-/// learns its own, as with `relearn` (Worker::new_wear_after_gap): otherwise the eye camera was left out for the 30 s
+/// learns its own, as with `relearn` (Worker::frames_stopped_for; the new wear starts once both eyes are seen again,
+/// EYES_SEEN_S): otherwise the eye camera was left out for the 30 s
 /// warm-up after every time the HMD was put back on (2026-11-02: off for 13 s, "same wear" from the hint, and the
 /// re-center that followed failed three times on an eye the eye server read shut).
 const NEW_WEAR_GAP: f64 = 10.0;
@@ -40,6 +41,27 @@ pub const NEW_WEAR_OFF_S: f64 = 10.0;
 const NEW_WEAR_LOOK_S: f64 = 10.0;
 const NEW_WEAR_KEEP_SHARE: f64 = 0.2;
 const NEW_WEAR_R: (f64, f64) = (0.75, 1.33);
+/// A taking-off ends (a new wear, counted in headset_off_count) only once the eyes are seen again: both eyes' pupil in
+/// at least EYES_SEEN_SHARE of their frames over the last EYES_SEEN_S, each eye's frames running without a break of
+/// EYES_SEEN_BREAK through it (EyeSeen). Until then the headset stays off: frames coming in without the eyes are an
+/// HMD lying somewhere with its eye cameras on. On the developer's Frame (2026-11-29) a headset put on the desk read
+/// 11.5 on the proximity sensor, just above SteamVR's cut (11.2), SteamVR started its eye cameras again, and 4 minutes
+/// of desk frames came in: taken as worn again, counted, and this wear's calibration dropped, while the real pick-up
+/// after it (a 4 s stop) went uncounted. Those desk frames had the pupil in 49% of the left eye's frames (iris radius
+/// 84 px) and in none of the right eye's; worn, both eyes had it in 70 to 78% (48 to 52 px). Both eyes, not one: a
+/// single eye's share doesn't tell a desk from a face, and neither does the iris radius over a second (one frame's
+/// radius fit spreads to 0.65..2.2 of the wear's median in the developer's 11 recordings with a glint log,
+/// 2026-11-14..19, and their 1 s medians left the 0.6..1.6 band often enough to fail half the worn seconds of one
+/// recording), so there is no radius check here. In those recordings (guided steps, 37 to 447 s each) the rule held
+/// at the first full second of every one, and its longest miss while worn was 1 to 17 s (eyes shut, looking far
+/// aside, one eye losing the pupil): a re-wear is counted about a second after the eyes are first seen, later if they
+/// are shut or squinted just then. Limits: an eye whose pupil is never found (a camera that doesn't see that eye) keeps
+/// the headset off for good after the first taking-off (no count, and the new wear waits; a calibration or `relearn`
+/// still ends it); a desk or case that gives both eyes pupils in most frames would still count. Squint, half-shut or
+/// shut eyes while worn never start an off: this only holds back the end of one the frames or the sensor began.
+const EYES_SEEN_S: f64 = 1.0;
+const EYES_SEEN_SHARE: f64 = 0.5;
+const EYES_SEEN_BREAK: f64 = 0.25;
 /// An eye's published values are marked invalid when its frames stop for this long.
 const STALE_AFTER: f64 = 0.25;
 /// status.json's pupil_l / pupil_r: the share of frames with the pupil over this many seconds; cam_fps: the frames
@@ -122,13 +144,17 @@ pub enum CollectKind {
 /// (the same rule as the proximity hint, ProxOff: a dip under the threshold while SteamVR's eye tracker kept running is
 /// no taking-off). Measured on a clock that runs through suspend (taking the headset off lets the Frame sleep). One
 /// taking-off counts once, when the headset is worn again: the frames back, or the sensor reading worn, whichever
-/// comes first.
+/// comes first, and then (with live processing on) only once the worker has seen both eyes in the frames that came
+/// after (Shared::eyes_seen, EYES_SEEN_S): frames without the eyes keep the taking-off open, so a headset lying on a
+/// desk with its eye cameras running counts nothing, and the real pick-up after it counts this one taking-off.
 #[derive(Debug, Default)]
 pub struct OffCount {
     count: u64,
     frames_lost: Option<f64>,
     prox_off: ProxOff,
     prox_worn_seen: bool,
+    /// A taking-off that ended, waiting for the eyes: Shared::eyes_seen when it ended.
+    waiting: Option<u64>,
 }
 
 impl OffCount {
@@ -137,22 +163,36 @@ impl OffCount {
         self.frames_lost.get_or_insert(now);
     }
 
-    /// The eye frames came back.
-    pub fn frames_back(&mut self, now: f64) {
+    /// The eye frames came back. `seen`: Shared::eyes_seen now, None with live processing off (no eyes to wait for:
+    /// counted at once, as before).
+    pub fn frames_back(&mut self, now: f64, seen: Option<u64>) {
         if self.frames_lost.take().is_some_and(|t| now - t >= NEW_WEAR_OFF_S) {
-            self.worn_again();
+            self.worn_again(seen);
         }
     }
 
     /// A proximity reading: worn (above --prox-min), not worn, or None when it can't be read (ignored), with whether
-    /// the eye frames kept coming since the last one (as ProxOff::reading).
-    pub fn prox(&mut self, worn: Option<bool>, frames: bool, now: f64) {
+    /// the eye frames kept coming since the last one (as ProxOff::reading); `seen` as for frames_back.
+    pub fn prox(&mut self, worn: Option<bool>, frames: bool, now: f64, seen: Option<u64>) {
         self.prox_worn_seen |= worn == Some(true);
         if worn.is_none() {
             // (the frames since the last reading still count for the stretch)
             self.prox_off.frames(frames);
         } else if self.prox_worn_seen && self.prox_off.reading(worn, frames, now) == Some(WornAgain::Hint) {
-            self.worn_again();
+            self.worn_again(seen);
+        }
+    }
+
+    /// Shared::eyes_seen now (None: live processing off): a taking-off waiting for the eyes counts once it has risen.
+    pub fn eyes(&mut self, seen: Option<u64>) {
+        match (self.waiting, seen) {
+            (Some(at), Some(n)) if n <= at => {}
+            // (seen, or live processing turned off meanwhile: nothing to wait for any more)
+            (Some(_), _) => {
+                self.waiting = None;
+                self.count += 1;
+            }
+            (None, _) => {}
         }
     }
 
@@ -161,11 +201,26 @@ impl OffCount {
         self.count
     }
 
-    /// One taking-off ended: counted, and the other sign of it forgotten so it doesn't count again.
-    fn worn_again(&mut self) {
-        self.count += 1;
+    /// Whether a taking-off is waiting for the eyes (for the log).
+    pub fn waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    /// One taking-off ended: counted (now, or once the eyes are seen), and the other sign of it forgotten so it doesn't
+    /// count again. One that ends while another waits for the eyes is the same one: the headset never looked worn in
+    /// between.
+    fn worn_again(&mut self, seen: Option<u64>) {
         self.frames_lost = None;
         self.prox_off.forget();
+        match seen {
+            Some(n) => {
+                self.waiting.get_or_insert(n);
+            }
+            None => {
+                self.waiting = None;
+                self.count += 1;
+            }
+        }
     }
 }
 
@@ -317,6 +372,9 @@ pub struct Shared {
     /// Average processing time per frame over the last second, in microseconds.
     pub us_per_frame: AtomicU32,
     pub frames: AtomicU64,
+    /// The frames so far at which both eyes were seen (EYES_SEEN_S; a calibration or `relearn` ending a taking-off
+    /// adds one too): OffCount counts a taking-off once this has risen after it ended.
+    pub eyes_seen: AtomicU64,
     pub live_on: AtomicBool,
     /// Per eye, the share of the last PUPIL_SHARE_S of frames with the pupil (f32 bits; NaN: no frames, or live
     /// processing off). Counted as the calibration counts them.
@@ -373,6 +431,7 @@ impl Default for Shared {
             user_squint_previous: AtomicU32::new(0),
             us_per_frame: AtomicU32::new(0),
             frames: AtomicU64::new(0),
+            eyes_seen: AtomicU64::new(0),
             live_on: AtomicBool::new(false),
             pupil_share: [AtomicU32::new(f32::NAN.to_bits()), AtomicU32::new(f32::NAN.to_bits())],
             cam_fps: [AtomicU32::new(f32::NAN.to_bits()), AtomicU32::new(f32::NAN.to_bits())],
@@ -489,6 +548,50 @@ impl PupilSeen {
     fn share(&self) -> f64 {
         if self.recent.is_empty() { 0.0 } else { self.seen as f64 / self.recent.len() as f64 }
     }
+}
+
+/// One eye's frames over the last EYES_SEEN_S, for "the eyes seen again" after a taking-off (EYES_SEEN_S): started over
+/// at a break of EYES_SEEN_BREAK in its frames.
+#[derive(Default)]
+struct EyeSeen {
+    recent: std::collections::VecDeque<(f64, bool)>,
+    seen: usize,
+}
+
+impl EyeSeen {
+    /// A frame at `t` (camera clock, s), with the pupil or not.
+    fn push(&mut self, t: f64, ok: bool) {
+        if self.recent.back().is_some_and(|x| !(t - x.0 < EYES_SEEN_BREAK)) {
+            self.recent.clear();
+            self.seen = 0;
+        }
+        self.recent.push_back((t, ok));
+        self.seen += ok as usize;
+        while self.recent.front().is_some_and(|x| t - x.0 > EYES_SEEN_S) {
+            let (_, old) = self.recent.pop_front().unwrap();
+            self.seen -= old as usize;
+        }
+    }
+
+    /// Seen at `t`: frames up to it (the last within EYES_SEEN_BREAK) running for nearly all of EYES_SEEN_S, the pupil
+    /// in at least EYES_SEEN_SHARE of them.
+    fn seen(&self, t: f64) -> bool {
+        match (self.recent.front(), self.recent.back()) {
+            (Some(first), Some(last)) => {
+                (t - last.0).abs() < EYES_SEEN_BREAK
+                    && last.0 - first.0 >= 0.9 * EYES_SEEN_S
+                    && self.seen as f64 >= EYES_SEEN_SHARE * self.recent.len() as f64
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A taking-off the worker waits to see the eyes after before it starts the new wear (EYES_SEEN_S): why, and the
+/// open-eye levels kept for each eye that looked worn before the frames stopped (Worker::frames_stopped_for).
+struct Away {
+    why: String,
+    levels: [Option<(f64, f64)>; 2],
 }
 
 /// Cores worth pinning to: those with at least 3/4 of the largest cpu_capacity (the A720 / X4 cores here).
@@ -610,6 +713,9 @@ struct Worker {
     /// The same over NEW_WEAR_LOOK_S, and each engine's last iris radius (px), for `new_wear_hint`.
     wear_seen: [PupilSeen; 2],
     wear_r: [f64; 2],
+    /// Each eye's last second of frames (EYES_SEEN_S), and a taking-off waiting for the eyes before its new wear.
+    eyes: [EyeSeen; 2],
+    away: Option<Away>,
     pupil_offset: PupilOffset,
     pub pupil_conflicts: u64,
     pub pupil_pairs: u64,
@@ -670,6 +776,8 @@ impl Worker {
             pupil_seen: [PupilSeen::default(), PupilSeen::default()],
             wear_seen: [PupilSeen::default(), PupilSeen::default()],
             wear_r: [f64::NAN; 2],
+            eyes: [EyeSeen::default(), EyeSeen::default()],
+            away: None,
             pupil_offset: PupilOffset::default(),
             pupil_conflicts: 0,
             pupil_pairs: 0,
@@ -701,7 +809,10 @@ impl Worker {
 
     fn calib_state(&self) -> u32 {
         let ready = self.calib.setup_done && self.engines.iter().all(EyeEngine::baseline_ready);
-        self.params[0].wear.is_some() as u32 | (self.params[0].user.is_some() as u32) << 1 | (ready as u32) << 2
+        // (not calibrated while a taking-off waits for the eyes: the new wear drops this wear's calibration, as the
+        // frames stopping did at once before, so a `calib user` asks for `calib wear` first, as then)
+        let wear = self.params[0].wear.is_some() && self.away.is_none();
+        wear as u32 | (self.params[0].user.is_some() as u32) << 1 | (ready as u32) << 2
     }
 
     fn apply_calib(&mut self) {
@@ -757,6 +868,8 @@ impl Worker {
         if self.last_seen.iter().all(Option::is_none) {
             return Err(RELEARN_NO_VIDEO.into());
         }
+        // (asked for from the panel: the headset is worn)
+        self.worn_now("relearn asked for");
         for e in &mut self.engines {
             e.relearn();
         }
@@ -818,44 +931,98 @@ impl Worker {
         ([l, r], format!("{l_seen}, {r_seen}"))
     }
 
-    /// The frames stopped for `gap` s, longer than NEW_WEAR_GAP: a new wear, but an eye that looked worn over its last
-    /// frames keeps its open-eye levels in use while they are learnt again (as `relearn`), so the eye camera's eyelid
-    /// goes on at once. Everything else about the wear is learnt again as before, and this wear's calibration is gone.
-    fn new_wear_after_gap(&mut self, gap: f64) {
+    /// The frames stopped for `gap` s, longer than NEW_WEAR_GAP: a new wear, started once both eyes are seen again
+    /// (EYES_SEEN_S, end_away; frames without them are an HMD lying somewhere with its eye cameras on). An eye that
+    /// looked worn over its last frames before the stop keeps its open-eye levels in use while they are learnt again (as
+    /// `relearn`), so the eye camera's eyelid goes on at once: they are taken now, before frames without the eyes can
+    /// move them. Everything else about the wear is learnt again as before, and this wear's calibration goes then.
+    fn frames_stopped_for(&mut self, gap: f64) {
+        // (already waiting: the other eye's frames stopped with it, or an HMD lying somewhere stopped and came back;
+        // the levels taken before it was off stay)
+        if self.away.is_some() {
+            return;
+        }
         let (worn, seen) = self.worn_eyes();
         let levels = [0, 1].map(|e| if worn[e] { self.engines[e].baseline_px() } else { None });
+        // (after the hint's "same wear" when the frames come back: this one wins)
+        eprintln!(
+            "live: the eye frames had stopped for {gap:.0} s (over {NEW_WEAR_GAP} s): a new wear once both eyes are seen ({seen} over the last {NEW_WEAR_LOOK_S} s before)"
+        );
+        self.away = Some(Away { why: format!("the eye frames had stopped for {gap:.0} s"), levels });
+    }
+
+    /// A taking-off waited on ends (`how`: both eyes seen, a calibration or `relearn`): the new wear starts, this wear's
+    /// calibration gone, an eye with levels kept (frames_stopped_for) learning them again with them in use.
+    fn end_away(&mut self, how: &str) {
+        let Some(away) = self.away.take() else {
+            return;
+        };
         self.new_wear();
-        for (engine, levels) in self.engines.iter_mut().zip(levels) {
+        for (engine, levels) in self.engines.iter_mut().zip(away.levels) {
             if let Some((b, ap_n)) = levels {
                 engine.seed_px(b, ap_n);
                 engine.relearn();
             }
         }
-        let kept = match levels.map(|l| l.is_some()) {
+        let kept = match away.levels.map(|l| l.is_some()) {
             [true, true] => "both eyes keep their open-eye levels while learning them again",
             [true, false] => "L keeps its open-eye levels while learning them again",
             [false, true] => "R keeps its open-eye levels while learning them again",
             [false, false] => "learning it again",
         };
-        // (after the hint's "same wear" when the frames come back: this one wins, and this wear's calibration is gone)
-        eprintln!(
-            "live: the eye frames had stopped for {gap:.0} s (over {NEW_WEAR_GAP} s): a new wear after all, this wear's calibration gone ({seen} over the last {NEW_WEAR_LOOK_S} s before): {kept}"
-        );
+        eprintln!("live: {how} ({}): a new wear, this wear's calibration gone: {kept}", away.why);
+    }
+
+    /// Both eyes seen at their latest frames (EYES_SEEN_S).
+    fn eyes_seen_now(&self) -> bool {
+        let t = self.last_t[0].max(self.last_t[1]);
+        self.eyes.iter().all(|e| e.seen(t))
+    }
+
+    /// This eye's frame for EYES_SEEN_S: both eyes seen adds to Shared::eyes_seen (OffCount), and ends a taking-off
+    /// waited on.
+    fn eyes_frame(&mut self, eye: usize, t: f64, ok: bool) {
+        self.eyes[eye].push(t, ok);
+        if self.eyes.iter().all(|e| e.seen(t)) {
+            self.shared.eyes_seen.fetch_add(1, Ordering::Relaxed);
+            self.end_away("both eyes seen again");
+        }
+    }
+
+    /// The headset is worn (a calibration starts, `relearn`): a taking-off waited on ends, and OffCount takes it as
+    /// the eyes seen.
+    fn worn_now(&mut self, how: &str) {
+        self.end_away(how);
+        self.shared.eyes_seen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The frames stopped (or aren't taken): the eyes are seen again only from frames after it.
+    fn eyes_unseen(&mut self) {
+        self.eyes = [EyeSeen::default(), EyeSeen::default()];
     }
 
     /// eyecam-rec's hint that a new wear may have begun (NEW_WEAR_OFF_S): a new wear unless a calibration is running
-    /// or an eye looks worn (its pupil share and iris radius). Returns whether it was taken as one.
+    /// or an eye looks worn (its pupil share and iris radius), started at once when both eyes are seen now, else once
+    /// they are (EYES_SEEN_S: until then the hint may be an HMD lying somewhere with its eye cameras on). A hint while
+    /// a taking-off is already waited on is part of it. Returns whether it was taken as one.
     fn new_wear_hint(&mut self, why: &str) -> bool {
         let (eyes, seen) = self.worn_eyes();
         if self.collect.is_some() {
             eprintln!("live: {why}; same wear (a calibration is running)");
             false
+        } else if let Some(a) = &self.away {
+            eprintln!("live: {why}; still waiting to see both eyes ({}) before the new wear", a.why);
+            false
         } else if eyes.contains(&true) {
             eprintln!("live: {why}; same wear ({seen} over the last {NEW_WEAR_LOOK_S} s)");
             false
-        } else {
+        } else if self.eyes_seen_now() {
             eprintln!("live: {why}; a new wear ({seen} over the last {NEW_WEAR_LOOK_S} s): learning it again");
             self.new_wear();
+            true
+        } else {
+            eprintln!("live: {why}; a new wear once both eyes are seen ({seen} over the last {NEW_WEAR_LOOK_S} s)");
+            self.away = Some(Away { why: why.to_string(), levels: [None; 2] });
             true
         }
     }
@@ -866,7 +1033,7 @@ impl Worker {
         }
         let t = t_cam_ns as f64 * 1e-9;
         if t - self.last_t[eye] > NEW_WEAR_GAP && self.last_t[eye].is_finite() {
-            self.new_wear_after_gap(t - self.last_t[eye]);
+            self.frames_stopped_for(t - self.last_t[eye]);
         }
         self.last_t[eye] = t;
         self.last_seen[eye] = Some(Instant::now());
@@ -1067,6 +1234,8 @@ impl Worker {
             s.lower_lid[eye] = o.lower_lid as f32;
         });
         self.shared.frames.fetch_add(1, Ordering::Relaxed);
+        // (last: a new wear it starts takes effect from the next frame)
+        self.eyes_frame(eye, t, o.f.ok_pupil);
         self.shared.calib_state.store(state, Ordering::Relaxed);
         self.publish_baseline();
         self.shared.recalib_suggested.store(recalib, Ordering::Relaxed);
@@ -1447,6 +1616,8 @@ pub fn spawn(
                         w.frame(eye, upside_down, t_cam_ns, pitch, open, &data)
                     }
                     Ok(Msg::Collect(kind)) => {
+                        // (a calibration is made worn: a taking-off waited on ends before it, not in the middle)
+                        w.worn_now("a calibration started");
                         w.collect = Some(kind);
                         w.steps.clear();
                         w.samples = [Vec::new(), Vec::new()];
@@ -1470,6 +1641,7 @@ pub fn spawn(
                     }
                     Ok(Msg::Stale) => {
                         w.last_seen = [None; 2];
+                        w.eyes_unseen();
                         w.invalidate(None);
                     }
                     Ok(Msg::NewWear(why)) => {
@@ -1478,6 +1650,7 @@ pub fn spawn(
                     Ok(Msg::SetLive(on)) => {
                         w.live = on;
                         if !on {
+                            w.eyes_unseen();
                             w.invalidate(None);
                         }
                         w.publish_state();
@@ -1486,6 +1659,7 @@ pub fn spawn(
                         w.buffers = held;
                         if !held {
                             w.last_seen = [None; 2];
+                            w.eyes_unseen();
                             w.invalidate(None);
                         }
                         w.publish_state();
@@ -1518,37 +1692,38 @@ mod tests {
 
     #[test]
     fn off_count_counts_each_taking_off_once() {
+        // (seen None: live processing off, nothing to wait for; with the eyes: off_count_waits_for_the_eyes)
         let mut o = OffCount::default();
         // The frames stop for 30 s (the sensor reading off meanwhile too): one, when either says worn again
         o.prox(Some(true), false, 0.0);
-        o.frames_lost(1.0);
-        o.prox(Some(false), false, 2.0);
-        o.prox(Some(false), false, 20.0);
-        o.frames_back(31.0);
+        o.frames_lost(1.0, None);
+        o.prox(Some(false), false, 2.0, None);
+        o.prox(Some(false), false, 20.0, None);
+        o.frames_back(31.0, None);
         assert_eq!(o.count(), 1);
-        o.prox(Some(true), false, 32.0);
+        o.prox(Some(true), false, 32.0, None);
         assert_eq!(o.count(), 1);
         // A short gap (the tracker pausing, a glance under the headset) is no taking-off
         o.frames_lost(40.0);
-        o.frames_back(45.0);
-        o.prox(Some(false), false, 50.0);
-        o.prox(Some(true), false, 55.0);
+        o.frames_back(45.0, None);
+        o.prox(Some(false), false, 50.0, None);
+        o.prox(Some(true), false, 55.0, None);
         assert_eq!(o.count(), 1);
         // The sensor alone (live processing off: no frames to go by)
-        o.prox(Some(false), false, 60.0);
-        o.prox(Some(false), false, 75.0);
-        o.prox(Some(true), false, 76.0);
+        o.prox(Some(false), false, 60.0, None);
+        o.prox(Some(false), false, 75.0, None);
+        o.prox(Some(true), false, 76.0, None);
         assert_eq!(o.count(), 2);
         // Asleep in between: the boot clock jumped, the frames come back after it
         o.frames_lost(100.0);
-        o.frames_back(400.0);
+        o.frames_back(400.0, None);
         assert_eq!(o.count(), 3);
         // A sensor that can't be read, or one that never read worn, doesn't count
         let mut low = OffCount::default();
-        low.prox(Some(false), false, 0.0);
-        low.prox(Some(false), false, 60.0);
-        low.prox(None, false, 61.0);
-        low.prox(Some(true), false, 62.0);
+        low.prox(Some(false), false, 0.0, None);
+        low.prox(Some(false), false, 60.0, None);
+        low.prox(None, false, 61.0, None);
+        low.prox(Some(true), false, 62.0, None);
         assert_eq!(low.count(), 0);
     }
 
@@ -1556,34 +1731,101 @@ mod tests {
     fn off_count_leaves_out_dips_with_the_frames_coming() {
         // One reading a second; `frames`: the eye frames kept coming since the last one (idle's FRAMES_PAUSE)
         let mut o = OffCount::default();
-        o.prox(Some(true), true, 0.0);
+        o.prox(Some(true), true, 0.0, None);
         // Asleep in it: 12 s under the threshold while SteamVR's eye tracker kept running, twice
         for start in [1, 30] {
             for k in start..start + 12 {
-                o.prox(Some(false), true, k as f64);
+                o.prox(Some(false), true, k as f64, None);
             }
-            o.prox(Some(true), true, (start + 12) as f64);
+            o.prox(Some(true), true, (start + 12) as f64, None);
         }
         assert_eq!(o.count(), 0);
         // The same dip with the frames pausing once (SteamVR's eye tracker off and on again, the ring not lost):
         // taken off
         for k in 60..72 {
-            o.prox(Some(false), k != 65, k as f64);
+            o.prox(Some(false), k != 65, k as f64, None);
         }
-        o.prox(Some(true), true, 72.0);
+        o.prox(Some(true), true, 72.0, None);
         assert_eq!(o.count(), 1);
         // A pause at a reading that couldn't be made still counts for the stretch
         for k in 80..92 {
-            o.prox(if k == 85 { None } else { Some(false) }, k != 85, k as f64);
+            o.prox(if k == 85 { None } else { Some(false) }, k != 85, k as f64, None);
         }
-        o.prox(Some(true), true, 92.0);
+        o.prox(Some(true), true, 92.0, None);
         assert_eq!(o.count(), 2);
         // and a reading that couldn't be made doesn't end it (frames coming all along: still not counted)
         for k in 100..112 {
-            o.prox(if k == 105 { None } else { Some(false) }, true, k as f64);
+            o.prox(if k == 105 { None } else { Some(false) }, true, k as f64, None);
         }
-        o.prox(Some(true), true, 112.0);
+        o.prox(Some(true), true, 112.0, None);
         assert_eq!(o.count(), 2);
+    }
+
+    #[test]
+    fn off_count_waits_for_the_eyes() {
+        // One check a second, as idle's; `n`: Shared::eyes_seen, rising while both eyes are seen
+        let mut o = OffCount::default();
+        let mut n = 0u64;
+        // Worn, the eyes seen
+        for k in 0..10 {
+            n += 90;
+            o.prox(Some(true), true, k as f64, Some(n));
+            o.eyes(Some(n));
+        }
+        // 2026-11-29: put on the desk (the frames stop, the sensor under SteamVR's cut)...
+        o.frames_lost(10.0);
+        for k in 11..78 {
+            o.prox(Some(false), false, k as f64, Some(n));
+            o.eyes(Some(n));
+        }
+        // ...and 68 s later SteamVR starts the eye cameras again on the desk, the sensor just above its cut: frames
+        // for 4 minutes, no eyes in them. Not counted, the frames back and the sensor saying worn being one taking-off.
+        o.frames_back(78.0, Some(n));
+        for k in 78..318 {
+            o.prox(Some(true), true, k as f64, Some(n));
+            o.eyes(Some(n));
+        }
+        assert_eq!(o.count(), 0);
+        assert!(o.waiting());
+        // The real pick-up: the frames stop for 4 s (too short for a taking-off of its own) and come back with the
+        // eyes: counted, once
+        o.frames_lost(318.0);
+        o.frames_back(322.0, Some(n));
+        o.eyes(Some(n));
+        assert_eq!(o.count(), 0);
+        for k in 323..330 {
+            n += 90;
+            o.prox(Some(true), true, k as f64, Some(n));
+            o.eyes(Some(n));
+        }
+        assert_eq!(o.count(), 1);
+        assert!(!o.waiting());
+        // Off for 19 s, then worn: one more, as soon as the eyes are seen
+        o.frames_lost(331.0);
+        for k in 331..350 {
+            o.prox(Some(false), false, k as f64, Some(n));
+            o.eyes(Some(n));
+        }
+        o.frames_back(350.0, Some(n));
+        o.prox(Some(true), true, 350.0, Some(n));
+        o.eyes(Some(n));
+        assert_eq!(o.count(), 1);
+        n += 90;
+        o.eyes(Some(n));
+        assert_eq!(o.count(), 2);
+        // Worn with the eyes shut, squinted or half-shut (the frames coming, the eyes not seen) for a minute, the
+        // sensor dipping meanwhile: never a taking-off
+        for k in 351..411 {
+            o.prox(Some(k % 20 >= 13), true, k as f64, Some(n));
+            o.eyes(Some(n));
+        }
+        assert_eq!((o.count(), o.waiting()), (2, false));
+        // Waiting, and live processing turned off: counted then (nothing to wait for any more)
+        o.frames_lost(420.0);
+        o.frames_back(440.0, Some(n));
+        assert!(o.waiting());
+        o.eyes(None);
+        assert_eq!((o.count(), o.waiting()), (3, false));
     }
 
     #[test]
@@ -2087,6 +2329,9 @@ mod tests {
         calibrated(&mut w);
         frames(&mut w, 100.0, 300.0, 0.0, 55.0);
         assert!(w.new_wear_hint("test"));
+        // (taken, and started once both eyes are seen: a_taking_off_waits_for_both_eyes)
+        assert!(w.away.is_some() && w.params.iter().all(|p| p.wear == Some(wear)));
+        w.end_away("test");
         assert!(w.params.iter().all(|p| p.wear.is_none()) && w.engines.iter().all(|e| !e.baseline_ready()));
         assert!(w.wear_seen.iter().all(|s| s.recent.is_empty()) && w.wear_r.iter().all(|r| r.is_nan()));
         // Worn all along (one eye has the pupil in 30% of the last 10 s, after minutes without): the same wear.
@@ -2098,6 +2343,7 @@ mod tests {
         // The pupil in only a little of the last 10 s (being put on): a new wear.
         frames(&mut w, 710.0, 10.0, 0.1, 55.0);
         assert!(w.new_wear_hint("test"));
+        w.end_away("test");
         // With a history (R 56 px): pupils with an iris radius far from it are not this wearer's (an empty HMD's own,
         // 34.5 px on 2026-10-24), and one within it is.
         let hist = live::History { step: 0.3, gap: 0.9, r_px: 56.0 };
@@ -2107,9 +2353,11 @@ mod tests {
         calibrated(&mut w);
         frames(&mut w, 800.0, 10.0, 0.9, 34.5);
         assert!(w.new_wear_hint("test"));
+        w.end_away("test");
         calibrated(&mut w);
         frames(&mut w, 900.0, 10.0, 0.9, 80.0);
         assert!(w.new_wear_hint("test"));
+        w.end_away("test");
         calibrated(&mut w);
         frames(&mut w, 1000.0, 10.0, 0.9, 50.0);
         assert!(!w.new_wear_hint("test"));
@@ -2125,7 +2373,8 @@ mod tests {
         calibrated(&mut w);
         let levels = w.engines[1].baseline_px();
         frames(&mut w, 1200.0, 10.0, 0.9, 50.0);
-        w.new_wear_after_gap(60.0);
+        w.frames_stopped_for(60.0);
+        w.end_away("test");
         assert!(w.params.iter().all(|p| p.wear.is_none()));
         assert!(!w.engines[0].baseline_ready());
         assert!(w.engines[1].baseline_ready() && w.engines[1].relearning() && w.engines[1].baseline_px() == levels);
@@ -2133,8 +2382,108 @@ mod tests {
         // Neither worn (an empty HMD): both start over, as before
         calibrated(&mut w);
         frames(&mut w, 1300.0, 10.0, 0.0, 50.0);
-        w.new_wear_after_gap(60.0);
+        w.frames_stopped_for(60.0);
+        w.end_away("test");
         assert!(w.engines.iter().all(|e| !e.baseline_ready() && !e.relearning()));
+        drop(w);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_taking_off_waits_for_both_eyes() {
+        let dir = std::env::temp_dir().join(format!("eyecam-eyes-seen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("calib.json");
+        let shared = Arc::new(Shared::default());
+        let writer = LiveWriter::create(&dir.join("live")).unwrap();
+        let mut w = Worker::new(writer, shared.clone(), path.clone(), load_calib(&path), dir.join("preview"));
+        let wear = live::WearParams { r_px: 50.0, b_n: 0.8, b_w: 1.0, ap_n: 1.6, ap_cl: 0.5, pitch_n: -12.0, lower_px: 240.0 };
+        for (p, e) in w.params.iter_mut().zip(&mut w.engines) {
+            p.wear = Some(wear);
+            e.seed(&wear);
+        }
+        let levels = w.engines.each_ref().map(|e| e.baseline_px());
+        // `secs` s of frames from `t0` at `fps` a second on both eyes, each eye's pupil in its `share` of them (spread
+        // evenly), as Worker::frame takes them (no pictures here: the engines aren't run)
+        let frames = |w: &mut Worker, t0: f64, secs: f64, fps: f64, share: [f64; 2]| {
+            for k in 0..(secs * fps) as usize {
+                let t = t0 + k as f64 / fps;
+                for e in 0..2 {
+                    let ok = ((k + 1) as f64 * share[e]).floor() > (k as f64 * share[e]).floor();
+                    w.wear_seen[e].push(t, ok, NEW_WEAR_LOOK_S);
+                    w.last_t[e] = t;
+                    w.eyes_frame(e, t, ok);
+                }
+            }
+        };
+        let seen = |shared: &Shared| shared.eyes_seen.load(Ordering::Relaxed);
+        // Worn: the eyes seen from the first full second on (both eyes in 70 to 78% of the frames on 2026-11-29)
+        frames(&mut w, 0.0, 0.8, 90.0, [0.75, 0.72]);
+        assert_eq!(seen(&shared), 0);
+        frames(&mut w, 0.8, 9.2, 90.0, [0.75, 0.72]);
+        let n = seen(&shared);
+        assert!(n > 700, "{n}");
+        // Put on the desk: the frames stop for 70 s (Msg::Stale from idle), then come back with no eyes in them for 4
+        // minutes (the left eye's pupil in 49% of its frames, the right eye's in none, 2026-11-29). The gap: off, this
+        // wear's calibration kept until both eyes are seen; the hints meanwhile are part of it.
+        w.eyes_unseen();
+        w.frames_stopped_for(70.0);
+        assert!(w.away.is_some());
+        assert!(!w.new_wear_hint("the eye frames came back"));
+        frames(&mut w, 80.0, 240.0, 90.0, [0.49, 0.0]);
+        assert!(!w.new_wear_hint("the proximity sensor says worn again"));
+        // (another stop on the desk leaves the levels from before it)
+        w.frames_stopped_for(30.0);
+        assert_eq!(seen(&shared), n);
+        assert!(w.away.is_some() && w.params.iter().all(|p| p.wear == Some(wear)));
+        // (calib_state says not calibrated meanwhile, as the new wear will: `calib user` asks for `calib wear` first)
+        assert_eq!(w.calib_state() & 1, 0);
+        // The pick-up: the frames stop for 4 s and come back with both eyes. The new wear about a second after them,
+        // both eyes keeping their open-eye levels while learning them again (they looked worn before the desk).
+        w.eyes_unseen();
+        frames(&mut w, 324.0, 0.8, 90.0, [0.75, 0.72]);
+        assert!(w.away.is_some());
+        frames(&mut w, 324.8, 0.3, 90.0, [0.75, 0.72]);
+        assert!(w.away.is_none() && w.params.iter().all(|p| p.wear.is_none()));
+        assert!(w.engines.iter().zip(levels).all(|(e, l)| e.relearning() && e.baseline_px() == l));
+        assert!(seen(&shared) > n);
+        // Worn with the eyes shut, then squinted (the pupil in a few frames), then one eye half-shut: no off of their
+        // own, the wear as it is
+        for (p, e) in w.params.iter_mut().zip(&mut w.engines) {
+            p.wear = Some(wear);
+            e.seed(&wear);
+        }
+        frames(&mut w, 330.0, 20.0, 90.0, [0.0, 0.0]);
+        frames(&mut w, 350.0, 20.0, 90.0, [0.15, 0.2]);
+        frames(&mut w, 370.0, 20.0, 90.0, [0.8, 0.3]);
+        assert!(w.away.is_none() && w.params.iter().all(|p| p.wear == Some(wear)));
+        // A hint with the eyes not worn over the last 10 s and not seen now (being put on, eyes shut): taken, started
+        // once they are seen; at 15 frames a second (SteamOS's default eye camera rate) the same second
+        frames(&mut w, 390.0, 10.0, 15.0, [0.0, 0.0]);
+        assert!(w.new_wear_hint("test"));
+        assert!(w.away.is_some() && w.params.iter().all(|p| p.wear == Some(wear)));
+        frames(&mut w, 400.0, 1.2, 15.0, [0.8, 0.8]);
+        assert!(w.away.is_none() && w.params.iter().all(|p| p.wear.is_none()));
+        assert!(w.engines.iter().all(|e| !e.baseline_ready()), "no levels kept: the eyes weren't there before the hint");
+        // A hint with both eyes seen now but not over most of the last 10 s (just put on): the new wear at once
+        for (p, e) in w.params.iter_mut().zip(&mut w.engines) {
+            p.wear = Some(wear);
+            e.seed(&wear);
+        }
+        frames(&mut w, 410.0, 9.0, 90.0, [0.0, 0.0]);
+        frames(&mut w, 419.0, 1.0, 90.0, [1.0, 1.0]);
+        assert!(w.new_wear_hint("test"));
+        assert!(w.away.is_none() && w.params.iter().all(|p| p.wear.is_none()));
+        // A break in one eye's frames starts its second over: no eyes seen from frames on both sides of it
+        w.frames_stopped_for(20.0);
+        frames(&mut w, 440.0, 0.6, 90.0, [1.0, 1.0]);
+        frames(&mut w, 440.9, 0.6, 90.0, [1.0, 1.0]);
+        assert!(w.away.is_some());
+        // A calibration started while off ends it first, and counts as the eyes seen
+        let n = seen(&shared);
+        w.worn_now("a calibration started");
+        assert!(w.away.is_none() && seen(&shared) == n + 1);
         drop(w);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -519,7 +519,7 @@ void testTexts() {
         &UiText::diagMsFormat, &UiText::diagOk, &UiText::diagFailedFormat, &UiText::diagPreviousLeft,
         &UiText::diagPreviousRight, &UiText::diagNoCalib, &UiText::diagRowCamera, &UiText::diagCameraFpsFormat,
         &UiText::diagCameraLow, &UiText::diagNoWiden};
-    CHECK(std::size(fields) == 81);
+    CHECK(std::size(fields) == 84);
     for (const Language language : {Language::Ja, Language::En}) {
         const UiText& t = uiText(language);
         for (const char* UiText::*field : fields) CHECK(t.*field != nullptr && (t.*field)[0] != '\0');

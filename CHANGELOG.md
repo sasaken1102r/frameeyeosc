@@ -2,7 +2,7 @@
 
 ## 0.11.0-beta.3 (2026-11-30)
 
-Eye-camera changes for testers: a pupil the usual search misses, as when looking toward the ear, is searched for once more and should be found more often; a trial line for the raised upper eyelid of wide-open eyes, off by default (wide_line); the worn line now comes from SteamVR's own proximity value for your headset; and headset_off_count waits until both eyes are seen. Everything else is as in 0.11.0-beta.2.
+Eye-camera changes for testers: a pupil missed toward the ear is searched for again; a trial wide-eye eyelid line, off by default (wide_line); the worn line comes from SteamVR's proximity value; headset_off_count waits until both eyes are seen. Everything else is as in 0.11.0-beta.2.
 
 日本語: 目のカメラの変更を試してもらうベータです。いつもの探し方で見失った瞳（耳側を見たときなど）をもう一度探すので、見つかることが多くなるはずです。見開いた目の上まぶたの線を探す試しを足しました（既定はオフ、wide_line）。「かぶっている」の線は、SteamVR 自身がそのヘッドセットに使う近接の値から取るようにしました。headset_off_count は両目が見えるまで数えるのを待ちます。ほかは 0.11.0-beta.2 と同じです。
 

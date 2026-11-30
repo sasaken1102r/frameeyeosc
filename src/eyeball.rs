@@ -1293,7 +1293,9 @@ pub fn is_eyecam_replay(header: &str) -> bool {
 }
 
 /// The filter over an eyecam-rec replay output (its live CSV: eye, eye_index, t_cam, ok_pupil, aperture, pupil_vis,
-/// pupil_cx / _cy / _a / _b and pupil_angle, or outline_a / _b / _angle / _vis for the shape where present), each eye on its own in camera-time order, the left eye's picture taken
+/// pupil_cx / _cy / _a / _b and pupil_angle, or outline_a / _b / _angle / _vis for the shape where present, and
+/// gaze_pupil where present: a frame with 0 there has no pupil for the gaze, as live), each eye on its own in
+/// camera-time order, the left eye's picture taken
 /// as turned upright (as eyecam-rec turns it on the Frame). Writes one row per frame to `out` (eye, eye_index, t_cam,
 /// update, yaw_deg, pitch_deg, centre_x_mm / _y_mm / _z_mm, empty before the filter starts; fresh as the live source
 /// would use the eye (Freshness, on the camera's clock), settled for the eye fit, the centre's larger standard
@@ -1315,6 +1317,9 @@ pub fn replay_eyecam(text: &str, calibration: &Calibration, out: Option<&Path>) 
     if let [Ok(a), Ok(b), Ok(ang), Ok(vis)] = ["outline_a", "outline_b", "outline_angle", "outline_vis"].map(column) {
         (a_c, b_c, ang_c, vis_c) = (a, b, ang, vis);
     }
+    // (eyecam-rec hands a partial pupil of its fallback search to the lids only, not to the gaze; older outputs have no
+    // such column)
+    let gaze_c = column("gaze_pupil").ok();
     // Per eye: (t_cam, eye_index text, the frame)
     let mut frames: [Vec<(f64, String, RawFrame)>; 2] = [Vec::new(), Vec::new()];
     for (number, line) in lines.enumerate() {
@@ -1333,7 +1338,7 @@ pub fn replay_eyecam(text: &str, calibration: &Calibration, out: Option<&Path>) 
         if !t.is_finite() {
             continue;
         }
-        let ok = cell(ok_c) == "1";
+        let ok = cell(ok_c) == "1" && gaze_c.is_none_or(|c| cell(c) != "0");
         let centre = [num(cx_c), num(cy_c)];
         let frame = RawFrame {
             time: t,
@@ -2288,6 +2293,19 @@ pub mod tests {
         let rows2 = std::fs::read_to_string(&out2).unwrap();
         std::fs::remove_file(&out2).unwrap();
         assert_eq!(rows2, rows);
+        // eyecam-rec's gaze_pupil column: a frame with 0 there has no pupil for the gaze (a partial pupil of its
+        // fallback search), 1 the pupil as before
+        let marked = |gaze: &str| {
+            let mut out = text.lines().next().unwrap().to_owned() + ",gaze_pupil\n";
+            for line in text.lines().skip(1) {
+                out += &format!("{line},{gaze}\n");
+            }
+            out
+        };
+        let all = replay_eyecam(&marked("1"), &cal, None).unwrap();
+        assert!(all.contains("eyeball left: 90 frames (0 before the start): start 1, nopupil 0"), "{all}");
+        let none = replay_eyecam(&marked("0"), &cal, None).unwrap();
+        assert!(none.contains("eyeball left: 90 frames (90 before the start): start 0"), "{none}");
     }
 
     /// Learns, then looks at (yaw, pitch) for a second; returns the time of the next frame.

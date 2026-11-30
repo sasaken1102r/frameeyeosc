@@ -839,6 +839,8 @@ impl Worker {
         self.veto_fired += o.veto.fired as u64;
         let started = Instant::now();
         self.check_pupils(eye, t, &mut o);
+        // (a partial pupil of the fallback levels counts as seen here: the eye is open, in a squint or half-open, so
+        // neither the panel's pupil share nor the new-wear check should read it as shut)
         let share = self.pupil_seen[eye].push(t, o.f.ok_pupil, PUPIL_SHARE_S);
         self.wear_seen[eye].push(t, o.f.ok_pupil, NEW_WEAR_LOOK_S);
         if o.r.is_finite() {
@@ -891,7 +893,8 @@ impl Worker {
                 t.want_template();
             }
         }
-        let pupil = (o.f.ok_pupil && o.f.pupil_cx.is_finite()).then_some([o.f.pupil_cx as f32, o.f.pupil_cy as f32]);
+        // (not a partial pupil of the fallback levels: feat::Features::gaze_pupil)
+        let pupil = (o.f.gaze_pupil() && o.f.pupil_cx.is_finite()).then_some([o.f.pupil_cx as f32, o.f.pupil_cy as f32]);
         let tracking = glints_on(&self.shared);
         let slip = if tracking {
             let started = Instant::now();

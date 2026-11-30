@@ -1,6 +1,6 @@
 //! User settings, kept in ~/.config/eyecam/settings.json: `widen_sensitivity`, `lid_veto` and `source` are changed
-//! from the panel (`set ...` on ctl.sock; `lid_veto` and `source` by hand too), `dev`, `small_pupil`, `lower_lid` and
-//! `glints` only by hand.
+//! from the panel (`set ...` on ctl.sock; `lid_veto` and `source` by hand too), `dev`, `small_pupil`, `lower_lid`,
+//! `glints` and `wide_line` only by hand.
 
 use crate::dspsrc::Source;
 use crate::json::{self, Json};
@@ -34,6 +34,9 @@ pub struct Settings {
     /// still has each frame's pupil centre (frameeyeosc's eyeball gaze reads it), without a slip. Written to the file
     /// only when on.
     pub glints: bool,
+    /// The widened-lid trial (`live::Tune::wide_line`): a raised upper lid's margin above the usual line taken for the
+    /// skin line, only when switched on here, by hand (followed while running). Written to the file only when on.
+    pub wide_line: bool,
 }
 
 impl Default for Settings {
@@ -46,6 +49,7 @@ impl Default for Settings {
             source: Source::Auto,
             lower_lid: false,
             glints: false,
+            wide_line: false,
         }
     }
 }
@@ -81,6 +85,9 @@ impl Settings {
                 if let Some(Json::Bool(v)) = j.get("glints") {
                     s.glints = *v;
                 }
+                if let Some(Json::Bool(v)) = j.get("wide_line") {
+                    s.wide_line = *v;
+                }
                 if let Some(v) = j.get("source") {
                     match v.str().and_then(Source::parse) {
                         Some(source) => s.source = source,
@@ -110,8 +117,10 @@ impl Settings {
         let lower_lid = if self.lower_lid { ",\n  \"lower_lid\": true" } else { "" };
         // `glints` likewise only when on.
         let glints = if self.glints { ",\n  \"glints\": true" } else { "" };
+        // `wide_line` likewise only when on.
+        let wide_line = if self.wide_line { ",\n  \"wide_line\": true" } else { "" };
         let text = format!(
-            "{{\n  \"version\": 1,\n  \"widen_sensitivity\": {},\n  \"dev\": {},\n  \"lid_veto\": {}{small_pupil}{source}{lower_lid}{glints}\n}}\n",
+            "{{\n  \"version\": 1,\n  \"widen_sensitivity\": {},\n  \"dev\": {},\n  \"lid_veto\": {}{small_pupil}{source}{lower_lid}{glints}{wide_line}\n}}\n",
             json::num(self.widen_sensitivity),
             self.dev,
             self.lid_veto
@@ -325,6 +334,29 @@ mod tests {
         assert!(crate::json::parse(&std::fs::read_to_string(&p).unwrap()).is_ok());
         // Off by hand: the key goes when the file is next written
         std::fs::write(&p, "{\"widen_sensitivity\": 0.3, \"lower_lid\": false}").unwrap();
+        Settings::update(&p, |s| s.lid_veto = false).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wide_line_is_off_by_default_read_by_hand_kept_by_a_set_and_written_only_when_on() {
+        let dir = std::env::temp_dir().join(format!("eyecam-settings-wide-line-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        assert!(!Settings::default().wide_line);
+        Settings { widen_sensitivity: 0.3, ..Settings::default() }.save(&p).unwrap();
+        let before = std::fs::read_to_string(&p).unwrap();
+        assert!(!before.contains("wide_line") && !Settings::load(&p).wide_line, "{before}");
+        // By hand, beside the other hand-edited keys; a `set` from the panel keeps it, and it is written as JSON
+        std::fs::write(&p, "{\"version\": 1, \"widen_sensitivity\": 0.3, \"wide_line\": true, \"lower_lid\": true}").unwrap();
+        assert_eq!(Settings::load(&p), Settings { widen_sensitivity: 0.3, wide_line: true, lower_lid: true, ..Settings::default() });
+        Settings::update(&p, |s| s.lid_veto = true).unwrap();
+        let s = Settings::load(&p);
+        assert!(s.wide_line && s.lower_lid && s.lid_veto);
+        assert!(crate::json::parse(&std::fs::read_to_string(&p).unwrap()).is_ok());
+        // Off by hand: the key goes when the file is next written
+        std::fs::write(&p, "{\"widen_sensitivity\": 0.3, \"wide_line\": false}").unwrap();
         Settings::update(&p, |s| s.lid_veto = false).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
         std::fs::remove_dir_all(&dir).unwrap();

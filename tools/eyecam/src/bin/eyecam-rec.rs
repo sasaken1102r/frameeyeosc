@@ -37,10 +37,35 @@ use std::time::Duration;
 const POLL: Duration = Duration::from_micros(2500);
 // Without a slot changing for this long the frames have stopped (headset off, tracker paused): search again.
 const LOST_AFTER: f64 = 2.0;
+// For the proximity sensor's new-wear hint and headset_off_count (livesvc::ProxOff, OffCount), a not-worn stretch
+// had the frames keep coming only if no slot went this long without changing. Shorter than LOST_AFTER, so a brief
+// stop when SteamVR's eye tracker goes off and on again (as when a headset left on a desk with its tracker running is
+// picked up and put on: 5 s on 2026-10-24, and SteamVR's "HMD off" spells of 1.0 to 5.0 s on the developer's Frame
+// on 2026-11-28) counts even when the ring isn't lost. The cameras give 15 to 120 frames a second per eye, so a
+// second without any is a stop, not jitter.
+const FRAMES_PAUSE: f64 = 1.0;
 // Headset worn this long without a single change anywhere in the buffers: they are no longer the live ones.
 const STALE_AFTER: f64 = 120.0;
 // The proximity reading has to stay above --prox-min this long before the headset counts as worn.
 const WORN_FOR: f64 = 1.0;
+// --prox-min's default: SteamVR's own worn test, in_proximity_raw above STEAMVR_PROX_SHARE x the headset's prox_far
+// (a factory value per unit), with prox_far from the line SteamVR's server logs once per start
+// (~/.local/share/Steam/logs/vrserver.txt, else vrserver.previous.txt: "Proximity sensing enable: proxfar 14"). The
+// eye cameras run and stop on SteamVR's test, so with the same cut the sensor saying not worn and the frames stopping
+// go together: a dip under it lasting NEW_WEAR_OFF_S means SteamVR's eye tracker went off (its "HMD off" comes 0.6 to
+// 2.4 s after the last reading above, in a reporter's logs), and the frames check (livesvc::ProxOff) is left for
+// readings that flick around it. The fixed 20 used before sat among the readings of a worn headset: a reporter's
+// (prox_far 9, cut 7.2) read a median of 17.5 asleep in it overnight and 31 to 35 awake, and off the head 1.0 to
+// 1.12 on a desk, 4.5 to 7.2 for a few seconds right after a take-off. The developer's Frame logs proxfar 14 (11.2):
+// its eyecam journal (2026-11-22..28, at the old 20; readings more than 2.5 s after SteamVR's last "HMD on" / "HMD
+// off" in ~/.local/share/Steam/logs/eyetracking*.txt) read 9 to 10.7 while SteamVR said off and 11.9 to 12.4 (or
+// above 22) while it said on, but for two short dips: SteamVR's line lies between, as 11.2 does, and not at 20.
+// The share is 0.65 with SteamVR's steamvr.proxThresholdMode 1 (default 0), which this doesn't read: then SteamVR's
+// cut is lower and the frames check covers the dips in between. PROX_MIN_FALLBACK (the old fixed value) when no log
+// says, or when the cut would be above it (never stricter than before; no such unit seen).
+const STEAMVR_PROX_SHARE: f64 = 0.8;
+const PROX_MIN_FALLBACK: f64 = 20.0;
+const PROXFAR_LINE: &str = "Proximity sensing enable: proxfar ";
 // How often a search looks at the buffers: every second while the headset counts as worn (or the sensor can't be
 // read), less often while the proximity sensor says it is off. It looks either way, since the sensor reads low on
 // some faces: with the cameras off nothing changes in the buffers, and a look costs about 2.5 ms.
@@ -181,7 +206,8 @@ const USAGE: &str = "usage: eyecam-rec [options]
   --dsp-selftest N   connect to dsp_service, map its buffer read-only, count the eye camera frames for N seconds, look
                      for the ring once, print it all and exit (writes nothing; runs beside a running --serve)
   --wait-lock N      seconds to wait for eye frames each time they are searched for (default 300)
-  --prox-min V       proximity reading above which the headset counts as worn (default 20)
+  --prox-min V       proximity reading above which the headset counts as worn (default SteamVR's: 0.8 x the
+                     proxfar in SteamVR's vrserver log, 7.2 with proxfar 9; 20 when no log says)
   --allow-one-eye    record even if only one camera is streaming
   --full-width       keep the 512-byte rows (padding included) instead of 400-pixel rows
   --no-beep          log cues without playing them
@@ -218,7 +244,7 @@ fn parse_args() -> Result<Args> {
         tune: eyecam::live::Tune::default(),
         wait_grab: 600.0,
         wait_lock: 300.0,
-        prox_min: 20.0,
+        prox_min: PROX_MIN_FALLBACK,
         allow_one_eye: false,
         full_width: false,
         beep: true,
@@ -227,6 +253,7 @@ fn parse_args() -> Result<Args> {
         dsp_selftest: None,
     };
     let mut it = std::env::args().skip(1);
+    let mut prox_min_given = false;
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
         let number = |s: String, name: &str| -> Result<f64> {
@@ -326,7 +353,10 @@ fn parse_args() -> Result<Args> {
             "--source" => args.source = Some(Source::parse(&value("--source")?).ok_or("--source must be grab, dsp or auto")?),
             "--dsp-selftest" => args.dsp_selftest = Some(number(value("--dsp-selftest")?, "--dsp-selftest")?),
             "--wait-lock" => args.wait_lock = number(value("--wait-lock")?, "--wait-lock")?,
-            "--prox-min" => args.prox_min = number(value("--prox-min")?, "--prox-min")?,
+            "--prox-min" => {
+                args.prox_min = number(value("--prox-min")?, "--prox-min")?;
+                prox_min_given = true;
+            }
             "--allow-one-eye" => args.allow_one_eye = true,
             "--full-width" => args.full_width = true,
             "--no-beep" => args.beep = false,
@@ -340,6 +370,12 @@ fn parse_args() -> Result<Args> {
     }
     if args.serve && args.cues.is_some() {
         return Err("--cues is for one recording; with --serve the protocol comes with `start <name>`".into());
+    }
+    // Only where the sensor is read (not in a replay, the fake daemon or the DSP self-test); said once.
+    if !prox_min_given && args.replay.is_none() && !args.fake && args.dsp_selftest.is_none() {
+        let (cut, from) = steamvr_prox_min(&home.join(".local/share/Steam/logs"));
+        eprintln!("proximity: worn above {cut} ({from})");
+        args.prox_min = cut;
     }
     Ok(args)
 }
@@ -1143,6 +1179,8 @@ struct Pump {
     slots: SlotStates,
     buf: Vec<u8>,
     last_change: f64,
+    /// The longest wait between slot changes since the last proximity check (FRAMES_PAUSE)
+    gaps: FrameGaps,
     /// Frames per camera (before --swap), and whether one camera has been far slower than the other (ring::FrameBalance)
     count: [u64; 2],
     balance: ring::FrameBalance,
@@ -1157,6 +1195,7 @@ impl Pump {
             slots,
             buf: vec![0u8; HEADER_BYTES + FRAME_BYTES],
             last_change: now_raw(),
+            gaps: FrameGaps::new(now_raw()),
             count: [0; 2],
             balance: ring::FrameBalance::default(),
             unbalanced: false,
@@ -1170,7 +1209,10 @@ impl Pump {
         for k in 0..self.ring.off.len() {
             match self.slots.poll(arena, &self.ring, k, now, &mut self.buf) {
                 SlotEvent::None => {}
-                SlotEvent::Changed => self.last_change = now,
+                SlotEvent::Changed => {
+                    self.last_change = now;
+                    self.gaps.change(now);
+                }
                 SlotEvent::Frame(_) => {
                     self.count[self.ring.eye[k] as usize] += 1;
                     live.frame(self.ring.eye[k] as usize ^ swap as usize, self.ring.upside_down(k), &self.buf, now)
@@ -1187,6 +1229,30 @@ impl Pump {
             }
         }
         now - self.last_change <= LOST_AFTER && !self.unbalanced
+    }
+}
+
+/// The longest wait between slot changes, asked for once per proximity check (FRAMES_PAUSE).
+struct FrameGaps {
+    last: f64,
+    longest: f64,
+}
+
+impl FrameGaps {
+    fn new(now: f64) -> Self {
+        Self { last: now, longest: 0.0 }
+    }
+
+    fn change(&mut self, now: f64) {
+        self.longest = self.longest.max(now - self.last);
+        self.last = now;
+    }
+
+    /// The longest wait since the last call, the one still open at `now` included; starts over.
+    fn take(&mut self, now: f64) -> f64 {
+        let longest = self.longest.max(now - self.last);
+        self.longest = 0.0;
+        longest
     }
 }
 
@@ -1219,10 +1285,10 @@ fn idle(
     let mut deferred: Vec<Request> = Vec::new();
     let mut next_check = 0.0;
     let mut next_search = 0.0;
-    // The eye frames stopped and have not come back yet, and since when the proximity sensor says not worn: either
-    // ending may be a new wear (livesvc::NEW_WEAR_OFF_S).
+    // The eye frames stopped and have not come back yet, and the proximity sensor saying not worn: either ending may
+    // be a new wear (livesvc::NEW_WEAR_OFF_S; the sensor's only when the frames didn't keep coming, livesvc::ProxOff).
     let mut came_back = false;
-    let mut prox_off_since: Option<f64> = None;
+    let mut prox_off = livesvc::ProxOff::default();
     let waiting = || if live.on { status::search_message("") } else { "待機中" };
     let mut state: (&'static str, String) = ("idle", waiting().into());
     // The buffers are held from here on: say so right away (the first search can take a while).
@@ -1366,7 +1432,7 @@ fn idle(
             }
             next_check = 0.0;
             // The sensor was not watched meanwhile.
-            prox_off_since = None;
+            prox_off.forget();
         }
 
         let now = now_raw();
@@ -1429,18 +1495,21 @@ fn idle(
             if let Err(a) = b.watch(reading.map(|v| v > args.prox_min)) {
                 return Some(a);
             }
-            off.prox(reading.map(|v| v > args.prox_min), eyecam::now_boot());
+            // The frames kept coming since the last check: a ring locked, no slot without a change for FRAMES_PAUSE (a
+            // pump lost since the last check is seen here too: losing it sets next_check to 0)
+            let frames = pump.as_mut().is_some_and(|p| p.gaps.take(now) < FRAMES_PAUSE);
+            off.prox(reading.map(|v| v > args.prox_min), frames, eyecam::now_boot());
             let off_count = off.count();
-            match reading {
-                Some(v) if v > args.prox_min => {
-                    if prox_off_since.take().is_some_and(|off| now - off >= livesvc::NEW_WEAR_OFF_S) && live.on {
-                        live.send(Msg::NewWear("the proximity sensor says worn again"));
-                    }
+            match prox_off.reading(reading.map(|v| v > args.prox_min), frames, now) {
+                Some(livesvc::WornAgain::Hint) if live.on => {
+                    live.send(Msg::NewWear("the proximity sensor says worn again"));
                 }
-                Some(_) => {
-                    prox_off_since.get_or_insert(now);
-                }
-                None => prox_off_since = None,
+                Some(livesvc::WornAgain::FramesKept(secs)) if live.on => eprintln!(
+                    "proximity: worn again after {secs:.0} s not above {}, but the eye frames kept coming all along: \
+                     no new-wear hint",
+                    args.prox_min
+                ),
+                _ => {}
             }
             let locked = pump.as_ref().is_some_and(|p| now - p.last_change < 1.0);
             let searching = live.on && pump.is_none();
@@ -2164,8 +2233,12 @@ impl Buffers {
     /// Note which blocks changed (whether or not the headset is worn: the search looks either way), and fail if the
     /// tracker exited or the buffers went stale: worn for STALE_AFTER without any change. Worn means the proximity
     /// reading `prox_worn` says so, or Valve's eye tracker delivered a new tracked sample since the last call (its
-    /// cameras are running, so live buffers would be changing). Neither on a desk, so stale never starts a re-grab
-    /// there; an unknown proximity without Valve samples never counts as stale. Called about once a second.
+    /// cameras are running, so live buffers would be changing). With --prox-min at SteamVR's own line (the default)
+    /// a headset left on a desk that reads above it (the developer's read 15.2 on 2026-10-24, its line 11.2) counts
+    /// as worn, but then SteamVR counts it worn too and runs the cameras, so the buffers change; only a SteamVR that
+    /// keeps its cameras off while the reading is above its line would start a re-grab every STALE_AFTER (none in 14
+    /// days of the developer's journal, at 20). An unknown proximity without Valve samples never counts as stale.
+    /// Called about once a second.
     fn watch(&mut self, prox_worn: Option<bool>) -> std::result::Result<(), Abort> {
         if let Some(a) = self.tracker.ended() {
             return Err(a);
@@ -2481,6 +2554,39 @@ impl Proximity {
     fn read(&self) -> Option<f64> {
         fs::read_to_string(self.0.as_ref()?).ok()?.trim().parse().ok()
     }
+}
+
+/// --prox-min's default (STEAMVR_PROX_SHARE) from SteamVR's server logs in `logs`, and where it came from (for the
+/// log). Reads only those two text files.
+fn steamvr_prox_min(logs: &Path) -> (f64, String) {
+    for name in ["vrserver.txt", "vrserver.previous.txt"] {
+        let path = logs.join(name);
+        let Some(far) = fs::read(&path).ok().and_then(|text| proxfar_in_log(&text)) else { continue };
+        return match prox_min_from_proxfar(far) {
+            Some(cut) => (cut, format!("SteamVR's: {STEAMVR_PROX_SHARE} x proxfar {far} in {}", path.display())),
+            None => {
+                (PROX_MIN_FALLBACK, format!("proxfar {far} in {} gives a cut above {PROX_MIN_FALLBACK}", path.display()))
+            }
+        };
+    }
+    (PROX_MIN_FALLBACK, format!("no proxfar in {}/vrserver*.txt", logs.display()))
+}
+
+/// The proxfar of the last "Proximity sensing enable: proxfar N" line (SteamVR logs one per start).
+fn proxfar_in_log(text: &[u8]) -> Option<f64> {
+    let needle = PROXFAR_LINE.as_bytes();
+    text.split(|&b| b == b'\n').rev().find_map(|line| {
+        let at = line.windows(needle.len()).position(|w| w == needle)?;
+        let rest = String::from_utf8_lossy(&line[at + needle.len()..]);
+        rest.split_whitespace().next()?.parse::<f64>().ok()
+    })
+}
+
+/// STEAMVR_PROX_SHARE x proxfar, to 0.01 so the log reads 11.2 and not 11.200000000000001 (the readings come in
+/// steps of 1/16, so never right at it); None unless above 0 and at most PROX_MIN_FALLBACK.
+fn prox_min_from_proxfar(far: f64) -> Option<f64> {
+    let cut = (STEAMVR_PROX_SHARE * far * 100.0).round() / 100.0;
+    (cut > 0.0 && cut <= PROX_MIN_FALLBACK).then_some(cut)
 }
 
 /// Where a search runs, which decides what it shows and how it answers control requests.
@@ -4165,6 +4271,72 @@ mod tests {
             "proximity 39.0, above 20 for only 0.4 s (worn after 1 s)"
         );
         assert_eq!(prox_at_look(Some(2.9), 20.0, None), "proximity 2.9, not above 20: the sensor says not worn");
+    }
+
+    #[test]
+    fn the_worn_cut_is_steamvrs_from_its_server_log() {
+        // As SteamVR's server logs it (one line per start; the newest counts)
+        let log = b"Tue Nov 24 2026 19:32:26.108218 [Info] - cv:  [CHmdDirectDeviceControl] \
+                    Proximity sensing enable: proxfar 9 \n\
+                    Tue Nov 24 2026 19:32:27.000000 [Info] - other line\n\
+                    Sat Nov 28 2026 01:49:29.032883 [Info] - cv:  [CHmdDirectDeviceControl] \
+                    Proximity sensing enable: proxfar 14 \n\
+                    Sat Nov 28 2026 01:49:30.000000 [Info] - \xff not UTF-8\n";
+        assert_eq!(proxfar_in_log(log), Some(14.0));
+        assert_eq!(proxfar_in_log(b"no such line\n"), None);
+        assert_eq!(proxfar_in_log(b"Proximity sensing enable: proxfar \n"), None);
+        assert_eq!(prox_min_from_proxfar(14.0), Some(11.2));
+        assert_eq!(prox_min_from_proxfar(9.0), Some(7.2));
+        assert_eq!(prox_min_from_proxfar(25.0), Some(20.0));
+        for far in [0.0, -3.0, 26.0, f64::NAN] {
+            assert_eq!(prox_min_from_proxfar(far), None, "{far}");
+        }
+        // From the files: vrserver.txt first, then vrserver.previous.txt, else 20 (the folder's mode set outright:
+        // another test may be binding a socket under umask 0177 meanwhile, see bind_private; removed even on failure)
+        let dir = std::env::temp_dir().join(format!("eyecam-proxfar-{}", std::process::id()));
+        let _gone = RemoveDir(dir.clone());
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(steamvr_prox_min(&dir).0, PROX_MIN_FALLBACK);
+        fs::write(dir.join("vrserver.previous.txt"), "x Proximity sensing enable: proxfar 9 \n").unwrap();
+        assert_eq!(steamvr_prox_min(&dir).0, 7.2);
+        fs::write(dir.join("vrserver.txt"), "started, nothing about it yet\n").unwrap();
+        assert_eq!(steamvr_prox_min(&dir).0, 7.2);
+        fs::write(dir.join("vrserver.txt"), "x Proximity sensing enable: proxfar 14 \n").unwrap();
+        let (cut, from) = steamvr_prox_min(&dir);
+        assert_eq!(cut, 11.2);
+        assert!(from.contains("proxfar 14 in") && from.ends_with("vrserver.txt"), "{from}");
+        fs::write(dir.join("vrserver.txt"), "x Proximity sensing enable: proxfar 40 \n").unwrap();
+        assert_eq!(steamvr_prox_min(&dir).0, PROX_MIN_FALLBACK);
+    }
+
+    /// The cut this headset's SteamVR logs give, as eyecam-rec says at start (run on the headset):
+    /// `cargo test --release -- --ignored worn_cut_on_this_headset --nocapture`.
+    #[test]
+    #[ignore]
+    fn worn_cut_on_this_headset() {
+        let (cut, from) = steamvr_prox_min(&home_dir().join(".local/share/Steam/logs"));
+        eprintln!("proximity: worn above {cut} ({from})");
+        assert!(cut > 0.0 && cut <= PROX_MIN_FALLBACK);
+    }
+
+    #[test]
+    fn frame_gaps_give_the_longest_wait_since_the_last_check() {
+        let mut g = FrameGaps::new(0.0);
+        // 90 frames a second, then a 1.4 s stop (SteamVR's eye tracker off and on again), then 90 a second
+        let mut t = 0.0;
+        for _ in 0..90 {
+            t += 1.0 / 90.0;
+            g.change(t);
+        }
+        t += 1.4;
+        g.change(t);
+        g.change(t + 0.011);
+        assert!((g.take(t + 0.02) - 1.4).abs() < 1e-9);
+        // Starts over: only the frames since count, and a stop still open at the check does too
+        g.change(t + 0.03);
+        assert!(g.take(t + 0.04) < FRAMES_PAUSE);
+        assert!(g.take(t + 1.5) >= FRAMES_PAUSE);
     }
 
     #[test]

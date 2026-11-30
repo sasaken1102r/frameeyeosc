@@ -292,9 +292,13 @@ std::string headerText() {
            "packed)\n"
            "# and each pack. headset_off: whether the headset was taken off since the recording before, from "
            "eyecam-rec's\n"
-           "# headset_off_count (the eye video stopped or the proximity sensor read off for 10 s or more, then worn "
-           "again; only\n"
-           "# within one run of eyecam-rec, else unknown). No names or other personal data are kept.\n"
+           "# headset_off_count (the eye video stopped for 10 s or more, or the proximity sensor read off for 10 s or "
+           "more while\n"
+           "# the eye video didn't keep coming, then worn again; only within one run of eyecam-rec, else unknown. A "
+           "headset left\n"
+           "# with SteamVR's eye tracking running and put on with the video stopping for less than 10 s isn't "
+           "counted). No names\n"
+           "# or other personal data are kept.\n"
            "format=2\n";
 }
 

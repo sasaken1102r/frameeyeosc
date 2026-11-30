@@ -159,6 +159,13 @@ void testParse() {
         const Status old = eyecam::parseStatus("{\"state\": \"idle\", \"calib_state\": 1}", kNow);
         CHECK(!old.hasBaseline && old.baseline.empty() && !eyecam::baselineWarming(old));
         CHECK(std::isnan(old.warmupRemainingS) && !old.hasCalibSaved && !old.calibSaved);
+        CHECK(!old.hasWaitingForEyes && !old.waitingForEyes);
+        // waiting_for_eyes: the headset looked worn again, both eyes not seen yet (an odd type is missing)
+        const Status waiting = eyecam::parseStatus("{\"state\": \"idle\", \"waiting_for_eyes\": true}", kNow);
+        CHECK(waiting.hasWaitingForEyes && waiting.waitingForEyes);
+        const Status notWaiting = eyecam::parseStatus("{\"state\": \"idle\", \"waiting_for_eyes\": false}", kNow);
+        CHECK(notWaiting.hasWaitingForEyes && !notWaiting.waitingForEyes);
+        CHECK(!eyecam::parseStatus("{\"state\": \"idle\", \"waiting_for_eyes\": 1}", kNow).hasWaitingForEyes);
         // Odd types are missing
         const Status odd = eyecam::parseStatus(
             "{\"state\": \"idle\", \"baseline\": 1, \"warmup_remaining_s\": \"5\", \"calib_saved\": \"yes\"}",

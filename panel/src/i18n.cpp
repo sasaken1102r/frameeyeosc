@@ -562,6 +562,9 @@ UiText makeJapanese() {
     t.diagRowSearch = "探索";
     t.diagRowBlocks = "変化したブロック";
     t.diagRowProx = "近接センサー";
+    t.diagRowRewear = "かぶり直し";
+    t.diagRewearFormat = "%lld 回";
+    t.diagRewearWaiting = "（かぶったかも。両目が見えるのを待っている）";
     t.diagRowPupil = "瞳が見えた割合";
     t.diagRowLoad = "処理の重さ";
     t.diagRowWhen = "いつ";
@@ -1952,6 +1955,10 @@ UiText makeEnglish() {
     t.diagRowSearch = "Search";
     t.diagRowBlocks = "Changed blocks";
     t.diagRowProx = "Proximity";
+    t.diagRowRewear = "Put back on";
+    // (the number alone: "1 times" read wrong, and the row's name says what is counted)
+    t.diagRewearFormat = "%lld";
+    t.diagRewearWaiting = " (maybe on again: waiting to see both eyes)";
     t.diagRowPupil = "Pupil seen";
     t.diagRowLoad = "Processing";
     t.diagRowWhen = "When";

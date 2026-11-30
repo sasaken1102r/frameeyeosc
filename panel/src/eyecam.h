@@ -258,6 +258,9 @@ struct Status {
     bool hasHeadsetOff = false;    ///< "headset_off_count" and "started_unix" are there (a newer eyecam-rec)
     long long headsetOffCount = 0; ///< ...the times the headset looked taken off and was worn again since it started
     double startedUnix = 0.0;      ///< ...when this eyecam-rec started (Unix seconds; the count is per run)
+    bool hasWaitingForEyes = false;  ///< "waiting_for_eyes" is there (a newer eyecam-rec)
+    bool waitingForEyes = false;   ///< ...the headset looked taken off and worn again, but both eyes haven't been seen
+                                   ///< in the eye video since: not counted yet, the new wear not started yet
     int calibState = 0;            ///< kCalibWearBit | kCalibUserBit | kCalibAutoBit (0 when missing)
     bool recalibSuggested = false; ///< drifted since the calibration: "calib wear" again
     bool live = false;             ///< the eyelids are read from the cameras live

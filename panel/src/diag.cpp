@@ -506,6 +506,11 @@ std::vector<Card> cards(const UiText& t, const PanelModel& m) {
             // --prox-min given by hand can be 12.5; a whole one such as the fallback 20 stays "20")
             const std::string proxMin = std::isfinite(e.proxMin) ? format("%g", e.proxMin) : unknown;
             card.rows.push_back({t.diagRowProx, (prox.empty() ? std::string(t.diagUnreadable) : prox) + " / " + proxMin});
+            // Taken off and put back on since eyecam-rec started, and whether one waits for the eyes to be seen (an
+            // older eyecam-rec doesn't say)
+            std::string rewear = e.hasHeadsetOff ? format(t.diagRewearFormat, e.headsetOffCount) : unknown;
+            if (e.waitingForEyes) rewear += t.diagRewearWaiting;
+            card.rows.push_back({t.diagRowRewear, rewear});
             card.rows.push_back({t.diagRowPupil, e.hasPupil ? format(t.diagEyesFormat, percent(e.pupil[0]).c_str(),
                                                                      percent(e.pupil[1]).c_str())
                                                             : unknown});
@@ -528,7 +533,8 @@ std::vector<Card> cards(const UiText& t, const PanelModel& m) {
                                                     : unknown});
         } else {
             for (const char* label :
-                 {t.diagRowSearch, t.diagRowBlocks, t.diagRowProx, t.diagRowPupil, t.diagRowCamera, t.diagRowLoad}) {
+                 {t.diagRowSearch, t.diagRowBlocks, t.diagRowProx, t.diagRowRewear, t.diagRowPupil, t.diagRowCamera,
+                  t.diagRowLoad}) {
                 card.rows.push_back({label, unknown});
             }
         }

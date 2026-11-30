@@ -627,6 +627,7 @@ impl StatusFile {
                     ms_max: l.veto_us_max.load(Ordering::Relaxed) as f64 / 1000.0,
                 };
                 s.calib_state = l.calib_state.load(Ordering::Relaxed);
+                s.away = l.away.load(Ordering::Relaxed);
                 s.recalib_suggested = l.recalib_suggested.load(Ordering::Relaxed);
                 s.live = l.live_on.load(Ordering::Relaxed);
                 s.live_ms = l.us_per_frame.load(Ordering::Relaxed) as f64 / 1000.0;
@@ -1294,7 +1295,9 @@ fn idle(
     // be a new wear (livesvc::NEW_WEAR_OFF_S; the sensor's only when the frames didn't keep coming, livesvc::ProxOff).
     let mut came_back = false;
     let mut prox_off = livesvc::ProxOff::default();
-    let waiting = || if live.on { status::search_message("") } else { "待機中" };
+    // headset_off_count and whether a taking-off waits for the eyes, as last logged
+    let mut off_was = (off.count(), off.waiting());
+    let waiting =|| if live.on { status::search_message("") } else { "待機中" };
     let mut state: (&'static str, String) = ("idle", waiting().into());
     // The buffers are held from here on: say so right away (the first search can take a while).
     d.set(|s| {
@@ -1406,12 +1409,16 @@ fn idle(
             if let Some(p) = pump.take() {
                 cached = Some(p.ring);
             }
+            // The worker's new wears up to now count; those it pushes while this runs are dropped when it ends
+            // (livesvc::OffCount::worker_wears says why)
+            off.worker_wears(&live.shared, eyecam::now_boot(), true);
             let feed = if live.on { Some(&mut *live) } else { None };
             let back = std::mem::take(&mut came_back);
             let ended = record(b, &mut cached, args, Some(steps), &name, prox, Some(d), feed, mode, back).unwrap_or_else(|e| {
                 eprintln!("eyecam-rec: {e}");
                 Ended { dir: None, abort: None, failure: Some(format!("失敗した: {e}")), aborted: true, calib: None }
             });
+            off.worker_wears(&live.shared, eyecam::now_boot(), false);
             match ended.abort {
                 Some(a) if a.needs_grab() => return Some(a),
                 Some(Abort::Interrupted) => return None,
@@ -1467,7 +1474,7 @@ fn idle(
             } else if now >= next_search {
                 if let Some(r) = cached.take().filter(|r| ring_is_live(&b.arenas[r.arena], r)) {
                     pump = Some(Pump::new(&b.arenas[r.arena], r));
-                    off.frames_back(eyecam::now_boot());
+                    off.frames_back(eyecam::now_boot(), Some(live.shared.eyes_seen.load(Ordering::Relaxed)));
                     if std::mem::take(&mut came_back) {
                         live.send(Msg::NewWear("the eye frames came back"));
                     }
@@ -1475,7 +1482,7 @@ fn idle(
                     match lock_ring(b, args, prox, Some(d), Ctx::Idle, &mut || true, &mut deferred) {
                         Ok(r) => {
                             pump = Some(Pump::new(&b.arenas[r.arena], r));
-                            off.frames_back(eyecam::now_boot());
+                            off.frames_back(eyecam::now_boot(), Some(live.shared.eyes_seen.load(Ordering::Relaxed)));
                             if std::mem::take(&mut came_back) {
                                 live.send(Msg::NewWear("the eye frames came back"));
                             }
@@ -1503,8 +1510,24 @@ fn idle(
             // The frames kept coming since the last check: a ring locked, no slot without a change for FRAMES_PAUSE (a
             // pump lost since the last check is seen here too: losing it sets next_check to 0)
             let frames = pump.as_mut().is_some_and(|p| p.gaps.take(now) < FRAMES_PAUSE);
-            off.prox(reading.map(|v| v > args.prox_min), frames, eyecam::now_boot());
+            // (a taking-off counts only once the worker has seen both eyes after it: livesvc::EYES_SEEN_S; with live
+            // processing off there is nothing to wait for)
+            // The worker's new wears from its hints first (each with Shared::eyes_seen then, so none is newer than the
+            // count read after them): a taking-off the stretches here may not see (livesvc::OffCount::worker_wear)
+            off.worker_wears(&live.shared, eyecam::now_boot(), true);
+            let seen = live.on.then(|| live.shared.eyes_seen.load(Ordering::SeqCst));
+            off.prox(reading.map(|v| v > args.prox_min), frames, eyecam::now_boot(), seen);
+            off.eyes(seen);
+            if (off.count(), off.waiting()) != off_was {
+                if off.waiting() {
+                    eprintln!("headset off: worn again, counted once both eyes are seen");
+                } else {
+                    eprintln!("headset off count {}", off.count());
+                }
+                off_was = (off.count(), off.waiting());
+            }
             let off_count = off.count();
+            let off_waiting = off.waiting();
             match prox_off.reading(reading.map(|v| v > args.prox_min), frames, now) {
                 Some(livesvc::WornAgain::Hint) if live.on => {
                     live.send(Msg::NewWear("the proximity sensor says worn again"));
@@ -1526,6 +1549,7 @@ fn idle(
                 s.locked = locked;
                 s.prox = reading.unwrap_or(-1.0);
                 s.headset_off_count = off_count;
+                s.off_waiting = off_waiting;
                 if !searching {
                     s.search = "";
                 }

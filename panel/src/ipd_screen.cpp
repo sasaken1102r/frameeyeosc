@@ -76,20 +76,19 @@ void Screen::worn(double bootNow, bool worn, bool known) {
     if (worn) wornAt_ = bootNow;
 }
 
-void Screen::open(double now, bool gatherAtEnds) {
+void Screen::open(double now) {
     begin(now, kSkipSec);
     settingAt_ = now;
-    gatherAtEnds_ = gatherAtEnds;
     dialDue_ = true;
     hideDue_ = false;
     failNext_ = Failure::None;
     failDetail_.clear();
 }
 
-void Screen::startOver(double now, bool gatherAtEnds) {
+void Screen::startOver(double now) {
     std::fprintf(stderr, "[ipd] starting over: its %zu result(s) cleared\n", results_.size());
     results_.clear();
-    open(now, gatherAtEnds);
+    open(now);
 }
 
 void Screen::begin(double now, double skipSec) {
@@ -106,7 +105,6 @@ void Screen::begin(double now, double skipSec) {
     skipSec_ = skipSec;
     seenAt_ = now;
     dialDue_ = false;
-    gathering_ = false;
     outSince_ = NAN;
     irisOffSince_ = NAN;
     captionKey_.clear();
@@ -175,10 +173,6 @@ void Screen::addSeen(int eye, double t, const ipd::Camera& camera, double px, do
     }
 }
 
-bool dialAtEnd(double settingMm) {
-    return std::isfinite(settingMm) && (settingMm < kDialLowMm || settingMm > kDialHighMm);
-}
-
 std::string Screen::showAverage(double settingMm) {
     ipd::Estimate average;
     average.why = ipd::Why::Ready;
@@ -211,7 +205,7 @@ Tick Screen::tick(double now, double settingMm) {
     if (view_.phase == Phase::Closed) return tick;
     if (back && view_.phase == Phase::Measuring && failNext_ == Failure::None) {
         std::fprintf(stderr, "[ipd] the eyes back while measuring: starting over\n");
-        open(now, gatherAtEnds_);
+        open(now);
         view_.settingMm = settingMm;
     }
     const Phase before = view_.phase;
@@ -255,13 +249,10 @@ Tick Screen::tick(double now, double settingMm) {
         const double left = view_.overtime ? kTimeoutSec - elapsed : usual - elapsed;
         view_.progress = std::clamp(left / (view_.overtime ? kTimeoutSec - usual : usual), 0.0, 1.0);
         view_.secondsLeft = left > 0.0 ? static_cast<int>(std::ceil(left)) : 0;
-        // Just opened with the dial out of range: Prepare at once (or, for the log, what an end reads first)
+        // Just opened with the dial out of range: Prepare at once
         const bool opened = dialDue_ && known;
-        if (opened) {
-            dialDue_ = false;
-            gathering_ = gatherAtEnds_ && dialAtEnd(settingMm) && (settingMm > kDialHighMm || results_.empty());
-        }
-        const bool out = known && !gathering_ && !inRange(settingMm);
+        if (opened) dialDue_ = false;
+        const bool out = known && !inRange(settingMm);
         if (!out) {
             outSince_ = NAN;
         } else if (!std::isfinite(outSince_)) {
@@ -273,8 +264,6 @@ Tick Screen::tick(double now, double settingMm) {
             failed(Failure::NoSetting, "");
         } else if (out && (opened || now - outSince_ >= kLeaveSec)) {
             prepare(now, settingMm, opened ? "" : "the dial left the range while measuring");
-        } else if (gathering_ && known && !dialAtEnd(settingMm)) {
-            prepare(now, settingMm, "the dial left its end while gathering there");
         } else if (elapsed >= kNoFramesSec && now - seenAt_ >= kNoFramesSec) {
             failed(Failure::NoCameras, framesError_.empty() ? "no new frames from the eye cameras" : framesError_);
         } else if (elapsed >= skipSec_ && !out) {
@@ -295,16 +284,7 @@ Tick Screen::tick(double now, double settingMm) {
             // (further from the setting than was measured right, with the dial away from the middle: the middle first)
             const bool farOff = ready && !odd && !outside && known && std::fabs(last_.mm - settingMm) > kFarOffMm &&
                                 std::fabs(settingMm - kDialMiddleMm) > kMiddleSlackMm;
-            if (ready && gathering_) {
-                // (gathered at an end for the log: the estimate goes there, never on the page)
-                char text[220];
-                std::snprintf(text, sizeof(text),
-                              "the dial near its end: gathered anyway (the developer's checks): estimate %.1f mm, set %s "
-                              "mm, frames %d/%d, halves %.2f mm, spread %.2f/%.2f mm",
-                              last_.mm, settingText(settingMm).c_str(), last_.frames[0], last_.frames[1],
-                              last_.halvesMm, last_.spreadMm[0], last_.spreadMm[1]);
-                prepare(now, settingMm, text);
-            } else if (odd || outside || farOff) {
+            if (odd || outside || farOff) {
                 char text[96];
                 std::snprintf(text, sizeof(text), "estimate %.1f mm, set %s mm", last_.mm, settingText(settingMm).c_str());
                 failed(odd ? Failure::OddValue : outside ? Failure::OutOfRange : Failure::FarOff, text);
@@ -323,17 +303,12 @@ Tick Screen::tick(double now, double settingMm) {
                                     : last_.why == ipd::Why::Implausible ? Failure::Implausible
                                     : away                               ? Failure::DialAway
                                                                          : Failure::Unsteady;
-                char text[300];
+                char text[220];
                 std::snprintf(text, sizeof(text),
-                              "%s%s%slast estimate %.1f mm, set %s mm, frames %d/%d, halves %.2f mm, spread %.2f/%.2f mm",
-                              gathering_ ? "the dial near its end: " : "", gathering_ ? failureName(why) : "",
-                              gathering_ ? " (gathered anyway): " : "", last_.mm, settingText(settingMm).c_str(),
-                              last_.frames[0], last_.frames[1], last_.halvesMm, last_.spreadMm[0], last_.spreadMm[1]);
-                if (gathering_) {
-                    prepare(now, settingMm, text);
-                } else {
-                    failed(why, text);
-                }
+                              "last estimate %.1f mm, set %s mm, frames %d/%d, halves %.2f mm, spread %.2f/%.2f mm",
+                              last_.mm, settingText(settingMm).c_str(), last_.frames[0], last_.frames[1], last_.halvesMm,
+                              last_.spreadMm[0], last_.spreadMm[1]);
+                failed(why, text);
             }
         }
     } else if (view_.phase == Phase::Result) {
@@ -348,11 +323,12 @@ Tick Screen::tick(double now, double settingMm) {
     if (before == Phase::Measuring && view_.phase != before && last_.seen[0] + last_.seen[1] > 0) {
         view_.numbers = ipd::detailText(last_);
     }
-    tick.showDot = view_.phase == Phase::Measuring;
+    // (just opened, the setting not known yet: no dot, the dial may be out of range)
+    tick.showDot = view_.phase == Phase::Measuring && !dialDue_;
     // The line: while measuring; else for kCaptionHoldSec after what it says last changed
     if (view_.phase == Phase::Measuring) {
         captionKey_.clear();
-        tick.showCaption = true;
+        tick.showCaption = tick.showDot;
     } else {
         const std::string key = std::to_string(static_cast<int>(view_.phase)) + "/" +
                                 std::to_string(static_cast<int>(view_.failure)) + "/" + std::to_string(view_.target) +
@@ -412,7 +388,8 @@ std::string pageText(const UiText& t, const View& v) {
             return fill(t.ipdPrepareHowFormat, middle);
         case Phase::Measuring: return v.overtime ? t.ipdStillMeasuring : t.ipdMeasuringHow;
         case Phase::Result:
-            if (!v.matched) return v.results.size() > 1 ? "" : t.ipdTurnHow;
+            // (without the setting there is no "now" dot to follow the dial)
+            if (!v.matched) return v.results.size() > 1 || !std::isfinite(v.settingMm) ? "" : t.ipdTurnHow;
             // (fine up to ipd::kOkMm from the estimate: then it isn't at the width itself, and doesn't say so)
             if (std::fabs(v.settingMm - v.target) > ipd::kMatchMm) {
                 return fill(t.ipdMatchedNearFormat, std::to_string(v.target), settingText(v.settingMm));

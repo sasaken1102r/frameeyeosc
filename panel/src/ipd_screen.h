@@ -64,22 +64,17 @@ constexpr double kNoFramesSec = 3.0;
  *  from the setting, so no frame counts without it). */
 constexpr double kNoSettingSec = 1.0;
 /** A line in the view without the dot (waiting for the dial, a result, a failure) goes this long (s) after what it says
- *  last changed (the phase, the IPD to set, the setting to 0.1 mm, on it or not): it stays on the panel's page, and comes back as the dial turns or a
- *  measurement starts. (On the Frame, 2026-12-21, a failure's line stayed in the middle of the view with the dashboard
- *  closed until the page was opened and closed again.) */
+ *  last changed (the phase, the IPD to set, the setting to 0.1 mm, on it or not): it stays on the panel's page, and comes
+ *  back as the dial turns or a measurement starts. (On the Frame, 2026-12-21, a failure's line stayed in the middle of
+ *  the view with the dashboard closed until the page was opened and closed again.) */
 constexpr double kCaptionHoldSec = 8.0;
 /** The dot's distance (m): the eye fit's (gaze_fit::kTargetDistanceM). */
 constexpr double kDotDistanceM = 0.9;
 /** The voice clip said when it couldn't measure (the others: ipd::cueName, ipd::kCueOk, ipd::kCueMatched). */
 constexpr const char* kCueFail = "ipd_fail";
-/** Below this setting (mm) it doesn't measure: the dial's narrow end (measured 57.6) is past what was replayed. The
- *  narrow side read wrong on the Frame (2026-12-11: with the dial about 4 mm narrower than the eyes an estimate about
- *  16 mm narrow, about 6 mm narrower too few frames) because eyecam's iris radius took the lids' edges there (feat.rs
- *  IRIS_GROUP_SHARE); after that fix the 2026-12-13 dial recording (the dial held 15 s at each of nine settings, from
- *  about 6 mm narrower than the eyes to about 6 mm wider) replayed within 0.7 mm of the ruler at every one. With the
- *  developer's checks shown it still gathers below it, for the log only (Screen::open). */
-constexpr double kDialLowMm = 58.0;
-/** ...nor above this one (the dial's wide end; read right there). */
+/** Above this setting (mm) it doesn't measure: the dial's wide end, past what was replayed (the 2026-12-13 dial recording,
+ *  the dial held 15 s at each of nine settings from about 6 mm narrower than the eyes to about 6 mm wider: within 0.7 mm
+ *  of the ruler at every one, up to 69.7). The narrow side: kReferenceSlackMm. */
 constexpr double kDialHighMm = 70.0;
 /** An estimate further than this from the setting (mm) is past what was measured right (the dial up to about 6 mm
  *  narrower and wider than the eyes on the 2026-12-13 recording, where the estimates were up to 6.3 mm from the
@@ -171,7 +166,7 @@ struct View {
 
 /** What the loop does this frame. */
 struct Tick {
-    bool showDot = false;      ///< the dot (Measuring)
+    bool showDot = false;      ///< the dot (Measuring, once the dial is known to be in range)
     bool showCaption = false;  ///< the line under it (Measuring; the other pages for kCaptionHoldSec after it last
                                ///< changed)
     bool hide = false;         ///< it closed: take the dot and the line away
@@ -184,20 +179,16 @@ class Screen {
 public:
     /**
      * Open it, or measure again: the dot, from nothing gathered; with the dial out of range Prepare first (the next
-     * tick, which knows the setting). The results from before stay.
+     * tick, which knows the setting), without the dot. The results from before stay.
      * @param now the panel's clock (s)
-     * @param gatherAtEnds with the dial near an end, gather there first (the developer's checks: the log gets the
-     *        estimate and each eye's numbers to find out why the ends read wrong), then Prepare, with no number on the
-     *        page. (At the narrow end only without a result since the headset was put on)
      */
-    void open(double now, bool gatherAtEnds = false);
+    void open(double now);
 
     /**
      * "Start over": the results from before forgotten, then as open.
      * @param now the panel's clock (s)
-     * @param gatherAtEnds as open
      */
-    void startOver(double now, bool gatherAtEnds = false);
+    void startOver(double now);
 
     /**
      * "Back to the earlier result" (Prepare, Failed): the average of the results from before (Result), nothing measured.
@@ -335,9 +326,7 @@ private:
     double start_ = 0.0;
     double skipSec_ = kSkipSec;  ///< (Measuring) its first seconds not used
     double seenAt_ = 0.0;
-    bool gatherAtEnds_ = false;
     bool dialDue_ = false;     ///< (Measuring) just opened: where the dial is hasn't been looked at yet
-    bool gathering_ = false;   ///< (Measuring) at a dial's end, for the log only
     bool nearMiddle_ = false;  ///< the last measurement read wrong away from the middle: the next one near it
     double outSince_ = NAN;    ///< (Measuring) since when the dial is out of range (NaN: it isn't)
     double stillMm_ = NAN;     ///< (Prepare) where the dial stopped...
@@ -380,7 +369,8 @@ std::string pageTitle(const UiText& t, const View& v);
  * The page's text under it: what happens next, what to do, why it couldn't measure.
  * @param t the texts
  * @param v the screen
- * @return the text ("" for a result that shows its measurements instead, resultChips)
+ * @return the text ("" for a result that shows its measurements instead, resultChips, or while the setting isn't known:
+ *         nothing on the scale follows the dial then)
  */
 std::string pageText(const UiText& t, const View& v);
 
@@ -406,13 +396,6 @@ std::vector<Chip> resultChips(const UiText& t, const View& v);
  * @return the text
  */
 std::string failureText(const UiText& t, const View& v);
-
-/**
- * The dial is near an end (below kDialLowMm or above kDialHighMm).
- * @param settingMm the setting (NaN: not known, not at an end)
- * @return it is
- */
-bool dialAtEnd(double settingMm);
 
 /**
  * A setting in mm with one decimal ("63.9"), "?" when not known.

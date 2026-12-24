@@ -3,12 +3,12 @@
 // to set said once and the setting followed, "that's it" once; every way from one page to another ("Measure again",
 // "Start over", "Back to the earlier result", the dial leaving the range); the average of the results since the headset
 // was put on, forgotten when it is taken off (also across the Frame's sleep); couldn't measure (never steady, too few
-// pupils, no frames, no calibration, no setting), the earlier result kept; its lines in both languages. Built with the panel as ipd-screen-test; exits non-zero on failure.
+// pupils, no frames, no calibration, no setting), the earlier result kept; its lines in both languages. Built with the
+// panel as ipd-screen-test; exits non-zero on failure.
 #include "ipd_screen.h"
 
 #include <cmath>
 #include <cstdio>
-#include <functional>
 #include <random>
 #include <string>
 #include <vector>
@@ -122,7 +122,6 @@ struct Loop {
     double noise = 0.3;          ///< ...their noise (mm)
     bool pupils = true;          ///< the cameras see them
     bool frames = true;          ///< the cameras' frames come
-    bool gather = false;         ///< the developer's checks shown
     int worn = -1;               ///< the eyes tracked: 1 yes, 0 no, -1 nothing asked
     bool known = true;           ///< ...and something says so (frameeyeosc runs)
     std::string cues;            ///< what was said since the last look (take)
@@ -162,7 +161,7 @@ struct Loop {
     void hold(double seconds, double setting) { go(seconds, setting, setting); }
 
     /** "Measure IPD" / "Measure again" pressed. */
-    void press() { s.open(t, gather); }
+    void press() { s.open(t); }
 
     /** @return the pages since the last look, and none from here */
     std::string take() {
@@ -688,6 +687,10 @@ void theLinesInBothLanguages() {
         const std::string advise = ipd_screen::caption(t, v);
         CHECK(whole(advise) && has(advise, "61") && has(advise, "63.9") && has(ipd_screen::pageTitle(t, v), "61"));
         CHECK(ipd_screen::pageText(t, v) == t.ipdTurnHow && ipd_screen::resultChips(t, v).empty());
+        // (the setting not known: no "now" dot, so nothing about it)
+        v.settingMm = NAN;
+        CHECK(ipd_screen::pageText(t, v).empty() && has(ipd_screen::pageTitle(t, v), "61"));
+        v.settingMm = 63.9;
         v.matched = true;
         v.settingMm = 61.2;
         const std::string fine = ipd_screen::caption(t, v);
@@ -807,13 +810,13 @@ void withoutTheSettingItSaysSoAtOnce() {
         l.hold(0.2, NAN);
         CHECK(l.pages == "prepare failed" && l.s.view().failure == ipd_screen::Failure::NoSetting);
     }
-    // Not known at first, then narrow: waits for the dial, no failure
+    // Not known at first, then narrow: waits for the dial, no failure, no dot before it is known
     {
         Loop l;
         l.press();
         l.hold(0.5, NAN);
         l.hold(3.0, 60.0);
-        CHECK(l.pages == "prepare" && l.cues.empty());
+        CHECK(l.pages == "prepare" && l.cues.empty() && l.dots == 0);
     }
     // Missing for less than that, over and over: measured
     {
@@ -877,91 +880,33 @@ void tooFarFromTheEstimateAsksForTheMiddle() {
     }
 }
 
-void theDevelopersChecksGatherAtTheEnds() {
-    // With the developer's checks shown, at the dial's ends: the dot first and an estimate for the log (with each eye's
-    // numbers), then Prepare as for everyone: no failure, no number on the page
-    const auto detailed = [](Loop& l, double seconds, double setting) {
-        std::normal_distribution<double> n(0.0, 0.3);
-        for (long i = 0; i < std::lround(seconds * kRate); ++i, l.t += 1.0 / kRate) {
-            l.s.framesSeen(l.t);
-            if (l.pupils) {
-                ipd::Detail d;
-                d.irisPx = 60.0;
-                d.distanceMm = 26.0;
-                l.s.add(0, l.t, {-l.apartMm / 2 + n(l.rng), -1.0, 7.0}, d);
-                l.s.add(1, l.t, {l.apartMm / 2 + n(l.rng), -1.0, 7.0}, d);
+void outOfTheRangeTheDotNeverShows() {
+    // Opened at either end of the dial, the first time, with a result from before or starting over: the very first tick
+    // is Prepare, and the dot doesn't show once until the dial is there
+    for (const double end : {57.6, 70.4}) {
+        for (const std::string how : {"first", "again", "over"}) {
+            Loop l;
+            if (how != "first") {
+                l.press();
+                l.hold(12.0, 64.0);
+                CHECK(l.take() == "result");
             }
-            const ipd_screen::Tick tick = l.s.tick(l.t, setting);
-            l.cues += tick.cue;
-            if (tick.changed) l.lastChange = l.t;
+            if (how == "over") {
+                l.s.startOver(l.t);
+            } else {
+                l.press();
+            }
+            const ipd_screen::Tick tick = l.s.tick(l.t, end);
+            CHECK(tick.changed && !tick.showDot && tick.showCaption && tick.cue.empty());
+            CHECK(l.page() == ipd_screen::Phase::Prepare && l.s.view().narrower == (end > 64.0));
+            CHECK((l.s.view().kept > 0) == (how == "again") && l.s.view().numbers.empty());
+            l.hold(40.0, end);
+            CHECK(l.pages.empty() && l.dots == 0 && l.cues.empty());
+            l.go(3.0, end, 64.0);
+            CHECK(l.pages.empty() && l.dots == 0);
+            l.hold(14.0, 64.0);
+            CHECK(l.take() == "measuring result");
         }
-    };
-    const std::string gathered = "; the dial near its end: gathered anyway (the developer's checks): estimate ";
-    for (const double apart : {47.5, 62.3}) {
-        Loop l;
-        l.gather = true;
-        l.apartMm = apart;
-        l.press();
-        detailed(l, 15.0, 57.8);
-        const ipd_screen::View& v = l.s.view();
-        CHECK(l.lastChange > 109.0 && l.lastChange < 110.0 && l.cues.empty() && l.s.results().empty());
-        CHECK(v.phase == ipd_screen::Phase::Prepare && v.target == 0 && std::isnan(v.estimateMm));
-        const std::string line = ipd_screen::logLine(v);
-        CHECK(line.find("waiting for the dial: set 57.8 mm") == 0 && line.find(gathered + (apart < 60 ? "48." : "63.")) != std::string::npos);
-        CHECK(line.find("at iris 60.0 px") != std::string::npos);
-        // ...then as usual: widened, it measures
-        l.go(2.0, 57.8, 64.0);
-        l.hold(14.0, 64.0);
-        CHECK(l.take() == (apart < 60 ? "measuring failed" : "measuring result"));
-    }
-    // Too few at 57.8: at the time-out, why in the log
-    {
-        Loop l;
-        l.gather = true;
-        l.pupils = false;
-        l.press();
-        detailed(l, 30.0, 57.8);
-        CHECK(l.lastChange >= 100.0 + ipd_screen::kTimeoutSec - 0.1 && l.s.view().phase == ipd_screen::Phase::Prepare);
-        CHECK(ipd_screen::logLine(l.s.view()).find("the dial near its end: too few frames with a pupil and an iris (gathered "
-                                                   "anyway): last estimate") != std::string::npos);
-    }
-    // Widened while it gathers there: into the usual way, nothing of the end's frames used
-    {
-        Loop l;
-        l.gather = true;
-        l.press();
-        l.hold(5.0, 57.8);
-        CHECK(l.take().empty() && l.s.measuring());
-        l.go(2.0, 57.8, 64.0);
-        l.hold(14.0, 64.0);
-        CHECK(l.take() == "prepare measuring result" && l.s.results().size() == 1);
-    }
-    // With a result from before: at the narrow end Prepare at once; at the wide end gathered first
-    {
-        Loop l;
-        l.gather = true;
-        l.apartMm = 63.0;
-        l.press();
-        l.hold(12.0, 64.0);
-        l.take();
-        l.press();
-        l.hold(1.0, 57.8);
-        CHECK(l.take() == "prepare" && l.s.view().kept == 64 && l.s.view().numbers.empty());
-        l.press();
-        detailed(l, 15.0, 70.2);
-        CHECK(l.s.view().phase == ipd_screen::Phase::Prepare && l.s.view().narrower && l.s.results().size() == 1);
-        CHECK(ipd_screen::logLine(l.s.view()).find(gathered + "63.") != std::string::npos);
-    }
-    // Narrow but not at the end, or in range: as for everyone
-    {
-        Loop l;
-        l.gather = true;
-        l.press();
-        l.hold(1.0, 60.0);
-        CHECK(l.take() == "prepare");
-        l.press();
-        l.hold(12.0, 64.0);
-        CHECK(l.take() == "result");
     }
 }
 
@@ -1530,7 +1475,7 @@ int main() {
     withoutTheSettingItSaysSoAtOnce();
     theCamerasFramesArePlacedFromTheirIrises();
     pastTheUsualTimeItSaysItIsStillMeasuring();
-    theDevelopersChecksGatherAtTheEnds();
+    outOfTheRangeTheDotNeverShows();
     aResultOrFailureLineLeavesTheView();
     if (gFailures > 0) {
         std::fprintf(stderr, "%d check(s) failed\n", gFailures);

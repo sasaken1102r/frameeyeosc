@@ -21,7 +21,7 @@
 // far). On the Frame the dial's narrow side read wrong at first (with the dial about 4 mm narrower than the eyes the
 // estimate came out about 16 mm narrow; about 6 mm narrower, too few frames): eyecam's iris radius took the lids' edges
 // there (feat.rs IRIS_GROUP_SHARE). Since that fix the 2026-12-13 dial recording replays within 0.7 mm of the ruler
-// with the dial held from about 6 mm narrower than the eyes to about 6 mm wider (ipd_screen.h kDialLowMm, kFarOffMm). A
+// with the dial held from about 6 mm narrower than the eyes to about 6 mm wider (ipd_screen.h kFarOffMm). A
 // fixed eye relief instead of the iris (the plain picture offset) put two wearers about 3 mm further apart than the
 // iris did: most of the shift of the second wearer's pupils in the picture is that they sit further back.
 //

@@ -5065,11 +5065,10 @@ int runOverlay(const Options& options) {
             std::fprintf(stderr, "[ipd] factory eye-camera calibration: %s\n",
                          ipdGeometryOk ? "read" : ipdGeometryError.c_str());
         }
-        // (with the developer's checks shown, it gathers at the dial's ends first, for the log line)
         if (over) {
-            ipdScreen.startOver(nowSeconds(), panel.devTools());
+            ipdScreen.startOver(nowSeconds());
         } else {
-            ipdScreen.open(nowSeconds(), panel.devTools());
+            ipdScreen.open(nowSeconds());
         }
         ipdGaze.clear();
         ipdGazeTime = NAN;

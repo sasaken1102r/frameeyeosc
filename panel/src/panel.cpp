@@ -5473,7 +5473,8 @@ void EyePanel::drawIpd(const Pen& pen, const UiText& t, const ipd_screen::View& 
     const Color titleColor = v.phase == Phase::Failed ? kWarning : v.matched ? kSuccess : kText;
     pen.text(x0, kContentY + 96, title, fitSize(pen, title, 34, 22, width, true), titleColor, true);
     double y = kContentY + 122;
-    if (const std::string body = ipd_screen::pageText(t, v); !body.empty()) {
+    const std::string body = ipd_screen::pageText(t, v);
+    if (!body.empty()) {
         for (const std::string& line : wrapText(pen, body, 19, false, width, 3)) {
             pen.text(x0, y + 19, line, 19, kText);
             y += 29;
@@ -5508,6 +5509,8 @@ void EyePanel::drawIpd(const Pen& pen, const UiText& t, const ipd_screen::View& 
                 x += w + 10;
             }
             if (!chips.empty()) y += 42 + 18;
+            // (no text while the setting isn't known: its line stays free, the scale where it was)
+            if (chips.empty() && body.empty()) y += 29 + 14;
             drawIpdScale(pen, t, v, x0, y + 6, width);
             break;
         }

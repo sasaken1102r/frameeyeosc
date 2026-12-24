@@ -397,14 +397,15 @@ pub struct Back {
     /// How old the turn was (s: ValveTurn::age), and how much of it was in use (0 to 1).
     pub age: f64,
     pub share: f64,
-    /// Off with the whole turn, however old, and only shifted.
+    /// Off with the whole turn, however old, only shifted, and as it is.
     pub turned: f32,
     pub shifted: f32,
+    pub plain: f32,
     pub samples: usize,
 }
 
 /// ...while its samples come in: when the pupils came back and the first sample was taken, what was learnt before (as it
-/// was then), and each sample's two distances.
+/// was then), and each sample's three distances.
 #[derive(Clone, Debug)]
 struct Comparing {
     back_at: f64,
@@ -416,6 +417,7 @@ struct Comparing {
     at: [f32; 2],
     turned: Vec<f32>,
     shifted: Vec<f32>,
+    plain: Vec<f32>,
 }
 
 /// What step_pupils tells `combine` beyond the other sources.
@@ -672,15 +674,18 @@ impl PupilGaze {
                     at,
                     turned: Vec::new(),
                     shifted: Vec::new(),
+                    plain: Vec::new(),
                 });
             }
             if let Some(comparing) = self.comparing.as_mut().filter(|_| usable) {
-                let shifted = sub(sub(valve, comparing.minus), target);
+                let plain = sub(valve, target);
+                let shifted = sub(plain, comparing.minus);
                 let further = comparing.turn.further(sub(valve, comparing.at)).unwrap_or([0.0; 2]);
                 let turned = add(shifted, further);
                 comparing.since.get_or_insert(time);
                 comparing.shifted.push(shifted[0].hypot(shifted[1]));
                 comparing.turned.push(turned[0].hypot(turned[1]));
+                comparing.plain.push(plain[0].hypot(plain[1]));
             }
         }
         // Done after BACK_S (with other maps than what was learnt, or too few samples, nothing to tell)
@@ -703,6 +708,7 @@ impl PupilGaze {
                 share: ValveTurn::share(done.age),
                 turned: middle(&mut done.turned),
                 shifted: middle(&mut done.shifted),
+                plain: middle(&mut done.plain),
                 samples: done.turned.len(),
             });
         }
@@ -1007,12 +1013,13 @@ impl SourceLog {
         };
         Some(format!(
             "Pupils back after {:.0} s: the eye server's gaze {:.1} deg off theirs with its whole turn (learnt {:.0} s \
-             before, {:.0}% of it in use), {:.1} only shifted (medians of {} samples{longest})",
+             before, {:.0}% of it in use), {:.1} only shifted, {:.1} as it is (medians of {} samples{longest})",
             back.without,
             back.turned,
             back.age,
             100.0 * back.share,
             back.shifted,
+            back.plain,
             back.samples
         ))
     }
@@ -1514,11 +1521,13 @@ mod tests {
         for (gone, wrong, shut) in [(60.0, 0, 0), (60.0, 10, 0), (900.0, 0, 0), (60.0, 0, 200)] {
             let told = told(gone, 450, wrong, shut, false);
             assert_eq!(told.len(), 1, "{told:?}");
-            let Back { without, age, share, turned, shifted, samples } = told[0];
+            let Back { without, age, share, turned, shifted, plain, samples } = told[0];
             assert!((without - gone).abs() < 0.05 && (age - gone - 12.5).abs() < 0.2 && (44..=48).contains(&samples), "{told:?}");
             assert!((share - ((1800.0 - age) / 1200.0).min(1.0)).abs() < 1e-6, "{told:?}");
             // (the whole turn, however little of it was in use)
             assert!(turned < 3.0 && shifted > 4.0, "{told:?}");
+            let [x, y] = sub(turned_valve([-14.0, 8.0]), [-14.0, 8.0]);
+            assert!((plain - x.hypot(y)).abs() < 1e-3 && (plain - shifted).abs() > 1.0, "{told:?}");
         }
         // Nothing after a short time without them, when they are gone again at once, when an eye stays shut, or when a guest
         // test begins
@@ -2131,7 +2140,7 @@ mod tests {
         let shares = minute(&mut log, false);
         assert!(shares.ends_with(" samples"), "{shares}");
         // The pupils back twice within a minute: one line with the minute's, the longer time's; then no more
-        let back = |without: f64| Back { without, age: without + 12.0, share: 0.5, turned: 2.04, shifted: 7.46, samples: 44 };
+        let back = |without: f64| Back { without, age: without + 12.0, share: 0.5, turned: 2.04, shifted: 7.46, plain: 9.31, samples: 44 };
         log.note_back(Some(back(15.0)));
         log.note_back(Some(back(1212.0)));
         log.note_back(Some(back(30.0)));
@@ -2143,7 +2152,7 @@ mod tests {
                 lines.get(1).map(String::as_str),
                 (more == 1).then_some(
                     "Pupils back after 1212 s: the eye server's gaze 2.0 deg off theirs with its whole turn (learnt 1224 s before, \
-                     50% of it in use), 7.5 only shifted (medians of 44 samples, the longest of 3 such times)"
+                     50% of it in use), 7.5 only shifted, 9.3 as it is (medians of 44 samples, the longest of 3 such times)"
                 )
             );
         }

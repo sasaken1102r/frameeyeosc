@@ -190,7 +190,7 @@ void aNarrowDialIsPreparedNotFailed() {
     CHECK(ipd_screen::pageText(ja, v) == "64 mm になったら自動で始まるよ。あなたに合う幅は、測ったあとに教えるね");
     CHECK(ipd_screen::caption(ja, v) == "ダイヤルを 64 mm まで広げてね（いま 60.0 mm）");
     CHECK(ipd_screen::caption(en, v) == "Widen the dial to 64 mm (now 60.0 mm)");
-    CHECK(ipd_screen::logLine(v) == "waiting for the dial: set 60.0 mm, to 64 mm (measures at 63.5-70.0)");
+    CHECK(ipd_screen::logLine(v) == "waiting for the dial: set 60.0 mm, to 64 mm (starts at 63.8-69.7)");
     // Past the narrow end too; just under the range's edge too; at it, it measures at once
     for (const double setting : {57.6, 63.4}) {
         Loop e;
@@ -415,12 +415,12 @@ void leavingTheRangeWhileMeasuringWaitsForTheDialAgain() {
         CHECK(l.take() == "measuring result" && l.s.results().size() == 1);
         CHECK(l.lastChange > back + ipd_screen::kStillSec + ipd_screen::kSkipAfterDialSec + ipd_screen::kSpanSec - 0.1);
     }
-    // A brush of the dial at the edge, shorter than kLeaveSec: goes on
+    // A brush of the dial past the edge, shorter than kLeaveSec: goes on
     {
         Loop l;
         l.press();
         l.hold(5.0, 63.6);
-        l.hold(0.2, 63.4);
+        l.hold(0.2, 63.2);
         l.hold(7.0, 63.6);
         CHECK(l.pages == "result" && l.s.results().size() == 1);
     }
@@ -429,7 +429,7 @@ void leavingTheRangeWhileMeasuringWaitsForTheDialAgain() {
         Loop l;
         l.press();
         l.hold(ipd_screen::kSkipSec + ipd_screen::kSpanSec - 0.1, 63.6);
-        l.hold(0.25, 63.4);
+        l.hold(0.25, 63.2);
         CHECK(l.pages.empty() && l.s.measuring());
         l.hold(0.5, 63.6);
         CHECK(l.pages == "result");
@@ -443,6 +443,170 @@ void leavingTheRangeWhileMeasuringWaitsForTheDialAgain() {
         l.hold(3.0, 64.0);
         l.hold(1.0, 61.0);
         CHECK(l.page() == ipd_screen::Phase::Prepare && l.s.view().kept == 61);
+    }
+}
+
+void aHandLeavingTheDialDoesNotSendItBack() {
+    // Prepare starts a little inside the range and the measurement leaves it a little outside: the dial slipping back as
+    // the hand leaves it (up to 0.4 mm) goes on measuring, on either side
+    const UiText& ja = uiText(Language::Ja);
+    struct Side {
+        double from, start, slipped, left, edge, apart;
+    };
+    for (const Side& side : {Side {60.0, 63.8, 63.4, 63.2, 63.6, 60.0}, Side {70.4, 69.65, 70.1, 70.3, 69.9, 66.0}}) {
+        Loop l;
+        l.apartMm = side.apart;
+        l.press();
+        l.hold(1.0, side.from);
+        l.go(2.0, side.from, side.start);
+        l.hold(1.2, side.start);
+        CHECK(l.take() == "prepare measuring");
+        l.go(0.5, side.start, side.slipped);
+        l.hold(14.0, side.slipped);
+        CHECK(l.take() == "result" && l.s.results().size() == 1);
+        // Further out: back to Prepare
+        Loop o;
+        o.press();
+        o.hold(1.0, side.from);
+        o.hold(2.0, side.start);
+        o.hold(1.0, side.left);
+        CHECK(o.take() == "prepare measuring prepare" && o.cues.empty());
+        // Stopped between the edge and where it starts: still waiting, still asking for 64
+        Loop e;
+        e.press();
+        e.hold(1.0, side.from);
+        e.hold(30.0, side.edge);
+        CHECK(e.pages == "prepare" && e.dots == 0 && e.s.view().narrower == (side.from > 64.0));
+        CHECK(ipd_screen::pageTitle(ja, e.s.view()) ==
+              (side.from > 64.0 ? "ダイヤルを 64 mm まで狭めてね" : "ダイヤルを 64 mm まで広げてね"));
+        // ...opened there it measures at once
+        Loop d;
+        d.press();
+        d.hold(1.0, side.edge);
+        CHECK(d.pages.empty() && d.s.measuring());
+    }
+    // Near the middle after it read wrong away from it: the same at that end, and the hand's slip past kMiddleSlackMm
+    // doesn't make it "too far" again
+    Loop n;
+    n.apartMm = 58.5;
+    n.press();
+    n.hold(12.0, 69.6);
+    CHECK(n.take() == "failed" && n.s.view().failure == ipd_screen::Failure::FarOff);
+    n.press();
+    n.hold(5.0, 65.9 + 0.2);
+    n.hold(5.0, 65.9);
+    CHECK(n.take() == "prepare");
+    n.hold(1.2, 65.65);
+    n.hold(14.0, 66.1);
+    CHECK(n.take() == "measuring result" && n.s.view().target == 59);
+}
+
+void waitingForTheEyesItSaysSo() {
+    const UiText& ja = uiText(Language::Ja);
+    const UiText& en = uiText(Language::En);
+    const std::string dialText = "64 mm になったら自動で始まるよ。あなたに合う幅は、測ったあとに教えるね";
+    // The dial there, the eyes lost: after kEyesSec the page and the line say what it waits for; seen again it starts
+    // after kStillSec as usual, and gets to the result
+    Loop l;
+    l.worn = 1;
+    l.press();
+    l.hold(2.0, 60.0);
+    l.go(2.0, 60.0, 64.0);
+    l.worn = 0;
+    l.hold(ipd_screen::kEyesSec - 0.1, 64.0);
+    const ipd_screen::View& v = l.s.view();
+    CHECK(!v.eyesWanted && ipd_screen::pageText(ja, v) == dialText);
+    l.hold(0.2, 64.0);
+    CHECK(v.eyesWanted && l.pages == "prepare" && l.cues.empty() && l.dots == 0);
+    CHECK(ipd_screen::pageText(ja, v) == "目が見えたら始まるよ。まっすぐ前を見てね");
+    CHECK(ipd_screen::caption(ja, v) == ipd_screen::pageText(ja, v));
+    CHECK(ipd_screen::pageText(en, v) == "It starts once it sees your eyes. Look straight ahead");
+    CHECK(ipd_screen::caption(en, v) == ipd_screen::pageText(en, v));
+    l.hold(2.0, 64.0);
+    CHECK(v.eyesWanted && l.pages == "prepare");
+    l.worn = 1;
+    l.hold(ipd_screen::kStillSec - 0.1, 64.0);
+    CHECK(l.pages == "prepare");
+    l.hold(0.2, 64.0);
+    CHECK(l.pages == "prepare measuring" && !v.eyesWanted);
+    l.hold(13.0, 64.0);
+    CHECK(l.take() == "prepare measuring result");
+    // Its line stays kCaptionHoldSec from when it says so; the dial turned meanwhile: the dial's words again
+    {
+        Loop c;
+        c.worn = 1;
+        c.press();
+        c.hold(1.0, 60.0);
+        c.worn = 0;
+        c.hold(ipd_screen::kEyesSec + 0.1, 64.0);
+        CHECK(c.s.view().eyesWanted);
+        CHECK(c.s.tick(c.t + ipd_screen::kCaptionHoldSec - 0.3, 64.0).showCaption);
+        CHECK(!c.s.tick(c.t + ipd_screen::kCaptionHoldSec + 0.1, 64.0).showCaption);
+        CHECK(c.s.tick(c.t + ipd_screen::kCaptionHoldSec + 1.0, 62.0).showCaption && !c.s.view().eyesWanted);
+        CHECK(ipd_screen::pageText(ja, c.s.view()) == dialText);
+    }
+    // A blink, or two in a row: never says so, and starts kStillSec after the last
+    for (const int blinks : {1, 2}) {
+        Loop b;
+        b.worn = 1;
+        b.press();
+        b.hold(1.0, 60.0);
+        const auto quiet = [&b](double seconds) {
+            for (int i = 0; i < std::lround(seconds * 10); ++i) {
+                b.hold(0.1, 64.0);
+                CHECK(!b.s.view().eyesWanted);
+            }
+        };
+        quiet(0.6);
+        for (int i = 0; i < blinks; ++i) {
+            b.worn = 0;
+            quiet(0.4);
+            b.worn = 1;
+            if (i + 1 < blinks) quiet(0.6);
+        }
+        quiet(0.9);
+        CHECK(b.pages == "prepare");
+        quiet(0.2);
+        CHECK(b.pages == "prepare measuring");
+    }
+    // Eyes seen only now and then: it can't start, so it says so, and goes on saying so
+    {
+        Loop f;
+        f.worn = 1;
+        f.press();
+        f.hold(1.0, 60.0);
+        for (int i = 0; i < 10; ++i) {
+            f.worn = 0;
+            f.hold(0.8, 64.0);
+            f.worn = 1;
+            f.hold(0.3, 64.0);
+            CHECK(f.s.view().eyesWanted == (i >= 2));
+        }
+        CHECK(f.pages == "prepare");
+    }
+    // The dial not there: it is the dial it waits for, however long the eyes are lost
+    {
+        Loop d;
+        d.worn = 1;
+        d.press();
+        d.hold(1.0, 60.0);
+        d.worn = 0;
+        d.hold(4.0, 63.6);
+        CHECK(!d.s.view().eyesWanted && ipd_screen::pageText(ja, d.s.view()) == dialText);
+    }
+    // With an earlier result kept: the same words, the way back still there
+    {
+        Loop k;
+        k.worn = 1;
+        k.press();
+        k.hold(12.0, 64.0);
+        k.press();
+        k.hold(1.0, 60.0);
+        k.worn = 0;
+        k.hold(2.5, 64.0);
+        CHECK(k.s.view().eyesWanted && k.s.view().kept == 61);
+        CHECK(ipd_screen::pageText(ja, k.s.view()) == ja.ipdPrepareEyes && k.s.backToResult());
+        CHECK(!k.s.view().eyesWanted);
     }
 }
 
@@ -853,7 +1017,7 @@ void tooFarFromTheEstimateAsksForTheMiddle() {
         CHECK(l.take() == "failed" && l.s.view().failure == ipd_screen::Failure::FarOff);
         l.press();
         l.hold(3.0, 69.6);
-        CHECK(l.take() == "prepare" && l.s.view().narrower && l.s.view().rangeHighMm == 66.0);
+        CHECK(l.take() == "prepare" && l.s.view().narrower && std::fabs(l.s.view().rangeHighMm - 65.7) < 1e-9);
         CHECK(ipd_screen::pageTitle(uiText(Language::Ja), l.s.view()) == "ダイヤルを 64 mm まで狭めてね");
         l.go(2.0, 69.6, 66.5);
         l.hold(3.0, 66.5);
@@ -1454,6 +1618,8 @@ int main() {
     startingOverForgetsTheEarlierResults();
     backToTheEarlierResult();
     leavingTheRangeWhileMeasuringWaitsForTheDialAgain();
+    aHandLeavingTheDialDoesNotSendItBack();
+    waitingForTheEyesItSaysSo();
     withTheHeadsetOffItDoesNotStart();
     aSteadyLookSaysTheTargetOnce();
     alreadyRightSaysSo();

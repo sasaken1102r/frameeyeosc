@@ -3088,6 +3088,11 @@ void testIpdPage(const FontSet& fonts) {
             page("prepare_nearly", {stop});
             m.ipd.settingMm = 57.6;
             page("prepare_end", {stop});
+            // ...there, but the eyes aren't seen
+            m.ipd.settingMm = 63.9;
+            m.ipd.eyesWanted = true;
+            page("prepare_eyes", {stop});
+            m.ipd.eyesWanted = false;
             m.ipd.narrower = true;
             m.ipd.settingMm = 70.4;
             page("prepare_wide", {stop});
@@ -3098,7 +3103,7 @@ void testIpdPage(const FontSet& fonts) {
             page("prepare_again", {back});
             m.ipd.narrower = true;
             m.ipd.settingMm = 69.6;
-            m.ipd.rangeHighMm = 66.0;
+            m.ipd.rangeHighMm = 65.7;
             page("prepare_again_near", {back});
             // Measuring; past the usual time still measuring, another line under the big one
             m.ipd = ipd_screen::View();
@@ -3175,6 +3180,9 @@ void testIpdPage(const FontSet& fonts) {
             v.narrower = true;
             v.settingMm = 70.4;
             line("prepare_wide", 0.0, 0);
+            v.eyesWanted = true;
+            line("prepare_eyes", 0.0, 0);
+            v.eyesWanted = false;
             v.phase = Phase::Measuring;
             line("measuring", 0.6, 6);
             v.overtime = true;

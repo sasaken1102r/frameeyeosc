@@ -6421,6 +6421,7 @@ int runOverlay(const Options& options) {
                                       std::to_string(static_cast<int>(iv.failure)) + "/" +
                                       std::to_string(iv.results.size()) + "/" + std::to_string(iv.fromBefore) + "/" +
                                       std::to_string(iv.kept) + "/" + std::to_string(iv.narrower) + "/" +
+                                      std::to_string(iv.eyesWanted) + "/" +
                                       std::to_string(static_cast<int>(iv.rangeHighMm));
             if (shown != drawnIpd) {
                 drawnIpd = shown;

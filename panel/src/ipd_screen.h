@@ -31,16 +31,20 @@ constexpr double kSkipSec = 2.0;
 /** ...and of one that started by itself out of Prepare (s): the hand is still on the dial then and the eyes on the page.
  *  Letting go moves the headset on the face, and only the dot appearing says that it began, so a second more. */
 constexpr double kSkipAfterDialSec = 3.0;
-/** Prepare: the dial in range and still for this long (s) starts the measurement. Hands turning the dial paused for up
+/** Prepare: the dial in range (kStartInsideMm) and still, and the eyes seen, for this long (s) starts the measurement. Hands turning the dial paused for up
  *  to about 1 s on the way (the dial recordings, 2026-12-13 to -21); a start in a longer pause does no harm: each frame
  *  is placed with the setting it was seen at, and the dial leaving the range goes back to Prepare... */
 constexpr double kStillSec = 1.0;
 /** ...still: within this of where it stopped (mm). A dial left alone reads the same to 0.01 mm in SteamVR (the same
  *  recordings), at most drifting by 0.1-0.4 mm over several seconds as the hand leaves it. */
 constexpr double kStillMm = 0.15;
-/** Measuring: the dial out of range for this long (s) goes back to Prepare (not at once: a hand brushing the dial at the
- *  range's edge). No result is taken while it is out. */
+/** Measuring: the dial out of range (kLeaveOutsideMm) for this long (s) goes back to Prepare (not at once: a hand
+ *  brushing the dial at the range's edge). No result is taken while it is out. */
 constexpr double kLeaveSec = 0.3;
+/** Prepare: the dial there and still, but the eyes not seen, for this long (s): the page and the line say that it waits
+ *  for the eyes (View::eyesWanted). A blink doesn't get this far (frameeyeosc's `tracking` goes false a second after the
+ *  last eye sample, auto_recenter.h). */
+constexpr double kEyesSec = 2.0;
 /** The window the estimate is over (s)... */
 constexpr double kWindowSec = 8.0;
 /** ...which its frames span at least this long (s). On the 2026-12-10 recordings (the guest test's settle minute, a
@@ -98,8 +102,17 @@ constexpr int kDialMiddleMm = 64;
  *  about 1.5 mm wider there. The mean and the median of a wear's results did equally well on those logs and on the
  *  dial recordings (2026-12-13, -18, -20). */
 constexpr double kReferenceSlackMm = 0.5;
-/** So it measures from here (mm)... up to kDialHighMm (near the middle only after it read wrong away from it). */
+/** So it measures from here (mm)... up to kDialHighMm (near the middle only after it read wrong away from it): opened with
+ *  the dial between them it measures at once. */
 constexpr double kRangeLowMm = kDialMiddleMm - kReferenceSlackMm;
+/** Out of Prepare it only starts with the dial this far inside that range (mm)... */
+constexpr double kStartInsideMm = 0.3;
+/** ...and while measuring only this far outside it is out (mm). A dial just let go of drifts back by 0.1-0.4 mm
+ *  (kStillMm): stopped right at the edge it would start and then ask for the dial again. The two together (0.5) take
+ *  that; 0.2 mm is little beside what read wrong on the narrow side (the dial about 2 mm narrower than the eyes). */
+constexpr double kLeaveOutsideMm = 0.2;
+/** Prepare's narrow end (mm): what the page's scale is tinted from (up to View::rangeHighMm). */
+constexpr double kStartLowMm = kRangeLowMm + kStartInsideMm;
 /** The results are kept until the headset is taken off (no time limit): forgotten once the eyes haven't been seen for
  *  this long (s; auto_recenter.h kOffSec), as somebody else may put it on next. The time the Frame slept counts
  *  (Screen::worn). */
@@ -151,7 +164,8 @@ struct View {
     int kept = 0;              ///< (Prepare, Failed) the IPD to set by the results from before, still there (whole mm;
                                ///< 0: none)
     bool narrower = false;     ///< (Prepare) the dial is wider than the range: narrow it (else widen it)
-    double rangeHighMm = kDialHighMm;  ///< (Prepare) it measures from kRangeLowMm up to here
+    double rangeHighMm = kDialHighMm - kStartInsideMm;  ///< (Prepare) it starts from kStartLowMm up to here
+    bool eyesWanted = false;   ///< (Prepare) the dial is there, but the eyes aren't seen (kEyesSec): it waits for them
     double estimateMm = NAN;   ///< (Result) the average of the results since the headset was put on
     std::vector<double> results;  ///< ...those results, oldest first (mm; this one's last unless fromBefore)
     bool fromBefore = false;   ///< ...nothing new in it: "Back to the earlier result"
@@ -257,7 +271,8 @@ public:
      * (the Frame put to sleep while worn). Seen again after that long, somebody else may be wearing it: at the next tick
      * a measurement under way starts over (no frame from before in it), and a Result closes. Prepare and Failed stay,
      * without the value they kept (the headset may just have been taken off to turn its dial). Prepare
-     * doesn't start measuring while the headset is off: the eyes tracked at some time on that page and not now.
+     * doesn't start measuring while the headset is off: the eyes tracked at some time on that page and not now (it says so
+     * after kEyesSec).
      * @param bootNow seconds on a clock that runs on while the Frame sleeps (CLOCK_BOOTTIME). Not the panel's clock that
      *        everything else here takes, which stops then; the two are never compared
      * @param worn the eyes are tracked
@@ -293,9 +308,12 @@ private:
     /**
      * It measures at this setting.
      * @param settingMm it (mm; NaN: no)
+     * @param insideMm ...at least this far inside the range (mm; negative: up to that far outside it)
      * @return it does
      */
-    bool inRange(double settingMm) const { return settingMm >= kRangeLowMm && settingMm <= rangeHighMm(); }
+    bool inRange(double settingMm, double insideMm) const {
+        return settingMm >= kRangeLowMm + insideMm && settingMm <= rangeHighMm() - insideMm;
+    }
 
     /**
      * The dot, from nothing gathered (Measuring).
@@ -330,7 +348,9 @@ private:
     bool nearMiddle_ = false;  ///< the last measurement read wrong away from the middle: the next one near it
     double outSince_ = NAN;    ///< (Measuring) since when the dial is out of range (NaN: it isn't)
     double stillMm_ = NAN;     ///< (Prepare) where the dial stopped...
-    double stillSince_ = 0.0;  ///< ...and since when it is there, in range, the headset worn
+    double stillSince_ = 0.0;  ///< ...and since when it is there, in range
+    double unseenAt_ = -INFINITY;  ///< (Prepare) when the eyes were last not seen, the headset worn on this page before...
+    double unseenSince_ = NAN;  ///< ...and since when they weren't for kStillSec without a break (NaN: they are)
     double irisOffSince_ = NAN;  ///< since when every estimate read wrong (ipd::Why::IrisOff; NaN: the last one didn't)
     std::vector<double> results_;  ///< the results since the headset was put on (mm; kept across measurements)
     double wornAt_ = NAN;    ///< when the eyes were last seen (worn's clock, which nothing else here is on; before

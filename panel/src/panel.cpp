@@ -5391,7 +5391,7 @@ namespace {
 
 /**
  * "Measure IPD"'s scale: the dial from its narrow end to its wide one, where it stands now (a white dot) and where to set
- * it (a ring), each with its label above; before measuring also the settings it measures at (tinted). Once the setting is
+ * it (a ring), each with its label above; before measuring also the settings it starts at (tinted). Once the setting is
  * right one green ring round the dot.
  * @param pen where to draw
  * @param t texts
@@ -5417,7 +5417,7 @@ double drawIpdScale(const Pen& pen, const UiText& t, const ipd_screen::View& v, 
     fillRounded(pen, x, cy - kBar / 2, width, kBar, kBar / 2, kControlHover);
     const bool preparing = v.phase == ipd_screen::Phase::Prepare;
     if (preparing) {
-        const double from = at(ipd_screen::kRangeLowMm);
+        const double from = at(ipd_screen::kStartLowMm);
         fillRounded(pen, from, cy - kBar / 2, at(v.rangeHighMm) - from, kBar, kBar / 2, blendColor(kAccent, kCard, 0.5));
     }
     const int target = preparing ? ipd_screen::kDialMiddleMm : v.target;

@@ -115,9 +115,11 @@ void Screen::prepare(double now, double settingMm, const std::string& why) {
     view_.phase = Phase::Prepare;
     view_.settingMm = settingMm;
     view_.detail = why;
-    view_.narrower = settingMm > rangeHighMm();
+    view_.narrower = settingMm > rangeHighMm() - kStartInsideMm;
     stillMm_ = settingMm;
     stillSince_ = now;
+    unseenAt_ = -INFINITY;
+    unseenSince_ = NAN;
     wornHere_ = false;
 }
 
@@ -227,18 +229,31 @@ Tick Screen::tick(double now, double settingMm) {
         if (noSetting) {
             failed(Failure::NoSetting, "");
         } else if (known) {
-            if (settingMm > rangeHighMm()) view_.narrower = true;
-            if (settingMm < kRangeLowMm) view_.narrower = false;
-            // In range, still and worn for kStillSec: it measures by itself (with the headset off, its dial turned in the
-            // hand, there would be nobody to look at the dot)
-            wornHere_ = wornHere_ || wornNow_;
-            const bool off = wornHere_ && offNow_;
-            if (off || !inRange(settingMm) || !(std::fabs(settingMm - stillMm_) <= kStillMm)) {
+            if (settingMm > rangeHighMm() - kStartInsideMm) view_.narrower = true;
+            if (settingMm < kStartLowMm) view_.narrower = false;
+            if (!inRange(settingMm, kStartInsideMm) || !(std::fabs(settingMm - stillMm_) <= kStillMm)) {
                 stillMm_ = settingMm;
                 stillSince_ = now;
-            } else if (now - stillSince_ >= kStillSec) {
+                view_.eyesWanted = false;
+            }
+            wornHere_ = wornHere_ || wornNow_;
+            const bool off = wornHere_ && offNow_;
+            if (off) {
+                if (!std::isfinite(unseenSince_)) unseenSince_ = now;
+                unseenAt_ = now;
+            } else if (now - unseenAt_ >= kStillSec) {
+                unseenSince_ = NAN;
+            }
+            // In range and still, and worn, for kStillSec: it measures by itself (with the headset off, its dial turned in
+            // the hand, there would be nobody to look at the dot). Only the eyes missing for kEyesSec: it says so, until
+            // it starts or the dial moves (not on and off with eyes seen now and then)
+            if (now - stillSince_ >= kStillSec && now - unseenAt_ >= kStillSec) {
                 begin(now, kSkipAfterDialSec);
                 view_.detail = "started by itself";
+            } else if (off && !view_.eyesWanted && now - std::max(stillSince_, unseenSince_) >= kEyesSec) {
+                view_.eyesWanted = true;
+                std::fprintf(stderr, "[ipd] the dial is there (set %s mm), but the eyes aren't seen: waiting for them\n",
+                             settingText(settingMm).c_str());
             }
         }
     } else if (view_.phase == Phase::Measuring) {
@@ -252,7 +267,7 @@ Tick Screen::tick(double now, double settingMm) {
         // Just opened with the dial out of range: Prepare at once
         const bool opened = dialDue_ && known;
         if (opened) dialDue_ = false;
-        const bool out = known && !inRange(settingMm);
+        const bool out = known && !inRange(settingMm, opened ? 0.0 : -kLeaveOutsideMm);
         if (!out) {
             outSince_ = NAN;
         } else if (!std::isfinite(outSince_)) {
@@ -274,16 +289,17 @@ Tick Screen::tick(double now, double settingMm) {
             } else if (!std::isfinite(irisOffSince_)) {
                 irisOffSince_ = now;
             }
+            // (asked to go near the middle it is there, also where the hand left it just past kMiddleSlackMm)
+            const bool offMiddle = known && !nearMiddle_ && std::fabs(settingMm - kDialMiddleMm) > kMiddleSlackMm;
             // (past the usual time, the iris radii read wrong for kAwaySec with the dial away from the middle)
-            const bool away = view_.overtime && known && std::fabs(settingMm - kDialMiddleMm) > kMiddleSlackMm &&
-                              std::isfinite(irisOffSince_) && now - irisOffSince_ >= kAwaySec;
+            const bool away = view_.overtime && offMiddle && std::isfinite(irisOffSince_) &&
+                              now - irisOffSince_ >= kAwaySec;
             // A steady estimate the dial can't be set to, or no person's: never advised (nor kept to the dial's ends)
             const bool ready = last_.why == ipd::Why::Ready;
             const bool odd = ready && !(last_.mm >= kHumanMinMm && last_.mm <= kHumanMaxMm);
             const bool outside = ready && !(last_.mm >= kAdviseMinMm && last_.mm < kAdviseMaxMm);
             // (further from the setting than was measured right, with the dial away from the middle: the middle first)
-            const bool farOff = ready && !odd && !outside && known && std::fabs(last_.mm - settingMm) > kFarOffMm &&
-                                std::fabs(settingMm - kDialMiddleMm) > kMiddleSlackMm;
+            const bool farOff = ready && !odd && !outside && offMiddle && std::fabs(last_.mm - settingMm) > kFarOffMm;
             if (odd || outside || farOff) {
                 char text[96];
                 std::snprintf(text, sizeof(text), "estimate %.1f mm, set %s mm", last_.mm, settingText(settingMm).c_str());
@@ -318,7 +334,7 @@ Tick Screen::tick(double now, double settingMm) {
     // (what the page says is kept: gone with the results, once the headset was off for kForgetSec)
     const bool keeps = view_.phase == Phase::Prepare || view_.phase == Phase::Failed;
     view_.kept = keeps && !results_.empty() ? ipd::targetMm(averageMm(results_)) : 0;
-    view_.rangeHighMm = rangeHighMm();
+    view_.rangeHighMm = rangeHighMm() - kStartInsideMm;
     // (the numbers whenever the window had frames: also when all were left out, Why::IrisOff)
     if (before == Phase::Measuring && view_.phase != before && last_.seen[0] + last_.seen[1] > 0) {
         view_.numbers = ipd::detailText(last_);
@@ -332,8 +348,8 @@ Tick Screen::tick(double now, double settingMm) {
     } else {
         const std::string key = std::to_string(static_cast<int>(view_.phase)) + "/" +
                                 std::to_string(static_cast<int>(view_.failure)) + "/" + std::to_string(view_.target) +
-                                "/" + std::to_string(view_.matched) + "/" + std::to_string(view_.narrower) + "/" +
-                                settingText(settingMm);
+                                "/" + std::to_string(view_.matched) + "/" + std::to_string(view_.narrower) +
+                                std::to_string(view_.eyesWanted) + "/" + settingText(settingMm);
         if (key != captionKey_) {
             captionKey_ = key;
             captionSince_ = now;
@@ -357,7 +373,9 @@ std::string caption(const UiText& t, const View& v) {
     switch (v.phase) {
         case Phase::Closed: return "";
         // (the same words the second time too: "once more" is only clear beside the page's text)
-        case Phase::Prepare: return fill(v.narrower ? t.ipdNarrowFormat : t.ipdWidenFormat, middle) + now;
+        case Phase::Prepare:
+            if (v.eyesWanted) return t.ipdPrepareEyes;
+            return fill(v.narrower ? t.ipdNarrowFormat : t.ipdWidenFormat, middle) + now;
         case Phase::Measuring: return v.overtime ? t.ipdStillLookDot : t.ipdLookDot;
         case Phase::Result: return pageTitle(t, v) + now;
         case Phase::Failed: return t.ipdFailedCaption;
@@ -384,6 +402,7 @@ std::string pageText(const UiText& t, const View& v) {
     switch (v.phase) {
         case Phase::Closed: return "";
         case Phase::Prepare:
+            if (v.eyesWanted) return t.ipdPrepareEyes;
             if (v.kept > 0) return fill(t.ipdAgainHowFormat, std::to_string(v.kept), middle);
             return fill(t.ipdPrepareHowFormat, middle);
         case Phase::Measuring: return v.overtime ? t.ipdStillMeasuring : t.ipdMeasuringHow;
@@ -439,8 +458,8 @@ std::string logLine(const View& v) {
         case Phase::Closed: return "closed";
         case Phase::Prepare:
             // Why it waits for the dial (none: it had not begun), and what it waits for
-            std::snprintf(text, sizeof(text), "waiting for the dial: set %s mm, to %d mm (measures at %.1f-%.1f)",
-                          settingText(v.settingMm).c_str(), kDialMiddleMm, kRangeLowMm, v.rangeHighMm);
+            std::snprintf(text, sizeof(text), "waiting for the dial: set %s mm, to %d mm (starts at %.1f-%.1f)",
+                          settingText(v.settingMm).c_str(), kDialMiddleMm, kStartLowMm, v.rangeHighMm);
             line = text;
             if (!v.detail.empty()) line += "; " + v.detail;
             break;

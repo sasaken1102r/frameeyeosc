@@ -601,9 +601,9 @@ void theAnswerIsTheWearsAverage() {
     std::mt19937 rng(18);
     const UiText& en = uiText(Language::En);
     ipd_screen::Screen s;
-    // Three measurements in one wear, each off by a little of its own (about 63.7, 65.3 and 64.8)
+    // Three measurements in one wear, each off by a little of its own (about 65.2, 66.8 and 66.3)
     const double near = ipd::nearCorrectionMm(64.0, ipd_screen::kDotDistanceM);
-    const double apart[3] = {63.0, 64.55, 64.05};
+    const double apart[3] = {64.5, 66.05, 65.55};
     double sum = 0.0;
     for (int i = 0; i < 3; ++i) {
         const Run run = steadyAt(s, apart[i], 64.0 + 2.0 * i, 12.0, rng, 100.0 * i);
@@ -617,9 +617,9 @@ void theAnswerIsTheWearsAverage() {
     }
     CHECK(s.results().size() == 3 && ipd_screen::basisLine(en, s.view()) == "Average of 3 measurements since you put the headset on");
     CHECK(ipd_screen::basisLine(uiText(Language::Ja), s.view()) == "かぶってから測った 3 回の平均");
-    // The advice is the average's: 65 (64.6), said so though this one alone read 64.8 at 68.0
+    // The advice is the average's: 66 (66.1), said so though this one alone read 66.3 at 68.0
     const std::string line = ipd_screen::logLine(s.view());
-    CHECK(line.find("set it to 65 (advised; average 64.6 mm of 3 [63.7 65.3 64.8], set 68.0 mm; this one 64.8 mm, frames ") == 0);
+    CHECK(line.find("set it to 66 (advised; average 66.1 mm of 3 [65.2 66.8 66.3], set 68.0 mm; this one 66.3 mm, frames ") == 0);
     // Closing and opening again keeps them
     s.close();
     s.tick(400.0, 64.0);

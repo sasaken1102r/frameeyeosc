@@ -272,9 +272,9 @@ const R_PRIOR_S: f64 = 10.0;
 /// LENS_RELEARN_S (`lens_nopupil`): a shut eye's lid skin would make the brightest column and so the levels (the
 /// closed-eye rule's, the pupil's thresholds), and someone asleep in the headset would have the edge learnt again
 /// every 20 s all night. A mean image started over takes every frame, and its edge is in use from its first (one
-/// frame's edge for 0.5 s, as at a wear's start): a guest recording after 30 s of that HMD lost her right eye's pupil
+/// frame's edge for 0.5 s, as at a wear's start): a guest recording after 30 s of that HMD lost the right eye's pupil
 /// for 75 s (0 to 14% of the frames, 96 to 100% this way) when the new edge waited for 4 frames, or skipped the frames
-/// that read closed: on the empty HMD's edge a little longer, false pupils made her open eye read closed, so the edge
+/// that read closed: on the empty HMD's edge a little longer, false pupils made the open eye read closed, so the edge
 /// was never learnt again. Eyes shut right after it starts over are learnt from until the pupil is found again, which
 /// starts it over once more. An eye that reads closed for want of the right open references is held only until
 /// LENS_SHUT_S. Of the 48 worn recordings replayed alone, 43 give the same bytes; 5 (2026-10-09, an eye without its
@@ -1679,6 +1679,8 @@ impl EyeEngine {
             self.inner_open = LongMedian::new(PUPIL_OPEN_S);
             self.ba_open = LongMedian::new(PUPIL_OPEN_S);
             self.small_box.clear();
+            // (the running limbus radius came from the same false pupils; only the panel's IPD goes by it)
+            self.limbus_est = LongMedian::new(LIMBUS_REF_S);
         }
     }
 
@@ -5747,16 +5749,22 @@ mod tests {
         let small_whole = RefusedFor { small: true, large: false, pale: false, part: false, vis: 1.0 };
         let large_whole = RefusedFor { small: false, large: true, pale: false, part: false, vis: 0.9 };
         // (the vote alone, in an engine waiting as after a relearn)
-        let waiting = || EyeEngine { lens_refs_pending: true, ..EyeEngine::default() };
+        // (with a running limbus radius from before, which goes with them)
+        let waiting = || {
+            let mut e = EyeEngine { lens_refs_pending: true, ..EyeEngine::default() };
+            (0..LIMBUS_REF_MIN).for_each(|_| e.limbus_est.push(70.0, 30.0));
+            assert_eq!(e.limbus_ref(), Some(70.0));
+            e
+        };
         for wrong in [pale, small_whole, large_whole] {
             assert!(wrong.refs_wrong());
             let mut e = waiting();
             for k in 0..run_n - 1 {
                 e.refs_vote(true, (k % 2 == 0).then_some(wrong), run_n);
             }
-            assert_eq!(e.lens_restarts().1, 0, "not before a whole run");
+            assert_eq!((e.lens_restarts().1, e.limbus_ref()), (0, Some(70.0)), "not before a whole run");
             e.refs_vote(true, None, run_n);
-            assert_eq!(e.lens_restarts().1, 1, "{wrong:?}");
+            assert_eq!((e.lens_restarts().1, e.limbus_ref()), (1, None), "{wrong:?}");
         }
         // ... but not when as many refusals were the lids' (a lid cut and a wrong reference in turn: a quarter each)
         let mut e = waiting();

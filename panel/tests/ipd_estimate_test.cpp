@@ -148,7 +148,7 @@ void theCamerasFollowTheDial() {
     CHECK(near(ipd::cameraPosition(g.eye[0], lo + ipd::kIpdDataSpanMm).x, -17.0, 1e-9));
     CHECK(near(ipd::cameraPosition(g.eye[1], lo + 5.0).x, 14.1, 1e-9));
     CHECK(near(ipd::cameraPosition(g.eye[1], lo + 5.0).y, -14.45, 1e-9));
-    // (pinned by the developer's ruler: 1.3 mm below the first guess of 60)
+    // (pinned by a ruler: 1.3 mm below the first guess of 60)
     CHECK(near(lo, 58.7, 1e-9));
 }
 

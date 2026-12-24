@@ -476,9 +476,9 @@ struct DeveloperError {
 /**
  * The developer's errors, in GazeSource's order: each the median over the developer's five gaze error checks with the
  * current methods (December 2026: after the pupil position's glint-slip correction and the eyeball map; each check
- * right after a whole eye fit), taken from those checks' measure.json "sources". Valve 3.16-8.51° (13-15 places), the
- * pupil position 1.16-3.04° (13-14 places). None for the eyeball: it counted at only 4-10 of the 15 places in those
- * checks (below kRecommendShare of Valve's), so its number isn't comparable with the others.
+ * right after a whole eye fit), taken from those checks' measure.json "sources". None for the eyeball: it counted at
+ * too few of the places in those checks (below kRecommendShare of Valve's), so its number isn't comparable with the
+ * others.
  */
 constexpr DeveloperError kDeveloperErrors[kGazeSourceCount] = {{true, 5.19}, {false, 0.0}, {true, 1.55}};
 

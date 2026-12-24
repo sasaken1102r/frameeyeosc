@@ -744,7 +744,7 @@ impl EyeCal {
             return none("the pupil moved along one line only".to_owned(), cells_of(&pairs));
         };
         // (an eye's pair follows its pupil about half way; far from that, the pair was another two LEDs' at some of
-        // the fit's places: on the developer's eyes the pair is seen at 3 or 4 of its dots only, so one such place
+        // the fit's places: on some eyes the pair is seen at only a few of its dots, so one such place
         // moves the fit's K a lot)
         let (k, from, cells_k, cells) = if k_passes(fit_k) {
             (fit_k, KFrom::Fit, None, Vec::new())

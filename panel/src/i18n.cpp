@@ -244,6 +244,7 @@ UiText makeJapanese() {
     t.ipdWidenFormat = "ダイヤルを %s mm まで広げてね";
     t.ipdNarrowFormat = "ダイヤルを %s mm まで狭めてね";
     t.ipdPrepareHowFormat = "%s mm になったら自動で始まるよ。あなたに合う幅は、測ったあとに教えるね";
+    t.ipdPrepareEyesTitle = "ダイヤルは OK！";
     t.ipdPrepareEyes = "目が見えたら始まるよ。まっすぐ前を見てね";
     t.ipdAgainWidenFormat = "もう一回 %s mm に広げてね";
     t.ipdAgainNarrowFormat = "もう一回 %s mm に狭めてね";
@@ -1810,6 +1811,7 @@ UiText makeEnglish() {
     t.ipdWidenFormat = "Widen the dial to %s mm";
     t.ipdNarrowFormat = "Narrow the dial to %s mm";
     t.ipdPrepareHowFormat = "At %s mm it starts by itself. It tells you the width that fits you after measuring";
+    t.ipdPrepareEyesTitle = "The dial is set";
     t.ipdPrepareEyes = "It starts once it sees your eyes. Look straight ahead";
     t.ipdAgainWidenFormat = "Widen the dial to %s mm once more";
     t.ipdAgainNarrowFormat = "Narrow the dial to %s mm once more";

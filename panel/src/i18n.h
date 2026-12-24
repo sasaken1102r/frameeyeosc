@@ -256,6 +256,7 @@ struct UiText {
     const char* ipdWidenFormat;      ///< the dial narrower than it measures: widen it (%s to where; big line, and in the view)
     const char* ipdNarrowFormat;     ///< ...wider: narrow it
     const char* ipdPrepareHowFormat;  ///< ...under it: it starts by itself there (%s)
+    const char* ipdPrepareEyesTitle; ///< ...the page's title while the dial is there, but the eyes aren't seen
     const char* ipdPrepareEyes;      ///< ...instead, and in the view: the dial is there, but the eyes aren't seen
     const char* ipdAgainWidenFormat;  ///< ...the page's big line with an earlier result kept: widen it once more
     const char* ipdAgainNarrowFormat;  ///< ...narrow it once more

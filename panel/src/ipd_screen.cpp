@@ -388,6 +388,7 @@ std::string pageTitle(const UiText& t, const View& v) {
     switch (v.phase) {
         case Phase::Closed: return "";
         case Phase::Prepare:
+            if (v.eyesWanted) return t.ipdPrepareEyesTitle;
             if (v.kept > 0) return fill(v.narrower ? t.ipdAgainNarrowFormat : t.ipdAgainWidenFormat, middle);
             return fill(v.narrower ? t.ipdNarrowFormat : t.ipdWidenFormat, middle);
         case Phase::Measuring: return t.ipdLookDot;

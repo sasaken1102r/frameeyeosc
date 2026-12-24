@@ -516,8 +516,11 @@ void waitingForTheEyesItSaysSo() {
     l.hold(ipd_screen::kEyesSec - 0.1, 64.0);
     const ipd_screen::View& v = l.s.view();
     CHECK(!v.eyesWanted && ipd_screen::pageText(ja, v) == dialText);
+    CHECK(ipd_screen::pageTitle(ja, v) == "ダイヤルを 64 mm まで広げてね");
     l.hold(0.2, 64.0);
     CHECK(v.eyesWanted && l.pages == "prepare" && l.cues.empty() && l.dots == 0);
+    // (the title no longer asks for the dial: it is there)
+    CHECK(ipd_screen::pageTitle(ja, v) == "ダイヤルは OK！" && ipd_screen::pageTitle(en, v) == "The dial is set");
     CHECK(ipd_screen::pageText(ja, v) == "目が見えたら始まるよ。まっすぐ前を見てね");
     CHECK(ipd_screen::caption(ja, v) == ipd_screen::pageText(ja, v));
     CHECK(ipd_screen::pageText(en, v) == "It starts once it sees your eyes. Look straight ahead");
@@ -544,6 +547,7 @@ void waitingForTheEyesItSaysSo() {
         CHECK(!c.s.tick(c.t + ipd_screen::kCaptionHoldSec + 0.1, 64.0).showCaption);
         CHECK(c.s.tick(c.t + ipd_screen::kCaptionHoldSec + 1.0, 62.0).showCaption && !c.s.view().eyesWanted);
         CHECK(ipd_screen::pageText(ja, c.s.view()) == dialText);
+        CHECK(ipd_screen::pageTitle(ja, c.s.view()) == "ダイヤルを 64 mm まで広げてね");
     }
     // A blink, or two in a row: never says so, and starts kStillSec after the last
     for (const int blinks : {1, 2}) {
@@ -605,6 +609,7 @@ void waitingForTheEyesItSaysSo() {
         k.worn = 0;
         k.hold(2.5, 64.0);
         CHECK(k.s.view().eyesWanted && k.s.view().kept == 61);
+        CHECK(ipd_screen::pageTitle(ja, k.s.view()) == ja.ipdPrepareEyesTitle);
         CHECK(ipd_screen::pageText(ja, k.s.view()) == ja.ipdPrepareEyes && k.s.backToResult());
         CHECK(!k.s.view().eyesWanted);
     }

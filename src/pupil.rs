@@ -659,7 +659,6 @@ impl PupilGaze {
     /// Compare for the journal (Back): `target` the gaze from eyecam-rec's own pupils (None: none in this sample), before
     /// anything is learnt from the sample. `usable`: a sample the turn could be learnt from.
     fn compare_back(&mut self, time: f64, maps: &[EyeMap; 2], target: Option<[f32; 2]>, valve: [f32; 2], usable: bool) {
-        self.back = None;
         if let Some(target) = target {
             let without = self.own_at.replace(time).map_or(0.0, |last| time - last);
             if without >= BACK_LEAST_S {
@@ -732,6 +731,12 @@ impl PupilGaze {
         frozen: [bool; 2],
         pupils: Option<Pupils>,
     ) -> Step {
+        // The journal's comparison is told with one sample only, whichever source takes the next. With another than
+        // step_pupils there is nothing to compare, and the time spent with it is not one without the pupils
+        self.back = None;
+        if pupils.is_none() {
+            (self.own_at, self.comparing) = (None, None);
+        }
         let mut apart_now = false;
         // A frozen eye (the eyeball source: by its pupil alone for a while, eyeball.rs FROZEN_S) is not used: one left,
         // it with the last learnt difference (of any age; learnt only while both eyes went by their ellipse); none
@@ -892,6 +897,7 @@ impl PupilGaze {
     /// The pupil source left (gaze_source "valve", or the map gone): the gaze as last given eases to the eye server's
     /// gaze (`valve`, degrees) over BLEND_S, then None (and everything starts over). None at once if nothing went out.
     pub fn fade(&mut self, time: f64, valve: [f32; 2]) -> Option<[f32; 2]> {
+        self.back = None;
         let out = self.out?;
         if self.last_time.is_some_and(|last| time < last) {
             self.reset();
@@ -1533,6 +1539,66 @@ mod tests {
         // test begins
         for (gone, back, shut, held) in [(5.0, 450, 0, false), (60.0, 10, 0, false), (60.0, 450, 300, false), (60.0, 450, 0, true)] {
             assert!(told(gone, back, 0, shut, held).is_empty(), "{gone} {back} {shut} {held}");
+        }
+    }
+
+    #[test]
+    fn the_comparison_is_told_once_whichever_source_takes_the_next_sample() {
+        let maps = [IDENTITY; 2];
+        let g = [-14.0, 8.0];
+        let valve = turned_valve(g);
+        // Learnt, a minute without the pupils, and back until the comparison is told
+        let mut gaze = PupilGaze::default();
+        let mut time = 0.0;
+        for i in 0..2700 {
+            time = i as f64 * DT;
+            let g = about(i);
+            gaze.step_pupils(time, &maps, [Some(g); 2], [None; 2], [true; 2], turned_valve(g), true, false);
+        }
+        let learnt = (gaze.clone(), time);
+        for _ in 0..5400 {
+            time += DT;
+            gaze.step_pupils(time, &maps, [None; 2], [None; 2], [true; 2], valve, true, false);
+        }
+        for _ in 0..90 {
+            time += DT;
+            gaze.step_pupils(time, &maps, [Some(g); 2], [None; 2], [true; 2], valve, true, false);
+            if gaze.back().is_some() {
+                break;
+            }
+        }
+        assert!(gaze.back().is_some());
+        time += DT;
+        // The next sample by the pupils again, the eyeball filter's angles, the eye server's pairs, or the eye server
+        let next: [(&str, fn(&mut PupilGaze, f64, [f32; 2], [f32; 2])); 4] = [
+            ("pupils", |gaze, time, g, valve| {
+                gaze.step_pupils(time, &[IDENTITY; 2], [Some(g); 2], [None; 2], [true; 2], valve, true, false);
+            }),
+            ("eyes", |gaze, time, g, valve| {
+                gaze.step_eyes(time, &[IDENTITY; 2], [Some(g); 2], [true; 2], valve, false, [true; 2], [false; 2]);
+            }),
+            ("pairs", |gaze, time, g, valve| {
+                gaze.step(time, &[IDENTITY; 2], &extra(g, g), [true; 2], valve);
+            }),
+            ("valve", |gaze, time, _, valve| {
+                assert!(gaze.fade(time, valve).is_some());
+            }),
+        ];
+        for (name, next) in next {
+            let mut gaze = gaze.clone();
+            next(&mut gaze, time, g, valve);
+            assert_eq!(gaze.back(), None, "{name}");
+        }
+        // A minute by the filter's angles is not one without the pupils
+        let (mut gaze, mut time) = learnt;
+        for _ in 0..5400 {
+            time += DT;
+            gaze.step_eyes(time, &maps, [Some(g); 2], [true; 2], valve, false, [true; 2], [false; 2]);
+        }
+        for _ in 0..450 {
+            time += DT;
+            gaze.step_pupils(time, &maps, [Some(g); 2], [None; 2], [true; 2], valve, true, false);
+            assert_eq!(gaze.back(), None);
         }
     }
 

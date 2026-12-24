@@ -139,6 +139,14 @@ bool otherDotPose(const Packet& packet, double ipd, double distance, Pose& out) 
     return true;
 }
 
+bool valveRawDotPose(const Packet& packet, double ipd, double distance, Pose& out) {
+    const float x = packet.rawGaze[4];
+    const float y = packet.rawGaze[5];
+    if (!(std::fabs(x) < 1.0f && std::fabs(y) < 1.0f)) return false;
+    out = dotPose(x, y, 0, ipd, distance);
+    return true;
+}
+
 Pose dotPose(double x, double y, int eye, double ipd, double distance) {
     const double scale = 45.0 * M_PI / 180.0;
     // The ray the tracker's angles describe, from the eye

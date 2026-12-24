@@ -1316,9 +1316,10 @@ void testGazeRingsRow(const FontSet& fonts) {
 }
 
 /**
- * Advanced > Debug tools: "Other gaze too" (gaze_debug_dots_compare) under the rings, lined up with them; pressable only
- * with the dots on and a pupil map; beside it which dot is which (Valve's or the pupils' by gaze_source), or why it
- * can't be pressed. With PANEL_TEST_PNG_DIR set, the page is drawn to PNGs there too.
+ * Advanced > Debug tools: the other gaze source's chip (gaze_debug_dots_compare) on the "Extra dots" row under the rings,
+ * right of the Valve raw chip; pressable only with the dots on and a pupil map (the eyeball sent), grey otherwise with
+ * why on the row's hint line; its words say whose gaze it is (the pupils' or Valve's by gaze_source). With
+ * PANEL_TEST_PNG_DIR set, the page is drawn to PNGs there too.
  */
 void testGazeCompareRow(const FontSet& fonts) {
     const char* pngDir = std::getenv("PANEL_TEST_PNG_DIR");
@@ -1346,16 +1347,19 @@ void testGazeCompareRow(const FontSet& fonts) {
             panel.setAdvPage(AdvPage::Tools);
             panel.render(m);
             const std::vector<EyePanel::HitArea> compare = hits(panel, PanelAction::SetBool, key::kGazeDebugDotsCompare);
+            const std::vector<EyePanel::HitArea> raw = hits(panel, PanelAction::SetBool, key::kGazeDebugDotsValveRaw);
             const std::vector<EyePanel::HitArea> rings = hits(panel, PanelAction::SetBool, key::kGazeDebugRings);
             const bool usable = setup == 1 || setup == 2;
-            CHECK(compare.size() == (usable ? 2u : 0u));
-            if (usable && compare.size() == 2 && rings.size() == 2) {
-                CHECK(compare[0].hit.arg == 1 && compare[1].hit.arg == 0);
-                for (size_t i = 0; i < 2; ++i) {
-                    CHECK(std::fabs(compare[i].x - rings[i].x) < 0.5 && std::fabs(compare[i].w - rings[i].w) < 0.5);
-                    CHECK(compare[i].y >= rings[i].y + rings[i].h);
-                }
+            CHECK(compare.size() == (usable ? 1u : 0u));
+            CHECK(raw.size() == (setup != 3 ? 1u : 0u));
+            if (usable && compare.size() == 1 && raw.size() == 1 && rings.size() == 2) {
+                // On: pressing it turns it off; on the raw chip's row, right of it, inside the card
+                CHECK(compare[0].hit.arg == 0);
+                CHECK(compare[0].y >= rings[0].y + rings[0].h && std::fabs(compare[0].y - raw[0].y) < 0.5);
+                CHECK(raw[0].x <= rings[0].x && rings[0].x - raw[0].x < 8);
+                CHECK(compare[0].x >= raw[0].x + raw[0].w && compare[0].x + compare[0].w <= 1154);
             }
+            CHECK(panel.advancedMaxScroll() == 0.0);
             for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 680);
             const char* names[4] = {"nomap", "valve", "pupil_eyes", "dotsoff"};
             if (pngDir != nullptr) {
@@ -1367,14 +1371,86 @@ void testGazeCompareRow(const FontSet& fonts) {
 }
 
 /**
+ * Advanced > Debug tools: the Valve raw chip (gaze_debug_dots_valve_raw) first on the "Extra dots" row under the rings,
+ * lined up with them, the same place whether the other gaze source's chip is there, grey or not drawn (as its row was
+ * not: with Valve's gaze and the developer's checks hidden); pressable only
+ * with the dots on, whatever the gaze source and with or without a map or the developer's checks; pressing it turns it
+ * on or off. The page never scrolls and "Measure gaze error" stays under the row. With PANEL_TEST_PNG_DIR set, the
+ * page is drawn to PNGs there too.
+ */
+void testGazeValveRawRow(const FontSet& fonts) {
+    const char* pngDir = std::getenv("PANEL_TEST_PNG_DIR");
+    for (const Language language : {Language::Ja, Language::En}) {
+        const std::string lang = language == Language::Ja ? "ja" : "en";
+        double rawX = -1.0;
+        for (const int setup : {0, 1, 2, 3, 4, 5}) {
+            // 0: Valve, no map, the developer's checks hidden (no other chip), the raw dot off; 1: a map, the checks
+            // shown, on; 2: the eyeball sent, the checks hidden, on; 3: the checks shown without a map (the other chip
+            // grey), on; 4: the dots off, the checks hidden; 5: the dots off, the checks shown
+            EyePanel panel(fonts);
+            panel.setDevTools(setup == 1 || setup == 3 || setup == 5);
+            PanelModel m = modelWith(Lids::Both, true);
+            m.language = language;
+            const bool dots = setup < 4;
+            m.config.root.set(key::kGazeDebugDots, JsonValue::makeBool(dots));
+            m.config.root.set(key::kGazeDebugDotsValveRaw, JsonValue::makeBool(setup != 0));
+            if (setup == 1 || setup == 2) {
+                for (const auto& eye : kPupilMapKeys) {
+                    for (const char* name : eye) m.config.root.set(name, JsonValue::makeNumber(100.0));
+                }
+            }
+            if (setup == 2) {
+                m.config.root.set(key::kGazeSource, JsonValue::makeString(kGazeSources[2]));
+                m.status.eyeball = "in_use";
+            }
+            panel.setTab(PanelTab::Advanced);
+            panel.setAdvPage(AdvPage::Tools);
+            panel.render(m);
+            const std::vector<EyePanel::HitArea> raw = hits(panel, PanelAction::SetBool, key::kGazeDebugDotsValveRaw);
+            const std::vector<EyePanel::HitArea> rings = hits(panel, PanelAction::SetBool, key::kGazeDebugRings);
+            const std::vector<EyePanel::HitArea> compare = hits(panel, PanelAction::SetBool, key::kGazeDebugDotsCompare);
+            const std::vector<EyePanel::HitArea> measure = hits(panel, PanelAction::MeasureStart);
+            CHECK(raw.size() == (dots ? 1u : 0u));
+            CHECK(compare.size() == (setup == 1 || setup == 2 ? 1u : 0u));
+            CHECK(panel.advancedMaxScroll() == 0.0);
+            if (raw.size() == 1 && rings.size() == 2) {
+                CHECK(raw[0].hit.arg == (setup == 0 ? 1 : 0));
+                CHECK(raw[0].x <= rings[0].x && rings[0].x - raw[0].x < 8 && raw[0].y >= rings[0].y + rings[0].h);
+                // The same place whatever the other chip does
+                if (rawX < 0) rawX = raw[0].x;
+                CHECK(std::fabs(raw[0].x - rawX) < 0.5);
+                if (measure.size() == 1) CHECK(measure[0].y >= raw[0].y + raw[0].h);
+            }
+            for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 680);
+            // Pressing it the other way round
+            if (setup == 1) {
+                m.config.root.set(key::kGazeDebugDotsValveRaw, JsonValue::makeBool(false));
+                panel.render(m);
+                const std::vector<EyePanel::HitArea> off = hits(panel, PanelAction::SetBool, key::kGazeDebugDotsValveRaw);
+                CHECK(off.size() == 1 && off[0].hit.arg == 1);
+                m.config.root.set(key::kGazeDebugDotsValveRaw, JsonValue::makeBool(true));
+                panel.render(m);
+            }
+            const char* names[6] = {"valve_off", "dev_map_on", "eyeball_on", "dev_nomap_on", "dotsoff", "dev_dotsoff"};
+            if (pngDir != nullptr) {
+                panel.writePng(std::string(pngDir) + "/tools_valveraw_" + names[setup] + "_" + lang +
+                               "_2026-12-13_16-00-00.png");
+            }
+        }
+    }
+}
+
+/**
  * A made-up gaze error check, run through gaze_measure::Session at 90 samples a second: Valve off by about (-7.6,
  * +2.4) and more at the right, the pupils by about (+0.5, -0.3), one place where only the left pupil was seen.
  * @param mapped with a pupil map
  * @param stopAfter stop after this many places (-1: the whole run)
  * @param easingPlaces the pupils easing all through the first this many places (their samples not scored)
+ * @param own with the camera sources' own gazes (FEOS) too: the eyeball off by about (+1.4, 0), the pupil position by
+ *     about (+0.4, -0.2)
  * @return the check's view
  */
-gaze_measure::View madeUpMeasure(bool mapped, int stopAfter = -1, int easingPlaces = 0) {
+gaze_measure::View madeUpMeasure(bool mapped, int stopAfter = -1, int easingPlaces = 0, bool own = false) {
     using namespace gaze_measure;
     Session session;
     double now = 10.0;
@@ -1398,6 +1474,16 @@ gaze_measure::View madeUpMeasure(bool mapped, int stopAfter = -1, int easingPlac
             sample.pupilBlending = index >= 0 && index < easingPlaces;
             sample.pupil[0] = static_cast<float>((g[0] + 0.5 + 0.03 * g[1]) / 45);
             sample.pupil[1] = static_cast<float>((g[1] - 0.3 - 0.04 * g[0]) / 45);
+        }
+        if (own) {
+            sample.ownCame = true;
+            const double off[2][2] = {{1.4, 0.0}, {0.4, -0.2}};
+            for (int k = 0; k < 2; ++k) {
+                sample.own[k].present = true;
+                sample.own[k].state = PupilState::Pupil;
+                sample.own[k].gaze[0] = static_cast<float>((g[0] + off[k][0]) / 45);
+                sample.own[k].gaze[1] = static_cast<float>((g[1] + off[k][1]) / 45);
+            }
         }
         session.add(now + 0.002, 1.79e9 + now, sample);
     }
@@ -1427,12 +1513,12 @@ void testMeasure(const FontSet& fonts) {
         EyePanel panel(fonts);
         panel.setTab(PanelTab::Advanced);
         panel.setAdvPage(AdvPage::Tools);
-        // The row: its button, under the compare row
+        // The row: its button, under the "Extra dots" row
         panel.render(m);
         std::vector<EyePanel::HitArea> start = hits(panel, PanelAction::MeasureStart);
         const std::vector<EyePanel::HitArea> compare = hits(panel, PanelAction::SetBool, key::kGazeDebugDotsCompare);
-        CHECK(start.size() == 1 && compare.size() == 2);
-        if (start.size() == 1 && compare.size() == 2) CHECK(start[0].y >= compare[0].y + compare[0].h);
+        CHECK(start.size() == 1 && compare.size() == 1);
+        if (start.size() == 1 && compare.size() == 1) CHECK(start[0].y >= compare[0].y + compare[0].h);
         for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 680);
         png(panel, "row");
         // ...not without frameeyeosc running, nor while an eye fit runs
@@ -1463,6 +1549,14 @@ void testMeasure(const FontSet& fonts) {
         panel.render(m);
         for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 680);
         png(panel, "result_eyeball");
+        // With the camera sources' own gazes: the same screen with a line for the three sources (as the Eye fit tab's
+        // cards show them), everything inside the card
+        m.measure = madeUpMeasure(true, -1, 0, true);
+        CHECK(m.measure.result.ownSeen && m.measure.result.own[0].positions == gaze_measure::kPositionCount);
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::MeasureClose).size() == 1);
+        for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 680);
+        png(panel, "result_sources");
         // With a map but the pupils' samples too few at some places (dashed there), then everywhere (Valve on every
         // sample, said so)
         m.measure = madeUpMeasure(true, -1, 6);
@@ -1810,6 +1904,298 @@ void testReseat(const FontSet& fonts) {
         caption(1, false, 0.7, 6, "reseat");
         caption(1, true, 0.0, 0, "waiting");
         caption(5, false, 1.0, 2, "dot");
+    }
+}
+
+/**
+ * The guest eye test's sheet as main.cpp fills it in, made up.
+ * @param stage the screen
+ * @return the sheet
+ */
+guest_test::Sheet madeUpGuest(guest_test::Stage stage) {
+    guest_test::Sheet g;
+    g.stage = stage;
+    g.label = "guest-3";
+    g.freeBytes = 41'800'000'000LL;
+    g.eyeData = true;
+    g.videoOk = true;
+    g.holdKnown = true;
+    g.held = true;
+    const char* names[3] = {"guest_2026-12-08_19-42-10", "guest_2026-12-08_19-30-55", "guest_2026-12-07_21-05-03"};
+    const char* results[3] = {"done", "stopped", "failed"};
+    for (int i = 0; i < 3; ++i) {
+        guest_test::Entry e;
+        e.name = names[i];
+        e.info.label = "guest-" + std::to_string(3 - i);
+        e.info.start = "2026-12-08 19:42:10 +0900";
+        e.info.result = results[i];
+        e.bytes = 7'900'000'000LL / (i + 1);
+        e.video = i < 2;
+        g.sessions.push_back(e);
+        g.sessionsBytes += e.bytes;
+    }
+    if (stage == guest_test::Stage::Running) {
+        g.test.phase = guest_test::Phase::Running;
+        g.test.step = 30;
+        g.test.stepLeft = 1.7;
+        g.test.video = guest_test::VideoState::On;
+    }
+    if (stage == guest_test::Stage::Finished) {
+        g.test.phase = guest_test::Phase::Done;
+        g.test.stepsDone = static_cast<int>(guest_test::steps(false).size());
+        g.test.result.mapped = true;
+        g.test.result.eyeball = true;
+        g.test.result.valveTest = 1.9;
+        g.test.result.cameraTest = 3.4;
+        for (int i = 0; i < guest_test::kLookCount; ++i) {
+            g.test.result.looks[i].samples = g.test.result.looks[i].counted = 1000;
+            g.test.result.looks[i].seen[0] = 900 - 200 * i;
+            g.test.result.looks[i].seen[1] = 880 - 200 * i;
+            g.test.result.looks[i].usable = 990 - 250 * i;
+        }
+        g.dir = "/home/steamos/.local/state/frameeyeosc/guest/guest_2026-12-08_19-42-10";
+        g.info.ownerLines.assign(7, "SAME");
+        g.info.coreHold = "yes";
+        g.info.video = "video/rec_2026-12-08_19-43-11";
+    }
+    return g;
+}
+
+/**
+ * Advanced > Debug tools: "Guest eyes" beside Eye recording's "Start recording" (developer only, while eyecam-rec runs;
+ * pressable while frameeyeosc runs and no other check does); its sheet in the tab's place: the setup (label, re-seat round, "Hand it over" only with
+ * eye data and room for the video, the sessions), the consent (no cross: "Agree and start" once frameeyeosc holds the
+ * owner's learning, "No thanks"), the run (only "Stop" and the tabs), the result (the owner's files the same or which
+ * changed), the list (a "Delete" per session) and its confirmation; every button inside the card; the steps' captions.
+ * With PANEL_TEST_PNG_DIR set, each to a PNG there.
+ */
+void testGuest(const FontSet& fonts) {
+    using guest_test::Stage;
+    const auto withArg = [](const EyePanel& panel, PanelAction action, int arg) {
+        size_t n = 0;
+        for (const EyePanel::HitArea& area : hits(panel, action)) n += area.hit.arg == arg ? 1 : 0;
+        return n;
+    };
+    const char* pngDir = std::getenv("PANEL_TEST_PNG_DIR");
+    for (const Language language : {Language::Ja, Language::En}) {
+        const std::string lang = language == Language::Ja ? "ja" : "en";
+        const auto png = [&](const EyePanel& panel, const std::string& name) {
+            if (pngDir != nullptr) panel.writePng(std::string(pngDir) + "/guest_" + name + "_" + lang + "_2026-12-08_19-42-10.png");
+        };
+        const auto inside = [&](const EyePanel& panel) {
+            // (the left column's own buttons aside)
+            for (const EyePanel::HitArea& area : panel.hitAreas()) {
+                if (area.hit.action == PanelAction::Tab || area.x < 400) continue;
+                CHECK(area.x + area.w <= 1160 && area.y >= 100 && area.y + area.h <= 690);
+            }
+        };
+        PanelModel m = modelWith(Lids::Both, true);
+        m.language = language;
+        m.status.tracking = true;
+        EyePanel panel(fonts);
+        panel.setTab(PanelTab::Advanced);
+        panel.setAdvPage(AdvPage::Tools);
+        // The button: after Eye recording's "Start recording", in the same row, inside the card, the page not scrolled;
+        // only with the developer's checks, and while eyecam-rec runs
+        panel.render(m);
+        const std::vector<EyePanel::HitArea> open = hits(panel, PanelAction::GuestOpen);
+        const std::vector<EyePanel::HitArea> record = hits(panel, PanelAction::EyecamStart);
+        CHECK(open.size() == 1 && record.size() == 1);
+        if (open.size() == 1 && record.size() == 1) {
+            CHECK(open[0].y == record[0].y && open[0].x >= record[0].x + record[0].w);
+            CHECK(open[0].x + open[0].w <= 1154 && open[0].hit.arg == 0);
+        }
+        CHECK(panel.advancedMaxScroll() == 0.0);
+        png(panel, "row");
+        panel.setDevTools(false);
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestOpen).empty() && hits(panel, PanelAction::EyecamStart).size() == 1);
+        panel.setDevTools(true);
+        panel.render(modelWith(Lids::Both, false));
+        CHECK(hits(panel, PanelAction::GuestOpen).empty());
+        PanelModel stopped = m;
+        stopped.status.running = false;
+        panel.render(stopped);
+        CHECK(hits(panel, PanelAction::GuestOpen).empty());
+        PanelModel pending = m;
+        pending.guest.videoPending = true;
+        panel.render(pending);
+        CHECK(hits(panel, PanelAction::GuestOpen).empty());
+        // The setup
+        m.guest = madeUpGuest(Stage::Setup);
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestHandOver).size() == 1);
+        CHECK(withArg(panel, PanelAction::GuestReseat, 1) == 1 && hits(panel, PanelAction::GuestClose).size() == 1);
+        CHECK(withArg(panel, PanelAction::GuestOpen, 1) == 1 && hits(panel, PanelAction::AdvancedPage).empty());
+        inside(panel);
+        png(panel, "setup");
+        m.guest.reseat = true;
+        panel.render(m);
+        CHECK(withArg(panel, PanelAction::GuestReseat, 0) == 1);
+        // ...without room for the video, or without eye data: no hand-over
+        m.guest.freeBytes = 6'400'000'000LL;
+        m.guest.videoOk = false;
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestHandOver).empty());
+        inside(panel);
+        png(panel, "setup_nospace");
+        m.guest = madeUpGuest(Stage::Setup);
+        m.guest.eyeData = false;
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestHandOver).empty());
+        // The consent: no cross; "Agree and start" once frameeyeosc holds the learning
+        m.guest = madeUpGuest(Stage::Consent);
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestAgree).size() == 1 && hits(panel, PanelAction::GuestDecline).size() == 1);
+        CHECK(hits(panel, PanelAction::GuestClose).empty());
+        inside(panel);
+        png(panel, "consent");
+        m.guest.held = false;
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestAgree).empty() && hits(panel, PanelAction::GuestDecline).size() == 1);
+        m.guest.holdKnown = false;
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestAgree).size() == 1);
+        png(panel, "consent_nohold");
+        // The run: only "Stop" and the tabs
+        m.guest = madeUpGuest(Stage::Running);
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestStop).size() == 1);
+        for (const EyePanel::HitArea& area : panel.hitAreas()) {
+            CHECK(area.hit.action == PanelAction::Tab || area.hit.action == PanelAction::GuestStop || area.x < 400);
+        }
+        png(panel, "running");
+        // The result, the owner's files the same; then one changed and the hold not seen
+        m.guest = madeUpGuest(Stage::Finished);
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestClose).size() == 2);
+        inside(panel);
+        png(panel, "done");
+        m.guest.ownerOk = false;
+        m.guest.ownerChanged = {"/home/steamos/.config/frameeyeosc/calibration"};
+        m.guest.info.coreHold = "no (a frameeyeosc without guest_hold)";
+        m.guest.videoPending = true;
+        panel.render(m);
+        inside(panel);
+        png(panel, "changed");
+        // The list, and a delete's confirmation over it
+        m.guest = madeUpGuest(Stage::List);
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestDelete).size() == 3 && withArg(panel, PanelAction::GuestDelete, 2) == 1);
+        inside(panel);
+        png(panel, "list");
+        m.guest.confirm = 1;
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestDelete).empty() && hits(panel, PanelAction::GuestDeleteConfirm).size() == 1);
+        CHECK(hits(panel, PanelAction::GuestDeleteCancel).size() == 1);
+        inside(panel);
+        png(panel, "delete");
+        // A session whose eye video is still in eyecam-rec's folder: listed as such, deletable
+        m.guest = madeUpGuest(Stage::List);
+        m.guest.sessions[1].video = false;
+        m.guest.sessions[1].videoLeft = "/home/steamos/eyecam/rec_2026-12-08_19-31-02";
+        panel.render(m);
+        CHECK(withArg(panel, PanelAction::GuestDelete, 1) == 1);
+        inside(panel);
+        png(panel, "list_left");
+        // ...and one whose owner's files changed once the hold was over: said in its row (in red, first)
+        const std::vector<uint8_t> unchanged = panel.toRgba();
+        m.guest.sessions[0].info.ownerAtRelease = "CHANGED (1 of 7)";
+        panel.render(m);
+        CHECK(panel.toRgba() != unchanged && withArg(panel, PanelAction::GuestDelete, 0) == 1);
+        inside(panel);
+        png(panel, "list_changed");
+        // The result with the eye cameras in use: the owner's relearn hint, everything still inside
+        m.guest = madeUpGuest(Stage::Finished);
+        m.guest.cameras = true;
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestClose).size() == 2);
+        inside(panel);
+        png(panel, "done_cameras");
+        // The left column while the owner's learning is held (the panel's hold, then frameeyeosc's until the headset
+        // is off, then a refused press): a line at its bottom, the eye preview's button still there; none without
+        m.guest = guest_test::Sheet();
+        panel.setTab(PanelTab::Lids);
+        const auto bottom = [&]() {
+            const std::vector<uint8_t> rgba = panel.toRgba();
+            const size_t stride = static_cast<size_t>(panel.width()) * 4;
+            return std::vector<uint8_t>(rgba.begin() + 615 * stride, rgba.begin() + 690 * stride);
+        };
+        panel.render(m);
+        const std::vector<uint8_t> free = bottom();
+        m.status.guestHold = true;
+        m.guestHeldHere = true;
+        panel.render(m);
+        const std::vector<uint8_t> heldHere = bottom();
+        CHECK(heldHere != free && hits(panel, PanelAction::PreviewOpen).size() == 1);
+        // (while the panel holds it: no release by hand)
+        CHECK(hits(panel, PanelAction::GuestReleaseAsk).empty());
+        png(panel, "held_line");
+        m.guestHeldHere = false;
+        m.status.guestHoldUntilOff = true;
+        panel.render(m);
+        const std::vector<uint8_t> untilOff = bottom();
+        CHECK(untilOff != free && untilOff != heldHere && hits(panel, PanelAction::PreviewOpen).size() == 1);
+        // (frameeyeosc waiting for the headset to come off: the card, the owner's release by hand on it)
+        CHECK(hits(panel, PanelAction::GuestReleaseAsk).size() == 1 && guestReleaseCardShown(m));
+        inside(panel);
+        png(panel, "held_until_off");
+        m.guestRefusedShown = true;
+        panel.render(m);
+        CHECK(bottom() != untilOff && hits(panel, PanelAction::GuestReleaseAsk).size() == 1);
+        inside(panel);
+        png(panel, "held_refused");
+        m.guestRefusedShown = false;
+        // ...pressed: owner only, two buttons
+        m.guestReleaseAsk = true;
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestReleaseAsk).empty());
+        CHECK(hits(panel, PanelAction::GuestReleaseCancel).size() == 1 &&
+              hits(panel, PanelAction::GuestReleaseConfirm).size() == 1);
+        CHECK(hits(panel, PanelAction::PreviewOpen).size() == 1);
+        inside(panel);
+        png(panel, "release_ask");
+        // ...confirmed: being ended, nothing to press
+        m.guestReleaseAsk = false;
+        m.guestReleasing = true;
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::GuestReleaseAsk).empty() && hits(panel, PanelAction::GuestReleaseConfirm).empty());
+        inside(panel);
+        png(panel, "releasing");
+        m.guestReleasing = false;
+        // ...frameeyeosc not running: its old status says nothing, its marker (still waiting) does
+        m.status.running = false;
+        PanelModel noCore = m;
+        noCore.status.guestHold = false;
+        noCore.status.guestHoldUntilOff = false;
+        panel.render(m);
+        const std::vector<uint8_t> stale = bottom();
+        CHECK(hits(panel, PanelAction::GuestReleaseAsk).empty() && !guestReleaseCardShown(m));
+        panel.render(noCore);
+        CHECK(stale == bottom());
+        m.guestMarker = true;
+        panel.render(m);
+        CHECK(bottom() != stale && hits(panel, PanelAction::GuestReleaseAsk).size() == 1);
+        m.guestMarker = false;
+        m.status = modelWith(Lids::Both, true).status;
+        m.status.tracking = true;
+        panel.setTab(PanelTab::Advanced);
+        // The captions under the dot: the start, a dot, narrowing, the re-seat waiting
+        const UiText& t = uiText(language);
+        std::vector<uint8_t> rgba;
+        const std::string dir = pngDir != nullptr ? std::string(pngDir) + "/" : std::string();
+        const std::vector<guest_test::Step>& plan = guest_test::steps(true);
+        const auto caption = [&](int step, bool waiting, const std::string& name) {
+            renderCaption(fonts, guest_test::instruction(t, plan[step], waiting), 0.6, 2, rgba,
+                          pngDir != nullptr ? dir + "guest_caption_" + name + "_" + lang + "_2026-12-08_19-42-10.png" : "");
+            CHECK(rgba.size() == static_cast<size_t>(kCaptionImageW) * kCaptionImageH * 4);
+        };
+        caption(0, false, "settle");
+        caption(1, false, "dot");
+        caption(28, false, "lids_how");
+        caption(30, false, "squint");
+        caption(32, false, "half");
+        caption(static_cast<int>(guest_test::steps(false).size()), true, "reseat_waiting");
     }
 }
 
@@ -2332,7 +2718,8 @@ void testRecords(const FontSet& fonts) {
 }
 
 void testRecordBars(const FontSet& fonts) {
-    // A failed fit: the bar under its box, once its record is written; pressing it shows the record on the Advanced tab
+    // A failed fit: "View record" in its box, once its record is written; pressing it shows the record on the Advanced
+    // tab
     {
         EyePanel panel(fonts);
         panel.setTab(PanelTab::EyeFit);
@@ -2344,14 +2731,14 @@ void testRecordBars(const FontSet& fonts) {
         m.records.lastFit = "fit_2026-10-06_20-45-09";
         panel.render(m);
         CHECK(hits(panel, PanelAction::RecordOpen).size() == 1);
-        CHECK(hits(panel, PanelAction::FitStart).size() == 1 && hits(panel, PanelAction::FitDetails).size() == 1);
+        CHECK(hits(panel, PanelAction::FitStart).size() == 1 && hits(panel, PanelAction::FitMenu).size() == 1);
         CHECK(press(panel, PanelAction::RecordOpen).action == PanelAction::RecordOpen);
         CHECK(panel.tab() == PanelTab::Advanced && panel.recordShown() == "fit_2026-10-06_20-45-09");
         CHECK(panel.advPage() == AdvPage::Trouble);
         panel.render(m);
         CHECK(press(panel, PanelAction::RecordBack).action == PanelAction::None);
         CHECK(panel.advPageShown() && panel.advPage() == AdvPage::Trouble);
-        // Stopped (no failure), or with "Fine-tune" open: no bar
+        // Stopped (no failure), or with "Fine-tune" open: no button
         panel.setTab(PanelTab::EyeFit);
         m.fit.failure = gaze_fit::Failure::Cancelled;
         panel.render(m);
@@ -2640,6 +3027,150 @@ void testToolNotice(const FontSet& fonts) {
     }
 }
 
+/**
+ * "Measure IPD": its button at the footer's left for everyone (not only with the developer's checks), and its page in
+ * place of the tab's while it is open (measuring, a result with the setting, couldn't measure): "Measure again" and
+ * "Close", nothing of the fit's; the lines under its dot. With PANEL_TEST_PNG_DIR the pages and lines as PNGs.
+ */
+void testIpdPage(const FontSet& fonts) {
+    const char* pngDir = std::getenv("PANEL_TEST_PNG_DIR");
+    for (const Language language : {Language::Ja, Language::En}) {
+        const std::string lang = language == Language::Ja ? "ja" : "en";
+        const UiText& t = uiText(language);
+        for (const bool dev : {false, true}) {
+            EyePanel panel(fonts);
+            panel.setDevTools(dev);
+            panel.setTab(PanelTab::EyeFit);
+            PanelModel m = modelWith(Lids::Valve, false);
+            m.language = language;
+            panel.render(m);
+            const std::vector<EyePanel::HitArea> open = hits(panel, PanelAction::IpdOpen);
+            const std::vector<EyePanel::HitArea> fit = hits(panel, PanelAction::FitStart);
+            CHECK(open.size() == 1 && fit.size() == 1);
+            if (open.size() != 1 || fit.size() != 1) continue;
+            // (at the footer's left, under everything else, inside the card)
+            CHECK(open[0].x <= 440 && open[0].y > fit[0].y + fit[0].h + 300 && open[0].y + open[0].h <= 676);
+            CHECK(open[0].hit.arg == 1);
+            if (dev) continue;
+            if (pngDir != nullptr) panel.writePng(std::string(pngDir) + "/ipd_button_" + lang + "_2026-12-11_09-45-00.png");
+            // Its page: each phase
+            const auto page = [&](const std::string& name) {
+                panel.render(m);
+                CHECK(hits(panel, PanelAction::IpdOpen).size() == 1 && hits(panel, PanelAction::IpdClose).size() == 1);
+                CHECK(hits(panel, PanelAction::FitStart).empty() && hits(panel, PanelAction::FitCenter).empty());
+                for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 680);
+                if (pngDir != nullptr) {
+                    panel.writePng(std::string(pngDir) + "/ipd_page_" + name + "_" + lang + "_2026-12-11_09-45-00.png");
+                }
+            };
+            m.ipd.phase = ipd_screen::Phase::Measuring;
+            m.ipd.progress = 0.6;
+            m.ipd.secondsLeft = 6;
+            m.ipd.settingMm = 63.9;
+            page("measuring");
+            // Past the usual time: still measuring, another line under the big one
+            const std::vector<uint8_t> usual = panel.toRgba();
+            m.ipd.overtime = true;
+            m.ipd.progress = 0.8;
+            m.ipd.secondsLeft = 12;
+            page("measuring_overtime");
+            CHECK(panel.toRgba() != usual);
+            m.ipd = ipd_screen::View();
+            m.ipd.phase = ipd_screen::Phase::Result;
+            m.ipd.target = 61;
+            m.ipd.estimateMm = 60.8;
+            m.ipd.settingMm = 63.9;
+            page("advise");
+            const std::vector<uint8_t> advise = panel.toRgba();
+            m.ipd.settingMm = 61.1;
+            m.ipd.matched = true;
+            page("matched");
+            CHECK(panel.toRgba() != advise);
+            // What the value rests on, under it: the wear's average, or from before (one result, several)
+            const auto basis = [&](const char* name, bool matched, std::vector<double> results, bool fromBefore) {
+                m.ipd.settingMm = matched ? 61.1 : 63.9;
+                m.ipd.matched = matched;
+                m.ipd.results = std::move(results);
+                m.ipd.fromBefore = fromBefore;
+                page(name);
+                return panel.toRgba();
+            };
+            CHECK(basis("one_result", false, {60.8}, false) == advise);
+            const std::vector<uint8_t> average = basis("average", false, {60.8, 60.6, 61.0}, false);
+            const std::vector<uint8_t> before = basis("before", false, {60.8}, true);
+            const std::vector<uint8_t> beforeAverage = basis("before_average", false, {60.8, 60.6, 61.0}, true);
+            CHECK(average != advise && before != advise && beforeAverage != before && beforeAverage != average);
+            m.ipd.failure = ipd_screen::Failure::Unsteady;
+            CHECK(basis("failed_before_average", false, std::vector<double>(12, 60.8), true) != beforeAverage);
+            m.ipd.failure = ipd_screen::Failure::None;
+            basis("average_matched", true, std::vector<double>(12, 60.8), false);
+            m.ipd = ipd_screen::View();
+            m.ipd.phase = ipd_screen::Phase::Failed;
+            m.ipd.failure = ipd_screen::Failure::Unsteady;
+            page("failed");
+            m.ipd.failure = ipd_screen::Failure::NoCameras;
+            page("failed_cameras");
+            const std::vector<uint8_t> cameras = panel.toRgba();
+            // The dial near its narrow end: why, and the middle first
+            m.ipd.failure = ipd_screen::Failure::DialEnd;
+            m.ipd.settingMm = 57.8;
+            page("failed_dial");
+            CHECK(panel.toRgba() != cameras);
+            // Too far from the estimate: why, and the middle first
+            const std::vector<uint8_t> dial = panel.toRgba();
+            m.ipd.failure = ipd_screen::Failure::FarOff;
+            m.ipd.settingMm = 69.6;
+            page("failed_faroff");
+            CHECK(panel.toRgba() != dial && panel.toRgba() != cameras);
+            // The iris radii read wrong with the dial away from the middle: as too far, the middle first
+            m.ipd.failure = ipd_screen::Failure::DialAway;
+            m.ipd.settingMm = 60.0;
+            page("failed_away");
+            CHECK(panel.toRgba() != cameras);
+            // The dial narrower than the middle with no result there yet: measure at the middle first
+            const std::vector<uint8_t> away = panel.toRgba();
+            m.ipd.failure = ipd_screen::Failure::MiddleFirst;
+            m.ipd.settingMm = 62.0;
+            page("failed_middle_first");
+            CHECK(panel.toRgba() != away);
+            m.ipd.failure = ipd_screen::Failure::OddValue;
+            m.ipd.settingMm = 64.0;
+            page("failed_odd");
+            // Closed: the tab as before
+            m.ipd = ipd_screen::View();
+            panel.render(m);
+            CHECK(hits(panel, PanelAction::IpdClose).empty() && hits(panel, PanelAction::FitStart).size() == 1);
+            // The lines under the dot
+            std::vector<uint8_t> rgba;
+            const std::string dir = pngDir != nullptr ? std::string(pngDir) + "/" : std::string();
+            ipd_screen::View v;
+            const auto line = [&](const std::string& name, double progress, int seconds) {
+                renderCaption(fonts, ipd_screen::caption(t, v), progress, seconds, rgba,
+                              pngDir != nullptr ? dir + "ipd_caption_" + name + "_" + lang + "_2026-12-11_09-45-00.png"
+                                                : "");
+                CHECK(rgba.size() == static_cast<size_t>(kCaptionImageW) * kCaptionImageH * 4);
+            };
+            v.phase = ipd_screen::Phase::Measuring;
+            line("measuring", 0.6, 6);
+            v.overtime = true;
+            line("measuring_overtime", 0.8, 12);
+            v.overtime = false;
+            v.phase = ipd_screen::Phase::Result;
+            v.target = 61;
+            v.estimateMm = 60.8;
+            v.settingMm = 63.9;
+            line("advise", 0.0, 0);
+            v.settingMm = 61.1;
+            v.matched = true;
+            line("matched", 0.0, 0);
+            v.phase = ipd_screen::Phase::Failed;
+            line("failed", 0.0, 0);
+            v.settingMm = 60.0;
+            line("failed_dial", 0.0, 0);
+        }
+    }
+}
+
 void testFitRunning(const FontSet& fonts) {
     // Before: the fit's buttons, no "Stop"
     EyePanel panel(fonts);
@@ -2714,7 +3245,7 @@ void testFitRunning(const FontSet& fonts) {
     m.fit.failure = gaze_fit::Failure::Cancelled;
     panel.render(m);
     CHECK(hits(panel, PanelAction::FitStop).empty() && hits(panel, PanelAction::FitStart).size() == 1);
-    CHECK(hits(panel, PanelAction::FitDetails).size() == 1);
+    CHECK(hits(panel, PanelAction::FitMenu).size() == 1);
 }
 
 /**
@@ -2756,9 +3287,9 @@ void testFitTabPolicy(const FontSet& fonts) {
     panel.render(m);
     // The whole fit and re-centering (the middle dot)
     CHECK(hits(panel, PanelAction::FitStart).size() == 1 && hits(panel, PanelAction::FitCenter).size() == 1);
-    // "When put on": nothing, or the middle dot; no tilt any more
+    // Re-centering when put on: one switch, nothing or the middle dot; no tilt any more
     const std::vector<EyePanel::HitArea> recenter = hits(panel, PanelAction::SetAutoRecenter);
-    CHECK(recenter.size() == 2);
+    CHECK(recenter.size() == 1);
     for (const EyePanel::HitArea& area : recenter) CHECK(area.hit.arg == 0 || area.hit.arg == 1);
     // Fine-tune: the zero point and all three gains by hand (the fit only writes the up gain now), the far-down hold;
     // no tilt and no per-eye values
@@ -2781,7 +3312,7 @@ void testFitTabPolicy(const FontSet& fonts) {
     m.eyecam.status.state = eyecam::State::Calibrating;
     panel.render(m);
     CHECK(hits(panel, PanelAction::FitStart).empty() && hits(panel, PanelAction::FitCenter).empty());
-    CHECK(hits(panel, PanelAction::SetAutoRecenter).size() == 2 && hits(panel, PanelAction::FitDetails).size() == 1);
+    CHECK(hits(panel, PanelAction::SetAutoRecenter).size() == 1 && hits(panel, PanelAction::FitMenu).size() == 1);
     m.eyecam.status.state = eyecam::State::Idle;
     m.eyecam.busy = true;
     m.eyecam.busyCommand = eyecam::kCalibUserCommand;
@@ -3330,8 +3861,7 @@ void testIconText(const FontSet& fonts) {
     // neither), and nothing is lost between the lines
     for (const Language language : {Language::Ja, Language::En}) {
         const UiText& t = uiText(language);
-        for (const char* text : {t.setupPassKonsoleHow, t.setupCheckFlow, t.setupPassMemoText, t.recordSavedFit,
-                                 t.recordSavedCalib,
+        for (const char* text : {t.setupPassKonsoleHow, t.setupCheckFlow, t.setupPassMemoText, t.recordSavedCalib,
                                  "「詳細」" ICON_ARROW_RIGHT "「困ったとき」" ICON_ARROW_RIGHT "「最近の記録」"}) {
             for (double width = 60; width <= 600; width += 7) {
                 const std::vector<std::string> lines = wrapText(pen, text, 15, false, width, 20);
@@ -4966,71 +5496,129 @@ void testPortKeypad(const FontSet& fonts) {
 }
 
 /**
- * "Clear center correction" on the Eye fit tab: under "Re-center only" and as wide; pressable only while the gaze has
- * a zero point that isn't locked and no fit runs; the press goes to the caller (which writes it); the card's "cleared"
- * from noteCenterCleared until a fit, a re-center or "Reset" is pressed. The page's buttons stay in the card and apart,
- * with "Fine-tune" folded and open. In both languages.
+ * The Eye fit tab's buttons as last drawn, inside the card and apart (the tabs and the left column left out, and the
+ * area under the "..." menu that closes it).
+ * @param panel the panel
  */
+void checkEyeFitInside(const EyePanel& panel) {
+    std::vector<EyePanel::HitArea> own;
+    for (const EyePanel::HitArea& area : panel.hitAreas()) {
+        if (area.hit.action == PanelAction::Tab || area.x < 416) continue;
+        CHECK(area.y >= 96 && area.y + area.h <= 676 && area.x >= 416 && area.x + area.w <= 1176);
+        if (area.hit.action == PanelAction::FitMenu && area.h > 100) continue;
+        own.push_back(area);
+    }
+    for (size_t i = 0; i < own.size(); ++i) {
+        for (size_t j = i + 1; j < own.size(); ++j) CHECK(!overlaps(own[i], own[j]));
+    }
+}
+
 /**
- * The Eye fit tab's "Gaze source": a row of its own under "When put on", in the same place whether "Fine-tune" is open
- * or not; two choices, "Valve" and "Eyeball (test)" ("pupil", no longer offered, shows as "Eyeball": frameeyeosc runs
- * it as that); everything inside the card, in both languages. With the eyeball, "Fine-tune"'s gaze page is grey (its
- * values don't move the eyeball's gaze). With PANEL_TEST_PNG_DIR set, the tab is drawn to PNGs there too: folded
- * before a fit, folded after one (Valve, eyeball), open on each page (Valve, eyeball), folded after a failed fit (the
- * status card's longest text).
+ * The Eye fit tab: the fit box at the top (the whole fit, "Center only" and "?" in one row, the box growing under it
+ * for a failure), "Gaze source" under it (its header with the gaze error check's button; a row per source, sorted by
+ * the wearer's error once measured; the detail panel with the button that switches), the footer ("Measure IPD", the
+ * re-center switch, "..."). Tapping a row only shows it in the detail panel; its button switches (to the caller). With
+ * "Fine-tune" open, its pages in "Gaze source"'s place; with either camera source in use its gaze page is grey (its
+ * values don't move the camera's gaze). Everything inside the card, in both languages. With PANEL_TEST_PNG_DIR set, the
+ * tab is drawn to PNGs there too.
  */
 void testGazeSourceRow(const FontSet& fonts) {
+    using gaze_measure::GazeSource;
     const char* pngDir = std::getenv("PANEL_TEST_PNG_DIR");
+    const int valve = static_cast<int>(GazeSource::Valve);
+    const int eyeball = static_cast<int>(GazeSource::Eyeball);
+    const int pupil = static_cast<int>(GazeSource::Pupil);
     for (const Language language : {Language::Ja, Language::En}) {
         const std::string lang = language == Language::Ja ? "ja" : "en";
         const auto png = [&](const EyePanel& panel, const std::string& name) {
-            if (pngDir != nullptr) panel.writePng(std::string(pngDir) + "/eyefit_" + name + "_" + lang + "_2026-11-15_12-50-00.png");
+            if (pngDir != nullptr) panel.writePng(std::string(pngDir) + "/eyefit_" + name + "_" + lang + "_2026-12-13_21-50-00.png");
         };
-        // Everything inside the card, the row under "When put on" and above "Fine-tune"; its place
-        const auto rowY = [&](const EyePanel& panel) {
-            const std::vector<EyePanel::HitArea> rows = hits(panel, PanelAction::SetGazeSource, key::kGazeSource);
-            const std::vector<EyePanel::HitArea> above = hits(panel, PanelAction::SetAutoRecenter);
-            const std::vector<EyePanel::HitArea> below = hits(panel, PanelAction::FitDetails);
-            CHECK(rows.size() == 2 && !above.empty() && below.size() == 1);
-            for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 680);
-            if (rows.size() != 2 || above.empty() || below.empty()) return -1.0;
-            // "Valve" first, "Eyeball" second (kGazeSources' first and last)
-            CHECK(rows[0].hit.arg == 0 && rows[1].hit.arg == 2);
-            CHECK(rows[0].y >= above[0].y + above[0].h && rows[0].y + rows[0].h <= below[0].y);
-            return rows[0].y;
+        // The rows: three, one under the other at the left, the detail panel's button (when there is one) to their
+        // right; their sources from the top
+        const auto rows = [&](const EyePanel& panel) {
+            const std::vector<EyePanel::HitArea> r = hits(panel, PanelAction::GazeSourcePick);
+            std::vector<int> order;
+            CHECK(r.size() == 3);
+            for (size_t k = 0; k < r.size(); ++k) {
+                order.push_back(r[k].hit.arg);
+                if (k > 0) CHECK(r[k].x == r[0].x && r[k].y >= r[k - 1].y + r[k - 1].h);
+            }
+            for (const EyePanel::HitArea& use : hits(panel, PanelAction::SetGazeSource)) {
+                CHECK(!r.empty() && use.x >= r[0].x + r[0].w);
+            }
+            return order;
         };
-        // The order: the fit buttons, "Clear center correction", the card ("Reset" in it), "When put on", "Gaze
-        // source", "Fine-tune" with the sounds, then the help button (folded)
-        const auto order = [&](const EyePanel& panel, bool folded) {
+        // From the top: the fit's row ("?" at its end), the gaze error check's button, the rows, the footer (IPD at
+        // the left, the switch, "..." at the right)
+        const auto layout = [&](const EyePanel& panel) {
             const std::vector<EyePanel::HitArea> start = hits(panel, PanelAction::FitStart);
-            const std::vector<EyePanel::HitArea> clear = hits(panel, PanelAction::FitCenterClear);
-            const std::vector<EyePanel::HitArea> reset = hits(panel, PanelAction::FitReset);
-            const std::vector<EyePanel::HitArea> rewear = hits(panel, PanelAction::SetAutoRecenter);
-            const std::vector<EyePanel::HitArea> details = hits(panel, PanelAction::FitDetails);
+            const std::vector<EyePanel::HitArea> center = hits(panel, PanelAction::FitCenter);
             const std::vector<EyePanel::HitArea> help = hits(panel, PanelAction::FitHelp);
-            CHECK(start.size() == 1 && clear.size() == 1 && reset.size() == 1 && !rewear.empty());
-            CHECK(details.size() == 1 && help.size() == (folded ? 1u : 0u));
-            if (start.size() != 1 || clear.size() != 1 || reset.size() != 1 || rewear.empty() || details.size() != 1) {
+            const std::vector<EyePanel::HitArea> measure = hits(panel, PanelAction::MeasureStart);
+            const std::vector<EyePanel::HitArea> r = hits(panel, PanelAction::GazeSourcePick);
+            const std::vector<EyePanel::HitArea> ipd = hits(panel, PanelAction::IpdOpen);
+            const std::vector<EyePanel::HitArea> rewear = hits(panel, PanelAction::SetAutoRecenter);
+            const std::vector<EyePanel::HitArea> menu = hits(panel, PanelAction::FitMenu);
+            CHECK(start.size() == 1 && center.size() == 1 && help.size() == 1 && measure.size() == 1);
+            CHECK(r.size() == 3 && ipd.size() == 1 && rewear.size() == 1 && menu.size() == 1);
+            checkEyeFitInside(panel);
+            if (start.size() != 1 || center.size() != 1 || help.size() != 1 || measure.size() != 1 || r.size() != 3 ||
+                ipd.size() != 1 || rewear.size() != 1 || menu.size() != 1) {
                 return;
             }
-            CHECK(clear[0].y >= start[0].y + start[0].h && reset[0].y >= clear[0].y + clear[0].h);
-            CHECK(rewear[0].y >= reset[0].y + reset[0].h);
-            if (folded && help.size() == 1) {
-                CHECK(help[0].y >= details[0].y + details[0].h + 40 && help[0].y + help[0].h <= 676);
-                CHECK(help[0].hit.arg == 1 && help[0].x <= 440);
-            }
+            CHECK(start[0].y == center[0].y && center[0].x > start[0].x && help[0].x > center[0].x);
+            CHECK(help[0].hit.arg == 1 && help[0].x + help[0].w > 1100);
+            CHECK(measure[0].y >= start[0].y + start[0].h && r[0].y >= measure[0].y + measure[0].h);
+            CHECK(measure[0].x + measure[0].w > 1100);
+            CHECK(ipd[0].y >= r[2].y + r[2].h && ipd[0].x <= 440);
+            CHECK(rewear[0].y == ipd[0].y && rewear[0].x > ipd[0].x + ipd[0].w);
+            CHECK(menu[0].y == ipd[0].y && menu[0].x >= rewear[0].x + rewear[0].w && menu[0].hit.arg == 1);
+            // The rows and the detail panel's texts end above what is under them, however far the fit box grew
+            CHECK(panel.gazeRoomLeft() >= 0);
         };
         EyePanel panel(fonts);
+        // (no "what's new" over the tab when it is chosen again below)
+        panel.setIntrosSeen(intro::allIds());
         panel.setTab(PanelTab::EyeFit);
         PanelModel m = modelWith(Lids::Valve, false);
         m.language = language;
-        // Before any fit: the two choices, the help button under the box
+        // Before any fit: nothing measured, Valve / the eyeball / the pupil position; Valve in use (its button grey)
         panel.render(m);
-        CHECK(rowY(panel) > 0);
-        CHECK(hits(panel, PanelAction::FitHelp).size() == 1);
+        layout(panel);
+        CHECK((rows(panel) == std::vector<int> {valve, eyeball, pupil}));
+        CHECK(panel.gazeRowShown() == valve && hits(panel, PanelAction::SetGazeSource).empty());
         png(panel, "notyet");
-        // A whole fit in config.json (gaze and both eyelids), its time known from the records: the card with its one
-        // line and "Reset"
+        // ...Valve's and the pupil position's rows with the developer's error in their bar's place, and the detail
+        // panel with it too; the eyeball's row and detail panel without one: all inside the card
+        for (const int i : {pupil, eyeball}) {
+            CHECK(pressArg(panel, PanelAction::GazeSourcePick, i).action == PanelAction::None);
+            panel.render(m);
+            layout(panel);
+            CHECK(panel.gazeRowShown() == i);
+            png(panel, i == pupil ? "notyet_pupil" : "notyet_eyeball");
+        }
+        CHECK(gaze_measure::kDeveloperErrors[valve].known && !gaze_measure::kDeveloperErrors[eyeball].known &&
+              gaze_measure::kDeveloperErrors[pupil].known);
+        {
+            // (each line whole in its row at the smallest size, 10 px: not cut short)
+            const UiText& t = uiText(language);
+            cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 8, 8);
+            cairo_t* cr = cairo_create(surface);
+            const Pen pen {cr, &fonts};
+            const double rowW = hits(panel, PanelAction::GazeSourcePick)[0].w - 28;
+            for (const int i : {valve, pupil}) {
+                char value[32];
+                std::snprintf(value, sizeof(value), "%.1f°", gaze_measure::kDeveloperErrors[i].error);
+                char line[256];
+                std::snprintf(line, sizeof(line), t.gazeDevFormat, value);
+                CHECK(pen.measure(line, 10, false) <= rowW);
+            }
+            cairo_destroy(cr);
+            cairo_surface_destroy(surface);
+        }
+        CHECK(pressArg(panel, PanelAction::GazeSourcePick, valve).action == PanelAction::None);
+        panel.render(m);
+        // A whole fit in config.json (gaze and both eyelids), its time known from the records
         m.config.root.set(key::kGazeOffsetX, JsonValue::makeNumber(0.067));
         m.config.root.set(key::kGazeGainUp, JsonValue::makeNumber(0.78));
         for (const auto& eye : kLidFitKeys) {
@@ -5039,89 +5627,174 @@ void testGazeSourceRow(const FontSet& fonts) {
         }
         m.records.lastWholeFit = 1794706680.0;  // 2026-11-15 (the time as the local clock shows it)
         panel.render(m);
-        // (from here on the card is the fitted one: the row stays put while the source changes)
-        const double folded = rowY(panel);
-        order(panel, true);
-        png(panel, "folded_valve");
-        // "pupil" written (with or without a pupil map): the same row (frameeyeosc runs it as "eyeball" and says the
-        // eyeball is in use)
+        layout(panel);
+        const double rowsTop = hits(panel, PanelAction::GazeSourcePick)[0].y;
+        png(panel, "fitted_valve");
+        // Tapping a row: only shown in the detail panel (handled inside, nothing written), its button switching to it
+        CHECK(pressArg(panel, PanelAction::GazeSourcePick, pupil).action == PanelAction::None);
+        panel.render(m);
+        CHECK(panel.gazeRowShown() == pupil && chosenGazeSource(SettingsView(m)) == GazeSource::Valve);
+        {
+            const std::vector<EyePanel::HitArea> use = hits(panel, PanelAction::SetGazeSource, key::kGazeSource);
+            CHECK(use.size() == 1 && use[0].hit.arg == gazeSourceArg(GazeSource::Pupil));
+        }
+        rows(panel);
+        png(panel, "row_pupil_nomap");
+        // ...its maps there: the same button (its words say no fit comes next)
+        m.cameraMaps[0] = m.cameraMaps[1] = true;
+        panel.render(m);
+        png(panel, "row_pupil");
+        CHECK(press(panel, PanelAction::SetGazeSource).action == PanelAction::SetGazeSource);
+        // Another tab and back: the one in use again
+        pressTab(panel, PanelTab::Gaze);
+        panel.render(m);
+        pressTab(panel, PanelTab::EyeFit);
+        panel.render(m);
+        CHECK(panel.tab() == PanelTab::EyeFit && panel.gazeRowShown() == valve);
+        // "pupil" written and in use (frameeyeosc says so in status.json's "eyeball" for both camera sources), with the
+        // last check's numbers: the rows sorted by the error, the pupil position recommended; a row tapped before goes
+        // back to the one in use once another source is in use
+        CHECK(pressArg(panel, PanelAction::GazeSourcePick, eyeball).action == PanelAction::None);
+        panel.render(m);
+        CHECK(panel.gazeRowShown() == eyeball);
         m.status.eyeball = "in_use";
         m.config.root.set(key::kGazeSource, JsonValue::makeString(kGazeSources[1]));
         for (const auto& eye : kPupilMapKeys) {
             for (const char* name : eye) m.config.root.set(name, JsonValue::makeNumber(100.0));
         }
+        m.gazeSources = gaze_measure::sourceErrors(madeUpMeasure(true, -1, 0, true).result, 1.79e9);
+        CHECK(gaze_measure::recommendedSource(m.gazeSources) == pupil);
         panel.render(m);
-        CHECK(rowY(panel) == folded);
-        CHECK(m.config.text(key::kGazeSource) == kGazeSources[1]);
-        // "eyeball" chosen and in use
+        CHECK(panel.gazeRowShown() == pupil && hits(panel, PanelAction::SetGazeSource).empty());
+        layout(panel);
+        {
+            const std::vector<int> order = rows(panel);
+            CHECK(order.size() == 3 && order[0] == pupil);
+            for (size_t k = 1; k < order.size(); ++k) {
+                CHECK(m.gazeSources.source[order[k - 1]].error <= m.gazeSources.source[order[k]].error);
+            }
+        }
+        CHECK(hits(panel, PanelAction::GazeSourcePick)[0].y == rowsTop);
+        png(panel, "measured_pupil");
+        // Measured before the last whole fit: the same rows in the same order (greyed, "previous value")
+        m.gazeSources.stale = true;
+        panel.render(m);
+        layout(panel);
+        png(panel, "stale");
+        m.gazeSources.stale = false;
+        // The header's button starts the gaze error check (the caller starts it); while it runs, its screen in this
+        // tab's place with only "Stop" and the tabs; the rows again once it is over
+        CHECK(press(panel, PanelAction::MeasureStart).action == PanelAction::MeasureStart);
+        m.measure.phase = gaze_measure::Phase::Running;
+        m.measure.index = 3;
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::MeasureStop).size() == 1 && hits(panel, PanelAction::FitStart).empty());
+        for (const EyePanel::HitArea& area : panel.hitAreas()) {
+            CHECK(area.hit.action == PanelAction::Tab || area.hit.action == PanelAction::MeasureStop);
+        }
+        png(panel, "measuring");
+        // ...stopped partway: said in the header, the numbers before it kept
+        m.measure = gaze_measure::View();
+        m.measure.phase = gaze_measure::Phase::Stopped;
+        panel.render(m);
+        layout(panel);
+        png(panel, "measure_stopped");
+        m.measure = gaze_measure::View();
+        // ...not while frameeyeosc is not running (no button to press)
+        m.status.running = false;
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::MeasureStart).empty() && hits(panel, PanelAction::GazeSourcePick).size() == 3);
+        checkEyeFitInside(panel);
+        png(panel, "not_running");
+        m.status.running = true;
+        m.gazeSources = gaze_measure::SourceErrors();
+        // "eyeball" chosen and in use; the last whole fit kept its old map: the box grows with why (two lines at
+        // most), everything still inside the card
         m.config.root.set(key::kGazeSource, JsonValue::makeString(kGazeSources[2]));
         panel.render(m);
-        CHECK(rowY(panel) == folded);
-        order(panel, true);
-        png(panel, "folded_eyeball");
-        // The last whole fit kept the eyeball's old map: the card's line says why and asks to fit again (it may take
-        // two lines); with Valve chosen, or the map fitted, the usual line. Everything inside the card either way
-        const double cardBottom = hits(panel, PanelAction::SetAutoRecenter)[0].y;
+        layout(panel);
+        const double fitBottom = hits(panel, PanelAction::MeasureStart)[0].y;
         m.status.eyeballMap.known = true;
         m.status.eyeballMap.result = "fitted";
         panel.render(m);
-        CHECK(hits(panel, PanelAction::SetAutoRecenter)[0].y == cardBottom);
-        png(panel, "card_map_fitted");
+        CHECK(hits(panel, PanelAction::MeasureStart)[0].y == fitBottom);
         m.status.eyeballMap.result = "kept";
         m.status.eyeballMap.reason = "misses";
         m.status.eyeballMap.eye = "right";
         panel.render(m);
-        CHECK(hits(panel, PanelAction::SetAutoRecenter)[0].y >= cardBottom);
-        CHECK(hits(panel, PanelAction::FitReset).size() == 1 && hits(panel, PanelAction::FitHelp).size() == 1);
-        for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 676);
-        png(panel, "card_map_kept");
+        CHECK(hits(panel, PanelAction::MeasureStart)[0].y > fitBottom);
+        layout(panel);
+        png(panel, "map_kept");
         m.status.eyeballMap.reason = "not_settled";
         m.status.eyeballMap.eye = "both";
         panel.render(m);
-        for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 676);
-        png(panel, "card_map_kept_unsettled");
-        // A new map for the left eye, the right eye's kept
+        layout(panel);
+        png(panel, "map_kept_unsettled");
         m.status.eyeballMap.result = "partial";
         m.status.eyeballMap.reason = "misses";
         m.status.eyeballMap.eye = "right";
         panel.render(m);
-        for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 676);
-        png(panel, "card_map_partial");
-        m.config.root.set(key::kGazeSource, JsonValue::makeString(kGazeSources[0]));
-        panel.render(m);
-        CHECK(hits(panel, PanelAction::SetAutoRecenter)[0].y == cardBottom);
-        m.config.root.set(key::kGazeSource, JsonValue::makeString(kGazeSources[2]));
+        layout(panel);
+        png(panel, "map_partial");
         m.status.eyeballMap = EyeballMapStatus();
+        // An eye's glint pair seen too little at the last whole fit: said only with the pupil position (the only
+        // source its slip correction is for), the box growing with it, everything inside the card; gone once a whole
+        // fit calibrates both eyes
+        m.status.pupilSlipShort[0] = true;
         panel.render(m);
-        // ...waiting (no eyeball map until the next whole fit, or no eye cameras): its one line under the row, which
-        // pushes the rest down; everything still inside the card, the help button and the "Why fit?" box there
-        const double belowInUse = hits(panel, PanelAction::FitDetails)[0].y;
+        CHECK(hits(panel, PanelAction::MeasureStart)[0].y == fitBottom);
+        m.config.root.set(key::kGazeSource, JsonValue::makeString(kGazeSources[1]));
+        panel.render(m);
+        layout(panel);
+        const double pupilBottom = hits(panel, PanelAction::MeasureStart)[0].y;
+        m.status.pupilSlipShort[0] = false;
+        panel.render(m);
+        const double pupilPlain = hits(panel, PanelAction::MeasureStart)[0].y;
+        CHECK(pupilBottom > pupilPlain);
+        for (const int eyes : {0, 2}) {
+            m.status.pupilSlipShort[0] = eyes != 1;
+            m.status.pupilSlipShort[1] = eyes != 0;
+            panel.render(m);
+            layout(panel);
+            CHECK(hits(panel, PanelAction::MeasureStart)[0].y == pupilBottom);
+            png(panel, eyes == 0 ? "slip_short_left" : "slip_short_both");
+        }
+        // ...with the old map kept too: both lines
+        m.status.eyeballMap.known = true;
+        m.status.eyeballMap.result = "kept";
+        m.status.eyeballMap.reason = "misses";
+        m.status.eyeballMap.eye = "right";
+        panel.render(m);
+        layout(panel);
+        CHECK(hits(panel, PanelAction::MeasureStart)[0].y > pupilBottom);
+        png(panel, "slip_short_map_kept");
+        m.status.eyeballMap = EyeballMapStatus();
+        m.status.pupilSlipShort[0] = m.status.pupilSlipShort[1] = false;
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::MeasureStart)[0].y == pupilPlain);
+        m.config.root.set(key::kGazeSource, JsonValue::makeString(kGazeSources[2]));
+        // ...waiting (no eyeball map until the next whole fit, or no eye cameras): its one line under the rows, which
+        // stay where they were
         for (const char* waiting : {"no_map", "no_camera", "no_calibration"}) {
             m.status.eyeball = waiting;
             panel.render(m);
-            CHECK(rowY(panel) == folded);
-            const std::vector<EyePanel::HitArea> details = hits(panel, PanelAction::FitDetails);
-            CHECK(details.size() == 1 && details[0].y >= belowInUse + 20);
-            order(panel, true);
-            for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 676);
-            if (std::string(waiting) != "no_calibration") png(panel, std::string("folded_eyeball_") + waiting);
+            layout(panel);
+            CHECK(hits(panel, PanelAction::GazeSourcePick)[0].y == rowsTop);
+            if (std::string(waiting) != "no_calibration") png(panel, std::string("eyeball_") + waiting);
         }
-        // An older frameeyeosc (no "eyeball" in its status) or one not running: no line, as in use
-        m.status.eyeball.clear();
-        panel.render(m);
-        CHECK(hits(panel, PanelAction::FitDetails)[0].y == belowInUse);
         m.status.eyeball = "in_use";
-        // Open, on either page (the card folded to one line): the row in the same place on both; with the eyeball the
-        // gaze page can't be changed
+        // "Fine-tune" open, on either page: "Back" at the top left and the page switch in "Gaze source"'s place (no
+        // rows); with the eyeball in use the gaze page can't be changed
         panel.setFitDetails(true);
-        double open = -1;
         for (const int page : {0, 1}) {
             panel.setFitDetailsPage(page);
             panel.render(m);
-            if (page == 0) open = rowY(panel);
-            CHECK(rowY(panel) == open && open < folded);
-            order(panel, false);
-            png(panel, page == 0 ? "open_gaze_eyeball" : "open_lids_eyeball");
+            CHECK(hits(panel, PanelAction::GazeSourcePick).empty() && hits(panel, PanelAction::FitDetailsPage).size() == 2);
+            const std::vector<EyePanel::HitArea> back = hits(panel, PanelAction::FitDetails);
+            CHECK(back.size() == 1 && back[0].hit.arg == 0 && back[0].x <= 440);
+            CHECK(hits(panel, PanelAction::FitStart).size() == 1 && hits(panel, PanelAction::FitMenu).size() == 1);
+            checkEyeFitInside(panel);
+            png(panel, page == 0 ? "details_gaze_eyeball" : "details_lids_eyeball");
         }
         panel.setFitDetailsPage(0);
         panel.render(m);
@@ -5133,7 +5806,7 @@ void testGazeSourceRow(const FontSet& fonts) {
         panel.render(m);
         CHECK(hits(panel, PanelAction::Step, key::kGazeOffsetX).empty());
         // "Eyeball" chosen but Valve's gaze sent (waiting for a fit, no eye cameras, an older frameeyeosc, or it not
-        // running): the page works, since its values shape what is sent; everything inside the card
+        // running): the page works, since its values shape what is sent
         m.config.root.set(key::kGazeSource, JsonValue::makeString(kGazeSources[2]));
         for (const char* waiting : {"no_map", "no_camera", ""}) {
             m.status.eyeball = waiting;
@@ -5141,8 +5814,7 @@ void testGazeSourceRow(const FontSet& fonts) {
             CHECK(!hits(panel, PanelAction::Step, key::kGazeDownHoldXDeg).empty());
             CHECK(!hits(panel, PanelAction::Step, key::kGazeOffsetX).empty());
             CHECK(!hits(panel, PanelAction::Step, key::kGazeGainUp).empty());
-            for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 676);
-            if (std::string(waiting) == "no_map") png(panel, "open_gaze_eyeball_no_map");
+            checkEyeFitInside(panel);
         }
         m.status.eyeball = "in_use";
         m.status.running = false;
@@ -5154,17 +5826,20 @@ void testGazeSourceRow(const FontSet& fonts) {
         panel.render(m);
         CHECK(!hits(panel, PanelAction::Step, key::kGazeDownHoldXDeg).empty());
         CHECK(!hits(panel, PanelAction::Step, key::kGazeOffsetX).empty());
-        png(panel, "open_gaze_valve");
+        png(panel, "details_gaze_valve");
         // The eyelid page with an eye that can't widen by itself: its line under the readings, inside the card
         m.config.root.set(kLidFitKeys[1][2], JsonValue::makeNumber(0.99));
         panel.setFitDetailsPage(1);
         panel.render(m);
-        for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 676);
-        png(panel, "open_lids_widen");
+        checkEyeFitInside(panel);
+        png(panel, "details_lids_widen");
         m.config.root.set(kLidFitKeys[1][2], JsonValue::makeNumber(0.85));
-        // A failed fit with its numbers (the status card at its tallest), folded: the row stays, "Fine-tune" below it,
-        // the help button still there
-        panel.setFitDetails(false);
+        // "Back": the rows again
+        CHECK(press(panel, PanelAction::FitDetails).action == PanelAction::None && !panel.fitDetails());
+        panel.render(m);
+        layout(panel);
+        // A failed fit with its numbers and its record: the box grows under its row (the numbers, with "View record"
+        // and "Reset" beside them), the rows and the footer still inside the card
         m.fit.phase = gaze_fit::Phase::Failed;
         m.fit.failure = gaze_fit::Failure::NoMovement;
         m.fit.detail.eye = -1;
@@ -5172,10 +5847,124 @@ void testGazeSourceRow(const FontSet& fonts) {
         m.fit.detail.neededDeg = 6.0;
         m.records.lastFit = "fit_2026-11-13_14-10-00";
         panel.render(m);
-        CHECK(hits(panel, PanelAction::RecordOpen).size() == 1);
-        CHECK(hits(panel, PanelAction::FitHelp).size() == 1);
-        for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 676);
-        png(panel, "folded_failed");
+        CHECK(hits(panel, PanelAction::RecordOpen).size() == 1 && hits(panel, PanelAction::FitReset).size() == 1);
+        layout(panel);
+        {
+            const std::vector<EyePanel::HitArea> reset = hits(panel, PanelAction::FitReset);
+            const std::vector<EyePanel::HitArea> start = hits(panel, PanelAction::FitStart);
+            const std::vector<EyePanel::HitArea> record = hits(panel, PanelAction::RecordOpen);
+            CHECK(reset.size() == 1 && start.size() == 1 && record.size() == 1);
+            if (reset.size() == 1 && start.size() == 1 && record.size() == 1) {
+                CHECK(record[0].y >= start[0].y + start[0].h && record[0].y == reset[0].y);
+                CHECK(record[0].x + record[0].w < reset[0].x && reset[0].x + reset[0].w <= 1140);
+                CHECK(hits(panel, PanelAction::MeasureStart)[0].y > record[0].y + record[0].h);
+            }
+        }
+        png(panel, "failed");
+        // ..."Center only" failed at its one dot (its numbers are the longest), with each source in the detail panel,
+        // measured or not: the texts there never run into the button under them
+        {
+            const gaze_fit::View movement = m.fit;
+            const gaze_measure::SourceErrors before = m.gazeSources;
+            m.fit.mode = gaze_fit::Mode::Center;
+            m.fit.failure = gaze_fit::Failure::Unsteady;
+            m.fit.point = gaze_fit::Point::Center;
+            m.fit.detail = gaze_fit::FailureDetail();
+            m.fit.detail.tries = 3;
+            m.fit.detail.last.samples = 105;
+            m.fit.detail.last.received = 113;
+            m.fit.detail.last.rateHz = 90.6;
+            m.fit.detail.last.spread = 2.8 / gaze_fit::kFullScaleDeg;
+            for (const bool measured : {false, true}) {
+                m.gazeSources = gaze_measure::SourceErrors();
+                if (measured) {
+                    m.gazeSources.unixTime = 1797860000;
+                    for (int i = 0; i < gaze_measure::kGazeSourceCount; ++i) {
+                        m.gazeSources.source[i].measured = true;
+                        m.gazeSources.source[i].error = i == pupil ? 1.9 : 3.6 + i;
+                    }
+                }
+                for (const int i : {valve, eyeball, pupil}) {
+                    panel.setGazeRow(i);
+                    panel.render(m);
+                    layout(panel);
+                    CHECK(panel.gazeRowShown() == i);
+                    png(panel, std::string("failed_center_") + (measured ? "measured_" : "") + std::to_string(i));
+                }
+            }
+            panel.setGazeRow(-1);
+            m.gazeSources = before;
+            m.fit = movement;
+            panel.render(m);
+        }
+        // ...with "Fine-tune" open: only the row (no record, no "Reset")
+        panel.setFitDetails(true);
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::RecordOpen).empty() && hits(panel, PanelAction::FitReset).empty());
+        panel.setFitDetails(false);
+        m.fit = gaze_fit::View();
+        m.records.lastFit.clear();
+        // The "..." menu: Reset, Clear center correction, Fine-tune and the sounds over the footer; nothing else on
+        // the tab while it is open
+        CHECK(pressArg(panel, PanelAction::FitMenu, 1).action == PanelAction::None && panel.fitMenu());
+        panel.render(m);
+        CHECK(hits(panel, PanelAction::FitReset).size() == 1 && hits(panel, PanelAction::FitCenterClear).size() == 1);
+        CHECK(hits(panel, PanelAction::FitDetails).size() == 1 && hits(panel, PanelAction::SetBool, key::kFitSounds).size() == 1);
+        CHECK(hits(panel, PanelAction::FitStart).empty() && hits(panel, PanelAction::GazeSourcePick).empty());
+        CHECK(hits(panel, PanelAction::IpdOpen).empty() && hits(panel, PanelAction::SetAutoRecenter).empty());
+        CHECK(hits(panel, PanelAction::FitMenu).size() == 1 && hits(panel, PanelAction::FitMenu)[0].hit.arg == 0);
+        checkEyeFitInside(panel);
+        {
+            // "Reset" writes the config only: usable with frameeyeosc not running too
+            PanelModel stopped = m;
+            stopped.status.running = false;
+            panel.render(stopped);
+            CHECK(hits(panel, PanelAction::FitReset).size() == 1);
+            panel.render(m);
+        }
+        {
+            // (the menu's items one under the other, above the footer, at the right)
+            const std::vector<EyePanel::HitArea> reset = hits(panel, PanelAction::FitReset);
+            const std::vector<EyePanel::HitArea> sounds = hits(panel, PanelAction::SetBool, key::kFitSounds);
+            if (reset.size() == 1 && sounds.size() == 1) {
+                CHECK(sounds[0].y > reset[0].y && sounds[0].y + sounds[0].h <= 610 && reset[0].x > 700);
+            }
+        }
+        png(panel, "menu");
+        // ...its sound switch keeps it open (it says its state); a press beside it closes it; "Fine-tune" in it opens
+        // that and closes it
+        {
+            const std::vector<EyePanel::HitArea> sounds = hits(panel, PanelAction::SetBool, key::kFitSounds);
+            if (sounds.size() == 1) {
+                const PanelHit hit = panel.pointerDown(sounds[0].x + sounds[0].w / 2, sounds[0].y + sounds[0].h / 2, 0.0);
+                panel.pointerUp();
+                CHECK(hit.action == PanelAction::SetBool && panel.fitMenu());
+            }
+        }
+        panel.render(m);
+        CHECK(pressArg(panel, PanelAction::FitMenu, 0).action == PanelAction::None && !panel.fitMenu());
+        panel.render(m);
+        layout(panel);
+        pressArg(panel, PanelAction::FitMenu, 1);
+        panel.render(m);
+        CHECK(press(panel, PanelAction::FitDetails).action == PanelAction::None);
+        CHECK(!panel.fitMenu() && panel.fitDetails());
+        panel.setFitDetails(false);
+        // ...and another tab closes it
+        panel.setFitMenu(true);
+        panel.render(m);
+        pressTab(panel, PanelTab::Basic);
+        CHECK(!panel.fitMenu());
+        panel.setTab(PanelTab::EyeFit);
+        // The re-center switch: its press to the caller with the other value
+        panel.render(m);
+        {
+            const std::vector<EyePanel::HitArea> rewear = hits(panel, PanelAction::SetAutoRecenter);
+            CHECK(rewear.size() == 1);
+            const int now = static_cast<int>(autoRecenter(m.config));
+            if (rewear.size() == 1) CHECK(rewear[0].hit.arg == 1 - now);
+            CHECK(press(panel, PanelAction::SetAutoRecenter).action == PanelAction::SetAutoRecenter);
+        }
     }
 }
 
@@ -5235,6 +6024,12 @@ void testFitHelpPage(const FontSet& fonts) {
     }
 }
 
+/**
+ * "Clear center correction" in the Eye fit tab's "..." menu: pressable only while the gaze has a zero point that isn't
+ * locked; the press goes to the caller (which writes it) and closes the menu; the fit box's "cleared" from
+ * noteCenterCleared until a fit, a re-center or "Reset" is pressed. In both languages, with "Fine-tune" closed and open
+ * on either page.
+ */
 void testCenterClear(const FontSet& fonts) {
     for (const Language language : {Language::Ja, Language::En}) {
         PanelModel m = modelWith(Lids::Both, true);
@@ -5244,67 +6039,152 @@ void testCenterClear(const FontSet& fonts) {
         m.config.root.set(key::kGazeGainUp, JsonValue::makeNumber(0.9));
         EyePanel panel(fonts);
         panel.setTab(PanelTab::EyeFit);
+        // (the menu opened, as last drawn)
+        const auto openMenu = [&](const PanelModel& model) {
+            panel.setFitMenu(true);
+            panel.render(model);
+        };
         for (const int details : {-1, 0, 1}) {
             panel.setFitDetails(details >= 0);
             panel.setFitDetailsPage(std::max(0, details));
             panel.render(m);
+            // Closed: in the menu only
+            CHECK(hits(panel, PanelAction::FitCenterClear).empty() && hits(panel, PanelAction::FitCenter).size() == 1);
+            openMenu(m);
             const std::vector<EyePanel::HitArea> clear = hits(panel, PanelAction::FitCenterClear);
-            const std::vector<EyePanel::HitArea> center = hits(panel, PanelAction::FitCenter);
-            CHECK(clear.size() == 1 && center.size() == 1);
-            if (clear.size() == 1 && center.size() == 1) {
-                // Right under "Re-center only", as wide
-                CHECK(std::fabs(clear[0].x - center[0].x) < 0.5 && std::fabs(clear[0].w - center[0].w) < 0.5);
-                CHECK(clear[0].y >= center[0].y + center[0].h && clear[0].y - (center[0].y + center[0].h) < 30);
-                CHECK(clear[0].h >= 40);
-            }
-            // The card's own buttons: above its bottom edge and apart
-            std::vector<EyePanel::HitArea> own;
-            for (const EyePanel::HitArea& area : panel.hitAreas()) {
-                if (area.x >= 400 && area.y >= 100) own.push_back(area);
-            }
-            for (size_t i = 0; i < own.size(); ++i) {
-                CHECK(own[i].y + own[i].h <= 676 && own[i].x + own[i].w <= 1178);
-                for (size_t j = i + 1; j < own.size(); ++j) CHECK(!overlaps(own[i], own[j]));
-            }
+            CHECK(clear.size() == 1 && hits(panel, PanelAction::FitCenter).empty());
+            if (clear.size() == 1) CHECK(clear[0].h >= 40 && clear[0].x + clear[0].w <= 1178);
+            checkEyeFitInside(panel);
+            panel.setFitMenu(false);
         }
         panel.setFitDetails(false);
-        panel.render(m);
-        // Pressed: to the caller
+        // Pressed: to the caller, the menu closed
+        openMenu(m);
         CHECK(press(panel, PanelAction::FitCenterClear).action == PanelAction::FitCenterClear);
-        CHECK(!panel.centerCleared());
+        CHECK(!panel.centerCleared() && !panel.fitMenu());
         // ...which writes it and tells the panel; then nothing left to clear: grey
         m.config.root.set(key::kGazeOffsetX, JsonValue::makeNumber(0.0));
         m.config.root.set(key::kGazeOffsetY, JsonValue::makeNumber(0.0));
         panel.noteCenterCleared();
-        panel.render(m);
+        openMenu(m);
         CHECK(panel.centerCleared() && hits(panel, PanelAction::FitCenterClear).empty());
-        CHECK(hits(panel, PanelAction::FitCenter).size() == 1 && hits(panel, PanelAction::FitReset).size() == 1);
-        // A re-center pressed: the card's "cleared" goes
+        CHECK(hits(panel, PanelAction::FitReset).size() == 1);
+        panel.setFitMenu(false);
+        panel.render(m);
+        // A re-center pressed: the box's "cleared" goes
         press(panel, PanelAction::FitCenter);
         CHECK(!panel.centerCleared());
         // ...as with "Reset"
         panel.noteCenterCleared();
-        panel.render(m);
+        openMenu(m);
         press(panel, PanelAction::FitReset);
-        CHECK(!panel.centerCleared());
-        // ...and a fit running (also one started from outside the panel)
+        CHECK(!panel.centerCleared() && !panel.fitMenu());
+        // ...and a fit running (also one started from outside the panel; the menu closed with it)
         panel.noteCenterCleared();
+        panel.setFitMenu(true);
         PanelModel fitting = m;
         fitting.fit.phase = gaze_fit::Phase::Settling;
         panel.render(fitting);
-        CHECK(!panel.centerCleared() && hits(panel, PanelAction::FitCenterClear).empty());
+        CHECK(!panel.centerCleared() && hits(panel, PanelAction::FitCenterClear).empty() && !panel.fitMenu());
         // One axis only: still pressable
         m.config.root.set(key::kGazeOffsetY, JsonValue::makeNumber(0.03));
-        panel.render(m);
+        openMenu(m);
         CHECK(hits(panel, PanelAction::FitCenterClear).size() == 1);
         // Locked on frameeyeosc's command line: grey
         PanelModel locked = m;
         locked.status.locked = {key::kGazeOffsetY};
         locked.status.effective.type = JsonValue::Type::Object;
         locked.status.effective.set(key::kGazeOffsetY, JsonValue::makeNumber(0.03));
-        panel.render(locked);
+        openMenu(locked);
         CHECK(hits(panel, PanelAction::FitCenterClear).empty());
+        panel.setFitMenu(false);
     }
+}
+
+/**
+ * The eye fit's target: the dot never shows the seconds (fit, re-centering and the gaze error check alike; a digit under
+ * it pulled the eyes down), so the same ring with other seconds is the same picture and isn't drawn again; the eyes-shut
+ * step keeps its big countdown. With PANEL_TEST_PNG_DIR set, the dot to a PNG there.
+ * @param fonts the fonts
+ */
+void testTargetDot(const FontSet& fonts) {
+    using gaze_fit::TargetStyle;
+    const char* pngDir = std::getenv("PANEL_TEST_PNG_DIR");
+    std::vector<uint8_t> none;
+    std::vector<uint8_t> two;
+    renderTarget(fonts, TargetStyle::Dot, "", 0, 0.6, none);
+    renderTarget(fonts, TargetStyle::Dot, "", 2, 0.6, two,
+                 pngDir != nullptr ? std::string(pngDir) + "/target_dot_2026-12-13_22-10-00.png" : "");
+    CHECK(none.size() == static_cast<size_t>(kTargetImageSize) * kTargetImageSize * 4 && none == two);
+    TargetPainter painter;
+    CHECK(painter.paint(fonts, TargetStyle::Dot, "", 2, 0.6));
+    CHECK(!painter.paint(fonts, TargetStyle::Dot, "", 1, 0.6));
+    CHECK(painter.rgba() == none);
+    // The eyes-shut step: the countdown is drawn
+    const UiText& t = uiText(Language::En);
+    std::vector<uint8_t> closeNone;
+    std::vector<uint8_t> closeThree;
+    renderTarget(fonts, TargetStyle::CloseEyes, t.targetClose, 0, 1.0, closeNone);
+    renderTarget(fonts, TargetStyle::CloseEyes, t.targetClose, 3, 1.0, closeThree);
+    CHECK(closeNone != closeThree);
+}
+
+/**
+ * The step count under the target ("3/10"): drawn below the ring only (the dot and the ring as without it, nothing
+ * changed within the ring's outer edge), so the dot's middle stays the only thing near it; a new count draws again,
+ * none (or 0 of anything) is the picture without one. With PANEL_TEST_PNG_DIR set, the dot with "3/10" and "15/15" and
+ * the eyes-shut step with "10/10" to PNGs there.
+ * @param fonts the fonts
+ */
+void testTargetCount(const FontSet& fonts) {
+    using gaze_fit::TargetStyle;
+    const char* pngDir = std::getenv("PANEL_TEST_PNG_DIR");
+    const auto png = [&](const char* name) { return pngDir != nullptr ? std::string(pngDir) + "/" + name : ""; };
+    std::vector<uint8_t> plain;
+    std::vector<uint8_t> three;
+    std::vector<uint8_t> fifteen;
+    std::vector<uint8_t> zeroOf;
+    renderTarget(fonts, TargetStyle::Dot, "", 0, 0.6, plain);
+    renderTarget(fonts, TargetStyle::Dot, "", 0, 0.6, three, png("target_count_3of10_2026-12-16_09-05-25.png"), {3, 10});
+    renderTarget(fonts, TargetStyle::Dot, "", 0, 0.9, fifteen, png("target_count_15of15_2026-12-16_09-05-25.png"),
+                 {15, 15});
+    renderTarget(fonts, TargetStyle::Dot, "", 0, 0.6, zeroOf, "", {3, 0});
+    CHECK(three != plain && zeroOf == plain);
+    // Every changed pixel is below the ring (outside its outer edge), within the dark disc
+    const int size = kTargetImageSize;
+    const double c = size / 2.0;
+    const double ringOuter = size * (0.36 + 0.045 / 2);
+    bool belowRingOnly = true;
+    int changed = 0;
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            const size_t at = (static_cast<size_t>(y) * size + x) * 4;
+            if (std::equal(plain.begin() + at, plain.begin() + at + 4, three.begin() + at)) continue;
+            ++changed;
+            const double r = std::hypot(x + 0.5 - c, y + 0.5 - c);
+            if (y + 0.5 <= c || r <= ringOuter + 1.0 || r >= size * 0.48 + 1.0) belowRingOnly = false;
+        }
+    }
+    CHECK(changed > 50 && belowRingOnly);
+    // The painter draws again for a new count, not for the same one
+    TargetPainter painter;
+    CHECK(painter.paint(fonts, TargetStyle::Dot, "", 0, 0.6, {3, 10}));
+    CHECK(painter.rgba() == three);
+    CHECK(!painter.paint(fonts, TargetStyle::Dot, "", 0, 0.6, {3, 10}));
+    CHECK(painter.paint(fonts, TargetStyle::Dot, "", 0, 0.6, {4, 10}));
+    CHECK(painter.paint(fonts, TargetStyle::Dot, "", 0, 0.6));
+    CHECK(painter.rgba() == plain);
+    // The eyes-shut step's 3, 2, 1 with the last step's count under it
+    const UiText& t = uiText(Language::En);
+    std::vector<uint8_t> closeCount;
+    std::vector<uint8_t> closePlain;
+    renderTarget(fonts, TargetStyle::CloseEyes, t.targetClose, 3, 1.0, closePlain);
+    renderTarget(fonts, TargetStyle::CloseEyes, t.targetClose, 3, 1.0, closeCount,
+                 png("target_count_close_10of10_2026-12-16_09-05-25.png"), {10, 10});
+    CHECK(closeCount != closePlain);
+    const UiText& ja = uiText(Language::Ja);
+    renderTarget(fonts, TargetStyle::CloseEyes, ja.targetClose, 2, 0.5, closeCount,
+                 png("target_count_close_ja_6of6_2026-12-16_09-05-25.png"), {6, 6});
 }
 
 /** frameeyeosc's reasons, translated where known, as they are where not. */
@@ -5760,7 +6640,7 @@ void testIntros(const FontSet& fonts) {
         CHECK(press(panel, PanelAction::IntroClose).action == PanelAction::IntroClose);
         CHECK(panel.introOpen() == nullptr && panel.introsSeen() == std::vector<std::string> {"eyeball_gaze"});
         panel.render(m);
-        CHECK(hits(panel, PanelAction::SetGazeSource).size() == 2 && panel.rowFlash() == intro::Row::None);
+        CHECK(hits(panel, PanelAction::GazeSourcePick).size() == 3 && panel.rowFlash() == intro::Row::None);
         // Never again
         pressTab(panel, PanelTab::Basic);
         panel.render(m);
@@ -5792,7 +6672,7 @@ void testIntros(const FontSet& fonts) {
         CHECK((trying.introsSeen() == std::vector<std::string> {"some_older_one", "eyeball_gaze"}));
         CHECK(trying.rowFlash() == intro::Row::GazeSource);
         trying.render(m);
-        CHECK(hits(trying, PanelAction::SetGazeSource).size() == 2);
+        CHECK(hits(trying, PanelAction::GazeSourcePick).size() == 3);
         png(trying, "try");
         CHECK(!trying.tick(100.0 + EyePanel::kRowFlashSec - 0.1) && trying.rowFlash() == intro::Row::GazeSource);
         CHECK(trying.tick(100.0 + EyePanel::kRowFlashSec + 0.1) && trying.rowFlash() == intro::Row::None);
@@ -5880,7 +6760,10 @@ void testDevToolsHidden(const FontSet& fonts) {
                 panel.setAdvPage(AdvPage::Tools);
                 panel.render(m);
                 const bool shown = dev || eyeball;
-                CHECK(hits(panel, PanelAction::SetBool, key::kGazeDebugDotsCompare).size() == (shown ? 2u : 0u));
+                CHECK(hits(panel, PanelAction::SetBool, key::kGazeDebugDotsCompare).size() == (shown ? 1u : 0u));
+                // The Valve raw chip, with or without the checks
+                CHECK(hits(panel, PanelAction::SetBool, key::kGazeDebugDotsValveRaw).size() == 1);
+                CHECK(panel.advancedMaxScroll() == 0.0);
                 CHECK(hits(panel, PanelAction::MeasureStart).size() == (shown ? 1u : 0u));
                 CHECK(hits(panel, PanelAction::SlipStart).size() == (dev ? 1u : 0u));
                 CHECK(hits(panel, PanelAction::ReseatStart).size() == (dev ? 1u : 0u));
@@ -5936,9 +6819,11 @@ int main() {
     testSavedData(fonts);
     testGazeRingsRow(fonts);
     testGazeCompareRow(fonts);
+    testGazeValveRawRow(fonts);
     testMeasure(fonts);
     testSlip(fonts);
     testReseat(fonts);
+    testGuest(fonts);
     testTwentyRecords(fonts);
     testUpdateNotice(fonts);
     testUpdateBeta(fonts);
@@ -5949,6 +6834,7 @@ int main() {
     testRecordBars(fonts);
     testPartialResult(fonts);
     testFitRunning(fonts);
+    testIpdPage(fonts);
     testFitTabPolicy(fonts);
     testCameraRows(fonts);
     testIconText(fonts);
@@ -5962,6 +6848,8 @@ int main() {
     testExtrasRowDelete(fonts);
     testPortKeypad(fonts);
     testCenterClear(fonts);
+    testTargetDot(fonts);
+    testTargetCount(fonts);
     testGazeSourceRow(fonts);
     testFitHelpPage(fonts);
     testStatusLayout(fonts);

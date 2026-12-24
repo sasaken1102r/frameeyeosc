@@ -405,12 +405,15 @@ pub enum Msg {
     Shutdown,
 }
 
-/// Whether the glint tracking runs (and a recording writes its glint log): settings.json `glints`, or a `glint template`
+/// Whether the glint tracking runs (and a recording writes its glint log): settings.json `glints`, a `glint template`
 /// asked for since eyecam-rec started (frameeyeosc's panel sends one after an eye fit only with its pupil_slip_correction
-/// or gaze_guard trials on). Off by default: only those trials and the developer's checks use the slip, and it costs
-/// every frame with a pupil.
+/// or gaze_guard trials on), or a `glints on <seconds>` that has not run out (frameeyeosc sends it again every few
+/// seconds while its gaze_source "pupil" or its gaze error check wants the glints near each pupil). Off by default:
+/// only those use the glints, and it costs every frame with a pupil (about 45-76 us a frame on the headset).
 pub fn glints_on(shared: &Shared) -> bool {
-    shared.glints.load(Ordering::Relaxed) || shared.glint_template.load(Ordering::Relaxed) > 0
+    shared.glints.load(Ordering::Relaxed)
+        || shared.glint_template.load(Ordering::Relaxed) > 0
+        || shared.glints_leased(liveshm::clock_ns(libc::CLOCK_MONOTONIC))
 }
 
 /// What the main thread shows in status.json.
@@ -483,6 +486,8 @@ pub struct Shared {
     /// The glint tracking and a recording's glint log are on (settings.json `glints`, followed while running; off by
     /// default: see glints_on).
     pub glints: AtomicBool,
+    /// `glints on <seconds>`: the glint tracking stays on until then (CLOCK_MONOTONIC ns; 0: not asked).
+    pub glints_until: AtomicU64,
     /// A pupil shrunk in bright light kept from reading closed (settings.json `small_pupil`, followed while running).
     pub small_pupil: AtomicBool,
     pub veto_runs_per_s: AtomicU32,
@@ -528,6 +533,7 @@ impl Default for Shared {
             lid_veto: AtomicBool::new(false),
             glint_template: AtomicU32::new(0),
             glints: AtomicBool::new(false),
+            glints_until: AtomicU64::new(0),
             small_pupil: AtomicBool::new(true),
             veto_runs_per_s: AtomicU32::new(0f32.to_bits()),
             veto_fired: AtomicU64::new(0),
@@ -563,6 +569,16 @@ impl Shared {
     pub fn set_preview(&self, on: bool, now_ns: u64) {
         let until = if on { now_ns + preview::HOLD.as_nanos() as u64 } else { 0 };
         self.preview_until.store(until, Ordering::Relaxed);
+    }
+
+    /// `glints on <seconds>` at `now_ns` (CLOCK_MONOTONIC): the glint tracking on until then (replacing the last one).
+    pub fn lease_glints(&self, seconds: u32, now_ns: u64) {
+        self.glints_until.store(now_ns + u64::from(seconds) * 1_000_000_000, Ordering::Relaxed);
+    }
+
+    /// Whether a `glints on` keeps the glint tracking on at `now_ns` (CLOCK_MONOTONIC).
+    pub fn glints_leased(&self, now_ns: u64) -> bool {
+        now_ns < self.glints_until.load(Ordering::Relaxed)
     }
 
     /// Whether the panel's eye preview is asked for at `now_ns` (CLOCK_MONOTONIC).
@@ -886,6 +902,8 @@ struct Worker {
     /// The same over NEW_WEAR_LOOK_S, and each engine's last iris radius (px), for `new_wear_hint`.
     wear_seen: [PupilSeen; 2],
     wear_r: [f64; 2],
+    /// Each engine's count of lens edges learnt again (live::LENS_RELEARN_S) last seen, for the journal.
+    lens_relearns: [u32; 2],
     /// Each eye's last frames (EYES_SEEN_S), and a taking-off waiting for the eyes before its new wear.
     eyes: EyesSeen,
     away: Option<Away>,
@@ -949,6 +967,7 @@ impl Worker {
             pupil_seen: [PupilSeen::default(), PupilSeen::default()],
             wear_seen: [PupilSeen::default(), PupilSeen::default()],
             wear_r: [f64::NAN; 2],
+            lens_relearns: [0; 2],
             eyes: EyesSeen::default(),
             away: None,
             pupil_offset: PupilOffset::default(),
@@ -1294,6 +1313,15 @@ impl Worker {
         let started = Instant::now();
         let mut o = self.engines[eye].process_open(img, pitch as f64, open as f64, t, &self.params[eye]);
         let processed = started.elapsed();
+        let (relearns, x_min) = self.engines[eye].lens_relearns();
+        if relearns > self.lens_relearns[eye] {
+            eprintln!(
+                "live: {}: no pupil for {:.0} s: the lens edge learnt again from the frames from now on (search window from x {x_min:.0})",
+                ["L", "R"][eye],
+                live::LENS_RELEARN_S
+            );
+        }
+        self.lens_relearns[eye] = relearns;
         if o.veto.ran {
             self.veto_runs += 1;
             self.veto_n += 1;
@@ -1417,6 +1445,10 @@ impl Worker {
                 ));
             }
         }
+        // The glints near the pupil themselves, for frameeyeosc's gaze_source "pupil" (the glint points part; none while
+        // the glint tracking is off or without a pupil)
+        let pupil_vis = if pupil.is_some() { o.f.pupil_vis } else { f64::NAN };
+        let points = liveshm::points_of(tracking && pupil.is_some(), &self.glints, o.r, pupil_vis);
         let state = self.calib_state();
         let recalib = self.engines.iter().any(|e| e.recalib_suggested);
         self.writer.update(|s| {
@@ -1465,6 +1497,14 @@ impl Worker {
             // The lower-lid trial: NaN with the switch off (Out::lower_lid is NaN then)
             s.lower_version = liveshm::LOWER_VERSION;
             s.lower_lid[eye] = o.lower_lid as f32;
+            // The iris radius this frame measured (NaN when it did not)
+            s.iris_version = liveshm::IRIS_VERSION;
+            s.iris_r[eye] = live::measured_limbus_r(&o.f) as f32;
+            s.points_version = liveshm::POINTS_VERSION;
+            s.points[eye] = points;
+            // The running limbus radius the iris fit chose against (NaN before it has one)
+            s.limbus_version = liveshm::LIMBUS_VERSION;
+            s.limbus_ref[eye] = o.limbus_ref as f32;
         });
         self.shared.frames.fetch_add(1, Ordering::Relaxed);
         // (last: a new wear it starts takes effect from the next frame)
@@ -2314,6 +2354,24 @@ mod tests {
         assert!(!shared.preview_wanted(7 * s), "`preview off` at once");
     }
 
+    #[test]
+    fn glints_on_keeps_the_tracking_on_only_while_renewed() {
+        let shared = Shared::default();
+        let s = 1_000_000_000u64;
+        assert!(!shared.glints_leased(5 * s) && !glints_on(&shared), "off at start");
+        shared.lease_glints(15, 5 * s);
+        assert!(shared.glints_leased(5 * s) && shared.glints_leased(20 * s - 1));
+        assert!(!shared.glints_leased(20 * s), "off by itself when it runs out");
+        shared.lease_glints(15, 10 * s);
+        assert!(shared.glints_leased(24 * s), "renewed");
+        // (the live clock is far past these made-up times: a lease from now is on, one in the past is not)
+        let now = liveshm::clock_ns(libc::CLOCK_MONOTONIC);
+        shared.lease_glints(30, now);
+        assert!(glints_on(&shared));
+        shared.lease_glints(1, now.saturating_sub(2 * s));
+        assert!(!glints_on(&shared));
+    }
+
     /// The worker end to end on made-up frames (no eye in them): the preview's file appears while it is asked for,
     /// holds both eyes' pictures, and goes once it is not renewed, frames or not.
     #[test]
@@ -2354,11 +2412,14 @@ mod tests {
         // ellipse without a pupil (there is no eye in these frames)
         let live = std::fs::read(dir.join("live")).unwrap();
         let word = |at: usize| u32::from_le_bytes(live[at..at + 4].try_into().unwrap());
-        assert_eq!((word(8), word(304), word(308)), (360, liveshm::SHAPE_VERSION, 1));
+        assert_eq!((word(8), word(304), word(308)), (672, liveshm::SHAPE_VERSION, 1));
         assert!((0..8).all(|i| f32::from_bits(word(312 + 4 * i)).is_nan()));
         // ...and the lower-lid part, NaN with its switch off (the default)
         assert_eq!(word(344), liveshm::LOWER_VERSION);
         assert!((0..2).all(|i| f32::from_bits(word(352 + 4 * i)).is_nan()));
+        // ...and the iris part, NaN without a pupil
+        assert_eq!(word(360), liveshm::IRIS_VERSION);
+        assert!((0..2).all(|i| f32::from_bits(word(368 + 4 * i)).is_nan()));
         // Asked (as `preview on` does): both eyes' pictures, the left one turned upright like the engine's frame
         shared.set_preview(true, liveshm::clock_ns(libc::CLOCK_MONOTONIC));
         for k in 30..120 {

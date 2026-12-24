@@ -187,6 +187,14 @@ mod tests {
         assert_eq!(steps, vec![Step { seconds: 900.0, label: "normal".into() }]);
     }
 
+    /// The panel's guest eye test records with it the same way: one long step, no light, longer than the test can take
+    /// (about 5 to 8 minutes; its re-seat waits a minute at the most).
+    #[test]
+    fn the_guest_protocol_is_one_long_step() {
+        let steps = parse(include_str!("../protocol_guest.txt")).unwrap();
+        assert_eq!(steps, vec![Step { seconds: 900.0, label: "normal".into() }]);
+    }
+
     #[test]
     fn the_contribution_protocol_has_a_sound_for_each_step() {
         let steps = parse(include_str!("../protocol_contrib.txt")).unwrap();

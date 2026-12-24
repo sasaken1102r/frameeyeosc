@@ -298,6 +298,11 @@ void testPupilKeys() {
     CHECK(findSetting(key::kGazeDebugDotsCompare) != nullptr &&
           findSetting(key::kGazeDebugDotsCompare)->type == SettingType::Bool &&
           findSetting(key::kGazeDebugDotsCompare)->defaultNumber == 0);
+    // Valve's raw dot's switch: the panel's own, off by default
+    CHECK(findSetting(key::kGazeDebugDotsValveRaw) != nullptr &&
+          findSetting(key::kGazeDebugDotsValveRaw)->type == SettingType::Bool &&
+          findSetting(key::kGazeDebugDotsValveRaw)->defaultNumber == 0);
+    CHECK(std::string(key::kGazeDebugDotsValveRaw) == "gaze_debug_dots_valve_raw");
     // ...with the limits frameeyeosc's config check has (gaze_fit.h's, which a core test compares with config.rs)
     for (const auto& eye : kPupilMapKeys) {
         for (int i = 0; i < 6; ++i) {
@@ -1004,6 +1009,17 @@ void testDominantEyeAndSaturation() {
         "\"misses_deg\": [0.5, null]}}", 0, false).eyeballMap;
     CHECK(fitted.known && fitted.reason.empty() && fitted.eye.empty() && std::isnan(fitted.misses[1]));
     CHECK(!parseStatus("{\"pid\": 1, \"eyeball_map\": null}", 0, false).eyeballMap.known);
+    // "pupil_slip.short": each eye short of glint pairs at the last whole fit; null (another source), missing (an older
+    // frameeyeosc) or not a pair of booleans = neither
+    const EyeStatus slip = parseStatus(
+        "{\"pid\": 1, \"pupil_slip\": {\"calibrated\": [false, true], \"k_from\": [\"none\", \"fit\"], "
+        "\"short\": [true, false], \"correction_px\": [[0, 0], [0, 0]], \"steps\": 0}}", 0, false);
+    CHECK(slip.pupilSlipShort[0] && !slip.pupilSlipShort[1]);
+    for (const char* text : {"{\"pid\": 1, \"pupil_slip\": null}", "{\"pid\": 1, \"pupil_slip\": {\"steps\": 0}}",
+                             "{\"pid\": 1, \"pupil_slip\": {\"short\": [1, \"yes\"]}}"}) {
+        const EyeStatus none = parseStatus(text, 0, false);
+        CHECK(!none.pupilSlipShort[0] && !none.pupilSlipShort[1]);
+    }
 }
 
 /** status.json's missed_rate, max_processing_ms and dropped_rate, and who was slow while the eye data rate is low. */
@@ -1474,6 +1490,28 @@ void testCameraHalfLids() {
     CHECK(!calibrated(3));  // the levels not learnt yet
     CHECK(!calibrated(0));
     CHECK(!cameraHalfLids(parseStatus("{\"pid\": 1, \"time\": 0}", 0, false)));  // no camera (older)
+}
+
+/** The sidebar's gaze before smoothing: the source in use's own (source_raw), or Valve's raw.gaze from an older core. */
+void testSourceRaw() {
+    const std::string raw = "\"raw\": {\"gaze\": [0.2, -0.1], \"gaze_left\": [0.25, -0.1], \"gaze_right\": [0.15, -0.1]}";
+    const EyeStatus older = parseStatus("{\"pid\": 1, \"time\": 0, " + raw + "}", 0, false);
+    CHECK(!older.hasSourceRaw && older.hasRaw);
+    CHECK(gazeBeforeSmoothing(older, -1).v[0] == 0.2 && gazeBeforeSmoothing(older, 0).v[0] == 0.25 &&
+          gazeBeforeSmoothing(older, 1).v[0] == 0.15);
+    const EyeStatus newer = parseStatus(
+        "{\"pid\": 1, \"time\": 0, " + raw +
+            ", \"source_raw\": {\"source\": \"pupil\", \"gaze\": [0.05, 0.02], \"gaze_left\": [0.07, 0.02], "
+            "\"gaze_right\": [0.03, 0.02]}}",
+        0, false);
+    CHECK(newer.hasSourceRaw && newer.sourceRawName == "pupil");
+    CHECK(gazeBeforeSmoothing(newer, -1).v[0] == 0.05 && gazeBeforeSmoothing(newer, -1).v[1] == 0.02);
+    CHECK(gazeBeforeSmoothing(newer, 0).v[0] == 0.07 && gazeBeforeSmoothing(newer, 1).v[0] == 0.03);
+    // raw stays Valve's own
+    CHECK(newer.gaze.v[0] == 0.2);
+    // null (no sample yet): none
+    const EyeStatus none = parseStatus("{\"pid\": 1, \"time\": 0, \"source_raw\": null}", 0, false);
+    CHECK(!none.hasSourceRaw && !gazeBeforeSmoothing(none, -1).valid());
 }
 
 void testCameraStatus() {
@@ -2232,9 +2270,55 @@ void testEyeballNow() {
         CHECK(eyeballNow(SettingsView(m), m.status) == EyeballNow::NotChosen);
         m.status.running = true;
     }
+    // The whole fit's four corners: with a camera source, or with the eye cameras' values reaching frameeyeosc whatever
+    // the source (it makes both camera maps then too)
+    CHECK(fitCorners(SettingsView(m), m.status));
+    m.config.root.set(key::kGazeSource, JsonValue::makeString("valve"));
+    CHECK(!fitCorners(SettingsView(m), m.status));
+    m.status.camera.known = true;
+    m.status.camera.present = true;
+    CHECK(fitCorners(SettingsView(m), m.status));
+    m.status.running = false;
+    CHECK(!fitCorners(SettingsView(m), m.status));
+}
+
+/**
+ * Whether switching to a source on the Eye fit tab sends its gaze at once (its detail panel's button says the whole
+ * fit comes next otherwise): Valve always; a camera source once its map file is there, and not while frameeyeosc says
+ * the chosen one waits for its map.
+ */
+void testGazeSourceMapReady() {
+    using gaze_measure::GazeSource;
+    PanelModel m;
+    m.config.exists = true;
+    m.config.root.type = JsonValue::Type::Object;
+    m.status.running = true;
+    // No map files (none next to a config.json in a folder that isn't there, nor without a folder)
+    m.cameraMaps[0] = m.cameraMaps[1] = true;
+    m.configPath = "/nonexistent-frameeyeosc-test/config.json";
+    readCameraMaps(m);
+    CHECK(!m.cameraMaps[0] && !m.cameraMaps[1]);
+    m.configPath = "config.json";
+    readCameraMaps(m);
+    CHECK(!m.cameraMaps[0] && !m.cameraMaps[1]);
+    const SettingsView v(m);
+    CHECK(gazeSourceMapReady(m, v, GazeSource::Valve));
+    CHECK(!gazeSourceMapReady(m, v, GazeSource::Eyeball) && !gazeSourceMapReady(m, v, GazeSource::Pupil));
+    // Each camera source by its own file ([0] the eyeball's, [1] the pupil position's)
+    m.cameraMaps[1] = true;
+    CHECK(!gazeSourceMapReady(m, v, GazeSource::Eyeball) && gazeSourceMapReady(m, v, GazeSource::Pupil));
+    m.cameraMaps[0] = true;
+    CHECK(gazeSourceMapReady(m, v, GazeSource::Eyeball));
+    // The one chosen waiting for its map (its file not read yet, or not used): not ready; the other one still is
+    m.config.root.set(key::kGazeSource, JsonValue::makeString("pupil"));
+    m.status.eyeball = "no_map";
+    CHECK(!gazeSourceMapReady(m, v, GazeSource::Pupil) && gazeSourceMapReady(m, v, GazeSource::Eyeball));
+    m.status.eyeball = "in_use";
+    CHECK(gazeSourceMapReady(m, v, GazeSource::Pupil));
 }
 
 int main() {
+    testGazeSourceMapReady();
     testEyeballNow();
     testExtrasRead();
     testExtrasCoreEdges();
@@ -2274,6 +2358,7 @@ int main() {
     testOwnEyeGazeSetting();
     testGazeDebugRings();
     testCameraStatus();
+    testSourceRaw();
     testLidsFromCameras();
     testCameraHalfLids();
     testWarmingShown();

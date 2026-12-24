@@ -107,6 +107,62 @@ const RAY_REACH: f64 = 1.9;
 /// (closes missed 0.39 -> 0.40 a minute), and the switch itself never happens there.
 const IRIS_FIRST_SHARE: f64 = 0.35;
 const IRIS_VALLEY: f64 = 0.5;
+/// The limbus radius (`Features::limbus_r`, the panel's IPD measurement's) is the largest group of the iris rays' radii
+/// that agree within this share of one of them (on a tie the smaller radius), not the median of all of them as
+/// `iris_r`: with the IPD dial set narrower than the eyes the lids cut into the ray fan (their edges read beyond the
+/// limbus), and the median of all landed in the lids' radii. 2026-12-13 dial recording (one wearer, the dial held from
+/// about 6 mm narrower than the eyes to about 6 mm wider): with the dial about 2 / 4 / 6 mm narrower the right eye's
+/// iris_r read 1.4-1.5 times the radius from its limbus rays (in 39 / 33 / 1% of its frames), and the panel's IPD
+/// estimate came out about 5 / 6.6 mm narrower than the ruler / none; from the group within 0.5 mm of the ruler, and
+/// within 0.7 mm from the eyes' width to about 6 mm wider (within 0.6 mm before). iris_r itself (the lids' scale) is
+/// unchanged: on a second wearer's 2026-12-10 recordings the group moved their lids too (closed read differently in
+/// 0.1-1% of frames).
+/// Since 2026-12-18 the limbus's rays toward large x take the first rise out of the iris (as `Extractor::iris_first`
+/// does for iris_r, IRIS_FIRST_SHARE / IRIS_VALLEY, from the profile's first gradient on), whatever iris_first says:
+/// with the dial narrower the eye is seen more from the side, the limbus's own rise is weak and the lid's edge and the
+/// glints beyond it are the strongest, and on the Frame the live limbus read 1.4-1.5 x the running radius in most of a
+/// window's frames, so the panel never got a steady estimate. 2026-12-18 short dial recording (the same wearer, dial
+/// about 6 mm narrower): the right eye's limbus over 1.2 x the running radius in 18% of the frames -> 1%, its median
+/// unchanged, the panel's estimates within 0.3 mm of before at every hold; 2026-12-13 dial recording within 0.35 mm
+/// of before at every hold, the same runs finishing; the second wearer's 2026-12-10 recordings: one moved 0.04 mm at
+/// most, the two taken while the headset was still settling by a median of 0.16 / 0.17 mm and up to 1.0 / 1.3
+/// mm on single runs (their runs already spread over 1.2 / 0.7 mm), every run finishing as before. iris_r and
+/// everything from it are unchanged (replay CSVs byte-identical).
+const IRIS_GROUP_SHARE: f64 = 0.08;
+/// Since 2026-12-20 the limbus's rays toward large x also take a weaker rise before the rule above's: at least this
+/// share of the ray's threshold (`Levels::step`) and of its strongest rise, where that rule needs the whole threshold
+/// and IRIS_FIRST_SHARE, with the same IRIS_VALLEY after it, the first such on each ray. Where the two rules' groups
+/// differ (by IRIS_GROUP_SHARE) the one nearer the engine's running limbus radius is the limbus
+/// (`Extractor::limbus_ref`, learnt only from the frames where they agree, `Features::limbus_clear`; the rule above
+/// alone without it). With the IPD dial about 4 mm narrower than the eyes (2026-12-20 dial recording, the same wearer)
+/// the left eye's limbus rises were 0.6-0.85 of the threshold and 0.2-0.35 of the strongest rise (the lower lid, and a
+/// bright reflection beyond the sclera), so most rays took the edges beyond: the left limbus read about 1.43 x its own
+/// radius at the middle in 52% of the frames there (38% with the dial 2 mm narrower). The first version of this
+/// (2026-12-20) chose against the running iris radius, which is no limbus: on a wear whose iris radius ran on an edge
+/// beyond the limbus (the right eye at about 1.45 x its limbus, the Frame 2026-12-21) it chose those edges and kept the
+/// running radius there, and the panel's IPD measurement never got steady.
+const LIMBUS_RISE_FLOOR: f64 = 0.6;
+const LIMBUS_RISE_SHARE: f64 = 0.2;
+
+/// The largest group of radii (IRIS_GROUP_SHARE): its median, then the median of the radii within the share of that,
+/// and how many those are; NaN with fewer than 3.
+fn limbus_group(rho: &[f64]) -> (f64, u32) {
+    let near = |c: f64| rho.iter().copied().filter(move |&r| (r - c).abs() < IRIS_GROUP_SHARE * c);
+    let mut best = (0, f64::NAN);
+    for &c in rho {
+        let n = near(c).count();
+        if n > best.0 || (n == best.0 && c < best.1) {
+            best = (n, c);
+        }
+    }
+    if best.0 == 0 {
+        return (f64::NAN, 0);
+    }
+    let med = vision::median(&mut near(best.1).collect::<Vec<f64>>());
+    let mut keep: Vec<f64> = near(med).collect();
+    let n = keep.len() as u32;
+    (if n >= 3 { vision::median(&mut keep) } else { f64::NAN }, n)
+}
 /// A pupil from the extended search (`Search::find_x_min`) must have its small-x (temporal) edge left of `x_min` +
 /// this many px: one further in is for the search inside `x_min` to find, and is not taken from the extended one (the
 /// same distance as `live::EDGE_LOST_PX`).
@@ -595,6 +651,13 @@ pub struct Features {
     pub outline_vis: f64,
     pub iris_r: f64,
     pub iris_n: u32,
+    /// The same rays' largest group (IRIS_GROUP_SHARE): the limbus radius (px) and its inliers, for the panel's IPD
+    /// measurement (live::measured_limbus_r); NaN, 0 without one.
+    pub limbus_r: f64,
+    pub limbus_n: u32,
+    /// The two rules for the limbus's rays (LIMBUS_RISE_FLOOR) gave the same group: a frame the running limbus radius
+    /// may learn from (`Extractor::limbus_ref`).
+    pub limbus_clear: bool,
     pub upper_skin_y: f64,
     pub upper_y: f64,
     pub lower_y: f64,
@@ -641,6 +704,9 @@ impl Default for Features {
             outline_vis: n,
             iris_r: n,
             iris_n: 0,
+            limbus_r: f64::NAN,
+            limbus_n: 0,
+            limbus_clear: false,
             upper_skin_y: n,
             upper_y: n,
             lower_y: n,
@@ -935,6 +1001,9 @@ pub struct Extractor {
     /// The iris radius takes the first rise out of the iris toward large x, not the strongest (IRIS_FIRST_SHARE; live
     /// sets it for a wear whose radius is implausible for its pupil).
     pub iris_first: bool,
+    /// The engine's running limbus radius (px; live::EyeEngine's, from the frames with `Features::limbus_clear`): where
+    /// the limbus's two rules differ, the group nearer it is the limbus (LIMBUS_RISE_FLOOR); None: the first rule's.
+    pub limbus_ref: Option<f64>,
     /// The level of FALLBACK_BLOB_LEVELS that gave the last frame's pupil, tried first on the next frame (NaN: that
     /// pupil was not the fallback's, or there was none).
     fb_level: f64,
@@ -949,6 +1018,7 @@ impl Default for Extractor {
             op_x0: W,
             lid_r: f64::NAN,
             iris_first: false,
+            limbus_ref: None,
             fb_level: f64::NAN,
             levels: Levels::AS_BUILT,
             op: Vec::new(),
@@ -1138,9 +1208,12 @@ impl Extractor {
             f.outline_angle_deg = if o.a >= o.b { o.angle_deg } else { o.angle_deg + 90.0 };
             f.outline_vis = share;
         }
-        let (r, n) = self.iris_fit(&p, xmax);
+        let ((r, n), (lr, ln), clear) = self.iris_fit(&p, xmax);
         f.iris_r = r;
         f.iris_n = n;
+        f.limbus_r = lr;
+        f.limbus_n = ln;
+        f.limbus_clear = clear;
         let rn = r_ref.unwrap_or(if r.is_finite() { r } else { 2.0 * p.a });
         let whole = p.vis >= UPPER_WHOLE_VIS || (!f.diag.fallback_partial && p.top_vis >= UPPER_WHOLE_VIS);
         // (the widened-lid margin not on a partial pupil of the fallback levels: the lids measured around part of a
@@ -1591,8 +1664,10 @@ impl Extractor {
 
     /// Iris radius from limbus crossings on rays to the left and right (top and bottom excluded), mapped into the
     /// pupil ellipse's frame; crossings on the right (large x: the nasal side of both upright images, dark iris ->
-    /// bright sclera) are preferred (feat2 calls them "nasal", its comments "temporal"). (R, inliers).
-    fn iris_fit(&self, p: &Pupil, xmax: f64) -> (f64, u32) {
+    /// bright sclera) are preferred (feat2 calls them "nasal", its comments "temporal"). (R, inliers) as the median of
+    /// them all, then (R, inliers) of the limbus's rays' largest group (limbus_group, LIMBUS_RISE_FLOOR), and whether
+    /// both of the limbus's rules gave that group (`Features::limbus_clear`).
+    fn iris_fit(&self, p: &Pupil, xmax: f64) -> ((f64, u32), (f64, u32), bool) {
         let (cx, cy) = (p.cx, p.cy);
         let t = p.ell.angle_deg.to_radians();
         let ratio = p.ell.b.min(p.ell.a) / p.ell.a.max(p.ell.b);
@@ -1603,6 +1678,8 @@ impl Extractor {
         let nr = ((95.0 - start) / 0.75).ceil().max(0.0) as usize;
         let rs: Vec<f64> = (0..nr).map(|i| start + i as f64 * 0.75).collect();
         let mut res: Vec<(f64, bool)> = Vec::new();
+        let mut lim: Vec<f64> = Vec::new();
+        let mut lim_weak: Vec<f64> = Vec::new();
         let mut prof: Vec<f64> = Vec::with_capacity(nr);
         let mut rok: Vec<f64> = Vec::with_capacity(nr);
         let degs = (0..17).map(|i| -40 + 5 * i).chain((0..17).map(|i| 140 + 5 * i));
@@ -1647,36 +1724,68 @@ impl Extractor {
             if gg[k] < th {
                 continue;
             }
+            let strongest = k;
+            let first_rise = |from: usize| {
+                (from..strongest).find(|&i| {
+                    gg[i] >= th
+                        && gg[i] >= IRIS_FIRST_SHARE * gg[strongest]
+                        && gg[i] >= gg[i - 1]
+                        && gg[i] >= gg[i + 1]
+                        && gg[i + 1..strongest].iter().any(|&g| g < IRIS_VALLEY * gg[i])
+                })
+            };
+            // The limbus's weaker rise (LIMBUS_RISE_FLOOR)
+            let weak_rise = |i: usize| {
+                gg[i] >= LIMBUS_RISE_FLOOR * th
+                    && gg[i] >= LIMBUS_RISE_SHARE * gg[strongest]
+                    && gg[i] >= gg[i - 1]
+                    && gg[i] >= gg[i + 1]
+                    && gg[i + 1..strongest].iter().any(|&g| g < IRIS_VALLEY * gg[i])
+            };
+            // (in the pupil ellipse's frame)
+            let radius = |k: usize| {
+                let r = rok[k + 1] + 0.375;
+                let v = (d.0 * r, d.1 * r);
+                let (ra, rb) = (v.0 * ua.0 + v.1 * ua.1, v.0 * ub.0 + v.1 * ub.1);
+                ra.hypot(rb / ratio)
+            };
+            // The limbus (limbus_r) takes the first rise toward large x always (IRIS_GROUP_SHARE), and by the second rule
+            // the first weaker one before it (LIMBUS_RISE_FLOOR)
+            if large_x {
+                let first = first_rise(2).unwrap_or(strongest);
+                lim.push(radius(first));
+                lim_weak.push(radius((2..first).find(|&i| weak_rise(i)).unwrap_or(first)));
+            }
             // Toward large x the limbus is the first rise out of the iris: an earlier rise of its own (the gradient
             // falls back below IRIS_VALLEY of it before the strongest) at least IRIS_FIRST_SHARE as strong is the
             // limbus, and the strongest one an edge beyond the sclera (IRIS_FIRST_SHARE).
             if self.iris_first
                 && large_x
-                && let Some(i) = (3..k).find(|&i| {
-                    gg[i] >= th
-                        && gg[i] >= IRIS_FIRST_SHARE * gg[k]
-                        && gg[i] >= gg[i - 1]
-                        && gg[i] >= gg[i + 1]
-                        && gg[i + 1..k].iter().any(|&g| g < IRIS_VALLEY * gg[i])
-                })
+                && let Some(i) = first_rise(3)
             {
                 k = i;
             }
-            let r = rok[k + 1] + 0.375;
-            let v = (d.0 * r, d.1 * r);
-            let (ra, rb) = (v.0 * ua.0 + v.1 * ua.1, v.0 * ub.0 + v.1 * ub.1);
-            res.push((ra.hypot(rb / ratio), large_x));
+            res.push((radius(k), large_x));
         }
         if res.len() < 4 {
-            return (f64::NAN, 0);
+            return ((f64::NAN, 0), (f64::NAN, 0), false);
         }
         let large_x_n = res.iter().filter(|r| r.1).count();
         let mut rho: Vec<f64> = res.iter().filter(|r| large_x_n < 4 || r.1).map(|r| r.0).collect();
+        // (with fewer than 4 rays toward large x, the limbus from them all as before)
+        let group = |l: &[f64]| limbus_group(if l.len() >= 4 { l } else { &rho });
+        let (first, weak) = (group(&lim), group(&lim_weak));
+        // The two rules agree, or the weaker rise's group is nearer the running limbus radius (LIMBUS_RISE_FLOOR)
+        let clear = first.0.is_finite() && weak.0.is_finite() && (weak.0 - first.0).abs() < IRIS_GROUP_SHARE * first.0;
+        let limbus = match self.limbus_ref.filter(|r| r.is_finite()) {
+            Some(r) if !clear && weak.0.is_finite() && !((first.0 - r).abs() <= (weak.0 - r).abs()) => weak,
+            _ => first,
+        };
         let med = vision::median(&mut rho.clone());
         rho.retain(|&r| (r - med).abs() < 6.0);
         let n = rho.len() as u32;
         let r = if n >= 3 { vision::median(&mut rho) } else { f64::NAN };
-        (r, n)
+        ((r, n), limbus, clear)
     }
 
     /// Vertical gradient of the opened image blurred with sigma 1.5, gy[y] = smf[y+2] - smf[y-2] (0 in the two rows
@@ -2125,6 +2234,21 @@ mod tests {
     }
 
     #[test]
+    fn the_limbus_is_the_largest_group_of_rays_not_the_median_of_all() {
+        // The 2026-12-13 narrow-dial case: 4 limbus rays near 49, 6 into the lids at 66-90 (their median 70)
+        let rho = [48.5, 49.0, 50.0, 51.0, 66.0, 70.0, 72.0, 80.0, 85.0, 90.0];
+        let (r, n) = limbus_group(&rho);
+        assert_eq!(n, 4);
+        assert!((r - 49.5).abs() < 1e-9, "{r}");
+        // A tie: the smaller radius
+        let (r, n) = limbus_group(&[40.0, 41.0, 42.0, 70.0, 71.0, 72.0]);
+        assert_eq!((r, n), (41.0, 3));
+        // Fewer than 3 agree: none
+        assert!(limbus_group(&[40.0, 41.0, 60.0, 80.0]).0.is_nan());
+        assert!(limbus_group(&[]).0.is_nan());
+    }
+
+    #[test]
     fn finds_pupil_and_lids_on_a_synthetic_eye() {
         let img = synthetic_eye(250.0, 200.0, 25.0);
         let mut ex = Extractor::default();
@@ -2483,7 +2607,12 @@ mod tests {
     /// Pupil (12, radius 18) at (230, 200) in an iris (70, radius 45) on sclera (120), a ring of brighter iris (85) at
     /// radius 28..34, the lens edge band from x 350, and from x `band` on a band of `level` (not saturated).
     fn eye_with_band(band: usize, level: u8) -> Vec<u8> {
-        let mut img = vec![120u8; W * H];
+        eye_on_sclera(120, 85, band, level)
+    }
+
+    /// eye_with_band with the sclera `sclera` and the ring `ring` (70: no ring, the iris's own level).
+    fn eye_on_sclera(sclera: u8, ring: u8, band: usize, level: u8) -> Vec<u8> {
+        let mut img = vec![sclera; W * H];
         for y in 0..H {
             for x in 0..W {
                 let d = (x as f64 - 230.0).hypot(y as f64 - 200.0);
@@ -2494,11 +2623,11 @@ mod tests {
                 } else if d < 18.0 {
                     12
                 } else if (28.0..34.0).contains(&d) {
-                    85
+                    ring
                 } else if d < 45.0 {
                     70
                 } else {
-                    120
+                    sclera
                 };
             }
         }
@@ -2511,6 +2640,10 @@ mod tests {
         let mut ex = Extractor::default();
         let (f, _) = ex.extract(&eye_with_band(305, 200), 347.0, None, None, None);
         assert!(f.ok_pupil && (f.iris_r - 75.0).abs() < 3.0, "{f:?}");
+        // The limbus radius (the panel's IPD) takes the first rise always: the limbus, with the iris radius at the band
+        assert!((f.limbus_r - 45.0).abs() < 2.5 && f.limbus_n >= 4, "{f:?}");
+        let (f, _) = ex.extract(&eye_with_band(400, 0), 347.0, None, None, None);
+        assert!((f.limbus_r - 45.0).abs() < 2.5 && (f.iris_r - 45.0).abs() < 2.5, "{f:?}");
         let mut ex = Extractor { iris_first: true, ..Extractor::default() };
         // No band: the limbus, not the fainter ring inside the iris.
         let (f, _) = ex.extract(&eye_with_band(400, 0), 347.0, None, None, None);
@@ -2518,10 +2651,39 @@ mod tests {
         // A band 75 px out, brighter than the sclera: its edge is the strongest rise on the rays toward it, but the
         // limbus comes first.
         let (f, _) = ex.extract(&eye_with_band(305, 200), 347.0, None, None, None);
-        assert!(f.ok_pupil && (f.iris_r - 45.0).abs() < 2.5, "{f:?}");
+        assert!(f.ok_pupil && (f.iris_r - 45.0).abs() < 2.5 && (f.limbus_r - 45.0).abs() < 2.5, "{f:?}");
         // With the band right at the limbus there is one rise, the limbus's.
         let (f, _) = ex.extract(&eye_with_band(275, 200), 347.0, None, None, None);
         assert!(f.ok_pupil && (f.iris_r - 45.0).abs() < 2.5, "{f:?}");
+    }
+    #[test]
+    fn a_faint_limbus_nearer_the_running_limbus_radius_is_the_limbus_not_the_brighter_band_beyond() {
+        // The sclera only a little brighter than the iris: its rise under the rays' threshold, the band's edge 75 px
+        // out the strongest
+        let img = eye_on_sclera(85, 85, 305, 125);
+        let mut ex = Extractor::default();
+        let (f, _) = ex.extract(&img, 347.0, None, None, None);
+        assert!(f.ok_pupil && (f.limbus_r - 75.0).abs() < 3.0 && !f.limbus_clear, "without a running limbus radius the first rule: {f:?}");
+        // The running iris radius plays no part (on such an eye it is the band's)
+        let (g, _) = ex.extract(&img, 347.0, None, Some(45.0), None);
+        assert_eq!(g.limbus_r.to_bits(), f.limbus_r.to_bits());
+        ex.limbus_ref = Some(50.0);
+        let (f, _) = ex.extract(&img, 347.0, None, Some(75.0), None);
+        assert!((f.limbus_r - 45.0).abs() < 2.5 && f.limbus_n >= 4 && !f.limbus_clear, "{f:?}");
+        // A running limbus radius nearer the band keeps the band
+        ex.limbus_ref = Some(72.0);
+        let (f, _) = ex.extract(&img, 347.0, None, Some(45.0), None);
+        assert!((f.limbus_r - 75.0).abs() < 3.0, "{f:?}");
+        // One rise out of the iris (no ring inside it): both rules agree, a frame to learn from
+        let (f, _) = ex.extract(&eye_on_sclera(120, 70, 305, 200), 347.0, None, None, None);
+        assert!((f.limbus_r - 45.0).abs() < 2.5 && f.limbus_clear, "{f:?}");
+        // The fainter ring inside the iris is not the limbus, with or without a running limbus radius
+        let mut ex = Extractor::default();
+        let (f, _) = ex.extract(&eye_with_band(400, 0), 347.0, None, None, None);
+        assert!((f.limbus_r - 45.0).abs() < 2.5, "{f:?}");
+        ex.limbus_ref = Some(46.0);
+        let (f, _) = ex.extract(&eye_with_band(400, 0), 347.0, None, None, None);
+        assert!((f.limbus_r - 45.0).abs() < 2.5, "{f:?}");
     }
     #[test]
     fn the_higher_band_finds_a_widened_lid_above_the_usual_one() {

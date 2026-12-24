@@ -451,7 +451,12 @@ struct Actions {
     double pitchDeg = 0.0;
     int seconds = 0;            ///< the countdown on the target (0 = none): the seconds measured, or the eyes-shut 3, 2, 1
     double progress = 0.0;      ///< the ring on the target, 1 -> 0 over one step
-    bool arrived = false;       ///< the target has finished gliding to this step (or didn't have to move)
+    /// the step count below the target's ring ("3/10"; 0 = none): the whole fit's step shown, all through it (its
+    /// capture and tries alike: a retry the same number; the eyes-shut step the last one); none when re-centering
+    /// (one dot)
+    int countStep = 0;
+    int countOf = 0;            ///< ...of this many steps
+    bool arrived = false;     ///< the target has finished gliding to this step (or didn't have to move)
     std::string log;            ///< a try's numbers to log (tryText), and at the end the gains; lines split by '\n'
 };
 

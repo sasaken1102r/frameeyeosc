@@ -174,6 +174,13 @@ const FALLBACK_PARTIAL_NEAR_PX: f64 = 40.0;
 /// The developer's 10 recorded calibrations: at most 3.3 (median 2.2); issue 38's wear calibration, the left eye 3.0 and
 /// the right eye 5.4 (R 88 px with a pupil 1.2 x the left one's).
 const IRIS_PUPIL_MAX: f64 = 4.0;
+/// The running limbus radius (`EyeEngine::limbus_est`): over this many seconds of the frames where both of the iris
+/// fit's limbus rules agree (feat::Features::limbus_clear, on measured_limbus_r's frames), and given to the fit
+/// (feat::Extractor::limbus_ref) once it has LIMBUS_REF_MIN of them. Not the running iris radius (`r_est`): that one
+/// can run on an edge beyond the limbus (the lids' scale is all it is for), and the limbus chosen against it stayed
+/// there (the Frame 2026-12-21, the right eye at about 1.45 x its limbus).
+const LIMBUS_REF_S: f64 = 30.0;
+const LIMBUS_REF_MIN: usize = 10;
 /// The lower lid hardly moves in a blink: a lower line found without the pupil more than this many iris radii below
 /// the last one seen with it is something else (`EyeEngine::last_lower`). Issue 38's wear calibration (a prescription
 /// insert): the left eye's lower line went 0.98 r (median) further down on the closed eye, so the closed eye read 0.95 r
@@ -253,6 +260,119 @@ const TRACK_AP_TAU_S: f64 = 20.0;
 const TRACK_AP_MAX: f64 = 0.6;
 /// For this long after a wear starts the iris radius is taken from the history (the running estimate is settling).
 const R_PRIOR_S: f64 = 10.0;
+/// The lens edge (and the search window and grey levels from the same mean image) is learnt again, from the frames from
+/// then on, once the pupil has not been found for this long (s). It is otherwise learnt once a wear, from its first 20 s:
+/// on the headset 2026-12-15 an HMD lying "worn" by the proximity sensor from 23:00:44 (Valve's own eye tracker never
+/// started until a 1.5 s off and on at 23:07:59) gave a window from x 112 / 126 instead of 186; the put-on stopped
+/// no frames, so it stayed, and neither eye found its pupil for the four minutes worn after it. Four worn recordings
+/// replayed after 30 or 300 s of that HMD's frames (replay's EYECAM_PREFIX) lost the pupil the same way (an eye down to
+/// 0 to 31% of its frames, window from 112 / 126); with this they found it as when replayed alone (the same to the
+/// point after the first 10 s), window back at 183 to 186. Once the pupil is found again the edge is learnt over once more
+/// from there (`lens_pending`), so the frames without it never count. Frames that read closed don't count toward
+/// LENS_RELEARN_S (`lens_nopupil`): a shut eye's lid skin would make the brightest column and so the levels (the
+/// closed-eye rule's, the pupil's thresholds), and someone asleep in the headset would have the edge learnt again
+/// every 20 s all night. A mean image started over takes every frame, and its edge is in use from its first (one
+/// frame's edge for 0.5 s, as at a wear's start): a guest recording after 30 s of that HMD lost her right eye's pupil
+/// for 75 s (0 to 14% of the frames, 96 to 100% this way) when the new edge waited for 4 frames, or skipped the frames
+/// that read closed: on the empty HMD's edge a little longer, false pupils made her open eye read closed, so the edge
+/// was never learnt again. Eyes shut right after it starts over are learnt from until the pupil is found again, which
+/// starts it over once more. An eye that reads closed for want of the right open references is held only until
+/// LENS_SHUT_S. Of the 48 worn recordings replayed alone, 43 give the same bytes; 5 (2026-10-09, an eye without its
+/// pupil for over 10 s while not reading closed) move the pupil share by -1.0 to +0.8 points, and EyeLid by 0.3 or more
+/// on 0.1 to 0.9% of their frames (up to 0.75, open against shut, at most 52 frames in a row), all but 2 (between
+/// steps) in the "normal" steps (eyes open): read shut where they were open before in 73 stretches, open where they
+/// were shut in 77, all but 6 shorter than 9 frames. At 0.7 and 0.5 times the brightness (replay's --gain, 31
+/// recordings) the same 5 differ and no other.
+/// Limits: only the lens edge, the search window, the grey levels and the open eye's references (LENS_REFS_RUN_S) are
+/// learnt again. The iris radius (r_est) learnt from an empty HMD's false pupils stays until the wear's next start
+/// (frames stopped for NEW_WEAR_GAP, the proximity hint): on 2026-12-15 the left eye had such pupils (80% of its
+/// frames, 23:02 to 23:08, iris radius 89.5 px); a wrong radius alone (89.5 / 66.8 px seeded) changed nothing.
+pub const LENS_RELEARN_S: f64 = 10.0;
+/// The cap on LENS_RELEARN_S's closed-frame hold (s): without the pupil for this long, frames that read closed counted
+/// too, the lens edge is learnt again all the same (each time the count starts over; one stretch for the journal). An
+/// eye that took an empty HMD's dark spots for pupils has its open box level (`box_open`) from them: worn after it, its
+/// box is brighter than that whether shut or not, so it reads closed with no pupil, and the hold alone would keep the
+/// empty HMD's edge until the wear's next start. Four worn recordings after 300 s of that HMD's frames with a dark disc
+/// in them (replay's EYECAM_PREFIX; the right eye took it for a pupil in 98% of them) read the right eye closed with no
+/// pupil throughout without this (0% where alone 98 to 99%); with it, from 61 to 65 s on as alone (90% of a second's
+/// frames; the three that last that long; 30 s: 31 to 34 s, 120 s: 121 to 132 s). Someone asleep in the headset has
+/// the edge learnt again once a minute: a close step's frames looped for 300 s (replay's --hold, 6 protocol recordings,
+/// also at --gain 0.5) read closed in the span exactly as without it, at 30, 60 or 120 s alike; after the eyes open
+/// EyeLid differs on 1 or 2 frames (0.75) or, in one eye, 16 to 21 frames by up to 0.48 (12.6 s after the last
+/// relearn, while the edge is being learnt), and the pupil comes back up to 0.10 s later.
+pub const LENS_SHUT_S: f64 = 60.0;
+/// After the lens edge was learnt again (either way), a this-long run of frames with a pupil found starts the open eye's
+/// references over (its box level, pupil size, darkness, roundness: box_open, a_open, inner_open, ba_open) if they
+/// refused at least LENS_REFS_GATED of the run's pupils as references wrong for it; runs of pupils mostly taken, or
+/// refused for what the lids do, leave them as they are. So until half the box level's span (BOX_OPEN_S) of the eye's
+/// pupils has gone into it since (into box_open: see `lens_refs_fresh`): from then on its median is theirs.
+/// Learnt from an empty HMD's spots, they refuse the eye's own pupil (`Diag::gated`, its box far brighter and its pupil
+/// paler than theirs), at once or only some seconds on (when the pupil is found away from the last one): with the edge
+/// alone learnt again the disc recording above found its pupil in 10 to 53% of the frames for the 90 s after it (86 to
+/// 46% refused), with this 94 to 97%. Not at the relearn itself: the shut eye of someone asleep reads closed by those
+/// references, and a shut eye shows pupil-like spots the references refuse (up to 8% of a looped close step's frames)
+/// but never a run of them: at most 25 frames in a row there, 339 on the disc recording's open eye.
+/// Limit: a sleeper's shut eye with a whole second of refused spots in a row would have its references started over
+/// from them: lid creases or lashes then taken as pupils, the box level learnt from skin, the eye would not read closed,
+/// and as those "pupils" also end LENS_SHUT_S's count, it would be shown open until a real pupil. The longest such run
+/// measured is the 25 frames above, on close steps looped for minutes (replay's --hold); there is no long recording of
+/// someone really asleep.
+pub const LENS_REFS_RUN_S: f64 = 1.0;
+/// The share of a LENS_REFS_RUN_S run that must have been refused (`Diag::gated`) as references wrong for the eye
+/// (`RefusedFor::refs_wrong`: not a pupil the lids cut into, as in a half-shut eye) to start the open eye's references
+/// over. In replays the disc recording above started them over in 6 of its 9 runs with a relearn (4 recordings,
+/// LENS_SHUT_S at 30, 60 and 120 s; the other 3 refused at most 44% of any 90 found pupils in the 30 s after it, and
+/// found the pupil in 62 to 100% of the frames after it). With the eye's own pupil (5 recordings of 2026-10-09, 3
+/// protocol recordings held shut for 60 or 300 s) that most refused share was 0 to 34%, but for one eye of 2026-10-09
+/// (18:34, right) that its references refused for seconds after the relearn: 96%, started over there (its pupil share
+/// +0.8 points against the old engine's, started over at each relearn +1.7). Started over at each relearn, they left
+/// the closed check off for 30 samples while they filled, and open eyes read shut less often than before in the 2 s
+/// after (8 stretches in 18 eye-seconds, 4 a minute elsewhere); this way none there.
+pub const LENS_REFS_GATED: f64 = 0.5;
+/// How much of the open eye's box level the medians keep (s): box_open, box_open_dim.
+const BOX_OPEN_S: f64 = 60.0;
+/// How much of the open eye's pupil the medians keep (s): its size, darkness and roundness (a_open, inner_open, ba_open).
+const PUPIL_OPEN_S: f64 = 20.0;
+
+/// What the open eye's references refused a pupil for (their check after `small_kept`; several can hold at once). That
+/// check has no roundness test: the open pupil's roundness (`ba_open`) only guards the pupils it lets through anyway
+/// (grown, small_kept).
+#[derive(Clone, Copy, Debug)]
+struct RefusedFor {
+    /// Under 0.45 x the open pupil's size (`a_open`).
+    small: bool,
+    /// Over PUPIL_MAX_GROW x it.
+    large: bool,
+    /// More than 15 levels paler inside than the open pupil (`inner_open`).
+    pale: bool,
+    /// Under half of its rays reached its edge (`vis`).
+    part: bool,
+    vis: f64,
+}
+
+impl RefusedFor {
+    fn any(&self) -> bool {
+        self.small || self.large || self.pale || self.part
+    }
+
+    /// Refused as references wrong for this eye, not for what its lids do: seen for the most part, and either paler
+    /// than they expect or seen whole (PUPIL_MIN_VIS). A lid cutting into the pupil (a half-shut eye, sleepy or
+    /// smiling; a squint; a crease on a shut lid) leaves a part of it: small, under half or just over half seen, and
+    /// not paler. A pupil they refuse as an empty HMD's spot taught them is a whole one.
+    /// Replays (2026-12-17, refused pupils while the references could start over, LENS_REFS_GATED): the 2026-11-18
+    /// half-open recording with a 70 s shut stretch held before three of its half-open steps (the edge learnt again just
+    /// before them): 751 refused, 0.30 to 0.49 x the open pupil's size, 0.28 to 0.57 of it seen (5th to 95th
+    /// percentile), 3 seen whole, 1 pale; 6 protocol recordings with the close step held 60 or 300 s (their squint step
+    /// after it): 2970, 0.25 to 0.41 x, 0.23 to 0.45 seen, 22 seen whole. Refusing the eye's own pupil after an empty
+    /// HMD's disc (the right eyes of the 4 disc recordings): 569, 34 to 97% of them seen whole; the 2026-10-09 18:34
+    /// right eye: 150, 0.63 to 0.84 seen, 142 pale, 0.86 to 1.18 x the size. Of a 1 s run these
+    /// votes made at most 1% on the half-open and protocol replays, and every run that started over did so as before.
+    /// Limit: a lid down past the pupil's middle that leaves the pupil and iris as one blob, large, pale and seen whole,
+    /// votes like wrong references (drawn frames: `lid_frame` with the lid at row 215); no half-open replay refused one.
+    fn refs_wrong(&self) -> bool {
+        !self.part && (self.pale || self.vis >= PUPIL_MIN_VIS)
+    }
+}
 /// When Valve's pitch falls by `GAZE_DROP_DEG` within `GAZE_DROP_WINDOW` s, EyeWide is 0 for `GAZE_DROP_HOLD` s: the
 /// upper lid follows a downward glance late, and the skin line briefly sits high above the pupil.
 const GAZE_DROP_DEG: f64 = 8.0;
@@ -413,6 +533,11 @@ pub struct Tune {
     /// taken for the skin line (replay's `--wide-line`, live's settings.json `wide_line`). Off by default, and off while
     /// a calibration collects its frames (livesvc, replay::replay_calib).
     pub wide_line: bool,
+    /// The lens edge learnt again after LENS_RELEARN_S without the pupil (on; replay's `--no-lens-relearn` turns it
+    /// off to compare with the engine before it).
+    pub lens_relearn: bool,
+    /// LENS_SHUT_S (replay's `--lens-shut-s`, to compare; infinite: never).
+    pub lens_shut_s: f64,
 }
 
 impl Default for Tune {
@@ -431,6 +556,8 @@ impl Default for Tune {
             small_pupil: true,
             lower_lid: false,
             wide_line: false,
+            lens_relearn: true,
+            lens_shut_s: LENS_SHUT_S,
         }
     }
 }
@@ -474,6 +601,8 @@ pub struct Out {
     pub lower: f64,
     pub box_f: f64,
     pub r: f64,
+    /// The running limbus radius given to this frame's iris fit (px, LIMBUS_REF_S; NaN before it has one).
+    pub limbus_ref: f64,
     pub pitch: f64,
     pub xmax: f64,
     /// The pupil search's left edge (`feat::search_x_min`): also the lid and iris-box regions' and the edge hold's.
@@ -978,6 +1107,36 @@ pub struct EyeEngine {
     cm_sum: Vec<f64>,
     cm_n: u32,
     cm_last: u64,
+    /// How many stretches without the pupil had the lens edge learnt again (LENS_RELEARN_S; once a stretch, however
+    /// often it is learnt again in it), for the journal.
+    lens_relearns: u32,
+    /// Every time it was learnt again (`lens_restarts`).
+    lens_restarts: u32,
+    /// Learnt again for want of the pupil, and no pupil found since: the first one starts the edge over once more.
+    lens_pending: bool,
+    /// Frames without the pupil while the eye did not read closed, since the last pupil (LENS_RELEARN_S counts these:
+    /// a shut eye is not an edge to learn again).
+    lens_nopupil: u32,
+    /// Frames without the pupil, read closed or not, since the last pupil or the last time the edge was learnt again
+    /// (LENS_SHUT_S counts these).
+    lens_any: u32,
+    /// Learnt again, and the open eye's references neither started over since (LENS_REFS_RUN_S) nor holding mostly the
+    /// eye's pupils since (`lens_refs_fresh`).
+    lens_refs_pending: bool,
+    /// How many times they were started over, for replays.
+    lens_refs_reset: u32,
+    /// Pupils put into box_open since the edge was learnt again (half its span ends `lens_refs_pending`; not those put
+    /// into box_open_dim, see where it counts).
+    lens_refs_fresh: u32,
+    /// The current run of frames with a pupil found, its last LENS_REFS_RUN_S: whether each was refused by the open
+    /// eye's references as references wrong for this eye (`RefusedFor::refs_wrong`), or not (taken, or refused for
+    /// what the lids do).
+    found: VecDeque<bool>,
+    /// Of `found`, those refused as references wrong for the eye (LENS_REFS_GATED).
+    found_votes: u32,
+    /// Pupils refused by the open eye's references, by what for (`RefusedFor`: small, large, pale, part; one pupil can
+    /// count in several), for replays.
+    refused: [u32; 4],
     xmax: f64,
     x_min: f64,
     /// The grey levels' scale for this wear, from the same mean image (`feat::Levels::for_profile`).
@@ -991,6 +1150,8 @@ pub struct EyeEngine {
     find_x_min: f64,
     prev_p_t: f64,
     r_est: LongMedian,
+    /// The running limbus radius (LIMBUS_REF_S).
+    limbus_est: LongMedian,
     skin: Win,
     /// The usual line's skin median, which the open-eye levels learn from while the widened-lid trial lifts `skin`.
     skin_usual: Win,
@@ -1237,6 +1398,17 @@ impl Default for EyeEngine {
             cm_sum: vec![0.0; vision::W],
             cm_n: 0,
             cm_last: 0,
+            lens_relearns: 0,
+            lens_restarts: 0,
+            lens_pending: false,
+            lens_nopupil: 0,
+            lens_any: 0,
+            lens_refs_pending: false,
+            lens_refs_reset: 0,
+            lens_refs_fresh: 0,
+            found: VecDeque::new(),
+            found_votes: 0,
+            refused: [0; 4],
             xmax: 346.0,
             x_min: feat::X_MIN,
             levels: feat::Levels::AS_BUILT,
@@ -1247,6 +1419,7 @@ impl Default for EyeEngine {
             prev_p_t: f64::NAN,
             // 30 s for R, 60 s for the open box level, 20 s for the open pupil.
             r_est: LongMedian::new(30.0),
+            limbus_est: LongMedian::new(LIMBUS_REF_S),
             skin: Win::new(),
             skin_usual: Win::new(),
             wide_line: WideLine::new(),
@@ -1260,12 +1433,12 @@ impl Default for EyeEngine {
             iris_first: false,
             last_lower: f64::NAN,
             grown: 0,
-            box_open: LongMedian::new(60.0),
-            box_open_dim: LongMedian::new(60.0),
+            box_open: LongMedian::new(BOX_OPEN_S),
+            box_open_dim: LongMedian::new(BOX_OPEN_S),
             prev_dim: false,
-            a_open: LongMedian::new(20.0),
-            inner_open: LongMedian::new(20.0),
-            ba_open: LongMedian::new(20.0),
+            a_open: LongMedian::new(PUPIL_OPEN_S),
+            inner_open: LongMedian::new(PUPIL_OPEN_S),
+            ba_open: LongMedian::new(PUPIL_OPEN_S),
             since_closed: u32::MAX / 2,
             last_wide: 0.0,
             wide_gate: WideGate::default(),
@@ -1286,6 +1459,36 @@ impl Default for EyeEngine {
 
 fn clamp01(v: f64) -> f64 {
     v.clamp(0.0, 1.0)
+}
+
+/// The iris radius this frame measured (px), as the running estimate takes it: a whole pupil of the usual search (not
+/// the extended or dim-side one, nor a partial pupil of the fallback levels) with at least 4 of the iris's edge rays;
+/// NaN otherwise.
+pub fn measured_iris_r(f: &Features) -> f64 {
+    if whole_usual(f) && f.iris_r.is_finite() && f.iris_n >= 4 { f.iris_r } else { f64::NAN }
+}
+
+/// The limbus radius this frame measured (px; Features::limbus_r, the iris rays' largest group), with at least 4 of
+/// the iris's edge rays in that group: what the live file's iris part gives (liveshm::LiveShm::iris_r, the panel's IPD
+/// measurement). On the frames of measured_iris_r and also on a pupil of the extended search (not the dim-side one, nor
+/// a partial pupil of the fallback levels): with the IPD dial set narrower than the eyes the cameras move toward the
+/// nose, and the eye sits in the picture's temporal shading past x_min (fixed in the first 20 s of a wear), where only
+/// the extended search finds the pupil. On the 2026-12-13 dial recording (one wearer, the dial held 15 s at each
+/// setting, x_min learnt with the dial at the eyes' width) the usual search's pupils gave a radius on 57% / 2% of the
+/// frames with a pupil (left / right) with the dial about 2 mm narrower than the eyes and on under 1% at about 4 and 6
+/// mm narrower, and every replayed IPD measurement there failed with too few frames (as on the Frame 2026-12-18); with
+/// the extended search's pupils 66-100%, and the measurements at about 2 / 4 mm narrower came within 0.4 / 0.5 mm of
+/// the ruler (13 of 13 / 12 of 13 started there), at about 6 mm narrower within 0.6 mm (the rest further than
+/// ipd_screen::kFarOffMm from the setting: asked to set the middle first). Nothing in the engine takes it: the running
+/// radius stays on measured_iris_r's frames.
+pub fn measured_limbus_r(f: &Features) -> f64 {
+    let pupil = f.ok_pupil && !f.diag.dim && !f.diag.fallback_partial;
+    if pupil && f.limbus_r.is_finite() && f.limbus_n >= 4 { f.limbus_r } else { f64::NAN }
+}
+
+/// A whole pupil of the usual search (measured_iris_r).
+fn whole_usual(f: &Features) -> bool {
+    f.ok_pupil && !f.diag.extended && !f.diag.dim && !f.diag.fallback_partial
 }
 
 /// Hysteresis on EyeWide (see `WIDE_ON_S`).
@@ -1309,6 +1512,11 @@ impl WideGate {
 }
 
 impl EyeEngine {
+    /// The running limbus radius once it has LIMBUS_REF_MIN frames (LIMBUS_REF_S).
+    fn limbus_ref(&self) -> Option<f64> {
+        (self.limbus_est.len() >= LIMBUS_REF_MIN).then_some(self.limbus_est.value).filter(|r| r.is_finite())
+    }
+
     /// Forget everything learnt about the current wear (lens edge, R, open levels).
     pub fn reset(&mut self) {
         *self = Self { ex: std::mem::take(&mut self.ex), ..Self::default() };
@@ -1342,6 +1550,8 @@ impl EyeEngine {
         self.trusted_c = None;
         self.prev_dim = false;
         self.nopupil = 0;
+        // (lens_nopupil and lens_any go on: they belong to the lens edge, which this keeps; a calibration started
+        // after seconds without the pupil is no sign that the edge is right)
         self.last_lower = f64::NAN;
         self.grown = 0;
         self.find_x_min = self.x_min;
@@ -1421,6 +1631,64 @@ impl EyeEngine {
         self.base.seed(b, ap_n);
     }
 
+    /// In how many stretches without the pupil this wear's lens edge was learnt again (LENS_RELEARN_S, LENS_SHUT_S),
+    /// and where the search window starts now (x px).
+    pub fn lens_relearns(&self) -> (u32, f64) {
+        (self.lens_relearns, self.x_min)
+    }
+
+    /// How many times in all this wear's lens edge was learnt again for want of the pupil (a stretch can hold several:
+    /// LENS_SHUT_S over and over), and how many times the open eye's references started over after it
+    /// (LENS_REFS_RUN_S), for replays.
+    pub fn lens_restarts(&self) -> (u32, u32) {
+        (self.lens_restarts, self.lens_refs_reset)
+    }
+
+    /// How many pupils the open eye's references refused this wear, by what for: too small, too large, too pale, too
+    /// little seen (`RefusedFor`; one pupil can count in several), for replays.
+    pub fn refused_for(&self) -> [u32; 4] {
+        self.refused
+    }
+
+    /// After the edge was learnt again, until the open box level holds mostly the eye's pupils since: a run of `run_n`
+    /// frames (LENS_REFS_RUN_S) with a pupil `found` (taken, or refused by the open eye's references) that they
+    /// refused for the most part (LENS_REFS_GATED) as references wrong for this eye (`RefusedFor::refs_wrong`: not a
+    /// pupil the lids cut into, as in a half-shut eye) starts them over from the pupils from here on; pupils taken, and
+    /// the lids' refusals, leave them as they are (the closed and wrinkle checks need them full). `refused`: what this
+    /// frame's pupil was refused for, if it was.
+    fn refs_vote(&mut self, found: bool, refused: Option<RefusedFor>, run_n: usize) {
+        if found {
+            let vote = refused.is_some_and(|why| why.refs_wrong());
+            if self.found.len() >= run_n && self.found.pop_front() == Some(true) {
+                self.found_votes -= 1;
+            }
+            self.found.push_back(vote);
+            self.found_votes += u32::from(vote);
+        } else {
+            self.found.clear();
+            self.found_votes = 0;
+        }
+        if self.lens_refs_pending
+            && self.found.len() >= run_n
+            && f64::from(self.found_votes) >= LENS_REFS_GATED * self.found.len() as f64
+        {
+            self.lens_refs_pending = false;
+            self.lens_refs_reset += 1;
+            (self.box_open, self.box_open_dim) = (LongMedian::new(BOX_OPEN_S), LongMedian::new(BOX_OPEN_S));
+            self.a_open = LongMedian::new(PUPIL_OPEN_S);
+            self.inner_open = LongMedian::new(PUPIL_OPEN_S);
+            self.ba_open = LongMedian::new(PUPIL_OPEN_S);
+            self.small_box.clear();
+        }
+    }
+
+    /// The lens edge's mean image starts over from the next frame (whose edge is then the one in use, as at a wear's
+    /// first frame; see LENS_RELEARN_S).
+    fn restart_lens(&mut self) {
+        self.cm_sum.iter_mut().for_each(|v| *v = 0.0);
+        (self.cm_n, self.cm_last) = (0, 0);
+    }
+
     /// Start from a wear calibration's levels.
     pub fn seed(&mut self, w: &WearParams) {
         self.base.seed(w.b_n * w.r_px, w.ap_n * w.r_px);
@@ -1441,7 +1709,28 @@ impl EyeEngine {
         let stride = ((fps / LONG_HZ).round() as u64).max(1);
         let long_hz = fps / stride as f64;
         let sampled = self.frame_no.is_multiple_of(stride);
-        // Lens edge: the first frame, then the mean of one frame every 0.5 s for the first 20 s.
+        // Lens edge: the first frame, then the mean of one frame every 0.5 s for the first 20 s; again so, from this
+        // frame on, once learnt and the pupil not found for LENS_RELEARN_S of frames not reading closed (an edge learnt
+        // from an empty HMD's frames)
+        // or for LENS_SHUT_S of frames reading closed or not (the cap: a closed reading the edge itself made)
+        let shut_due = params.tune.lens_shut_s.is_finite() && self.lens_any >= frames_in(params.tune.lens_shut_s, fps, 2);
+        if params.tune.lens_relearn
+            && self.cm_n >= 40
+            && (self.lens_nopupil >= frames_in(LENS_RELEARN_S, fps, 2) || shut_due)
+        {
+            self.restart_lens();
+            self.lens_restarts += 1;
+            if !self.lens_pending {
+                self.lens_relearns += 1;
+            }
+            self.lens_pending = true;
+            self.lens_refs_pending = true;
+            (self.lens_nopupil, self.lens_any) = (0, 0);
+            // LENS_REFS_RUN_S's runs and the pupils that end the wait count from here: refused spots under the old edge
+            // are not the new one's.
+            self.found.clear();
+            (self.found_votes, self.lens_refs_fresh) = (0, 0);
+        }
         let cm_due = self.cm_n < 40 && self.frame_no - self.cm_last >= frames_in(0.5, fps, 1) as u64;
         if cm_due {
             self.cm_last = self.frame_no;
@@ -1499,10 +1788,11 @@ impl EyeEngine {
         {
             self.iris_first = true;
             self.r_est = LongMedian::new(30.0);
-            self.box_open = LongMedian::new(60.0);
-            self.box_open_dim = LongMedian::new(60.0);
+            self.box_open = LongMedian::new(BOX_OPEN_S);
+            self.box_open_dim = LongMedian::new(BOX_OPEN_S);
         }
         self.ex.iris_first = self.iris_first;
+        self.ex.limbus_ref = self.limbus_ref();
         let small_pupil = params.tune.small_pupil;
         let r_ready = self.r_est.len() >= 10;
         let r_ref = r_ready.then_some(self.r_est.value);
@@ -1513,7 +1803,7 @@ impl EyeEngine {
             p = None;
             f.ok_pupil = false;
             (f.pupil_cx, f.pupil_cy, f.pupil_a, f.pupil_b, f.pupil_vis) = (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
-            (f.iris_r, f.iris_n) = (f64::NAN, 0);
+            (f.iris_r, f.iris_n, f.limbus_r, f.limbus_n) = (f64::NAN, 0, f64::NAN, 0);
         }
         // A "pupil" found while the iris box is as bright as lid skin must look like the open eye's pupil (as dark, mostly
         // visible, 0.45-1.3 x its size); otherwise it is a dark crease or lash line on the closed lid. Bright light also
@@ -1546,7 +1836,7 @@ impl EyeEngine {
         {
             // Started over at this pupil's size, already full: the size check goes on at once from the new size (an
             // empty median would leave every pupil unchecked, a crease on a closed lid too, until 30 were taken).
-            self.a_open = LongMedian::new(20.0);
+            self.a_open = LongMedian::new(PUPIL_OPEN_S);
             for _ in 0..30 {
                 self.a_open.push(pp.a, long_hz);
             }
@@ -1569,19 +1859,26 @@ impl EyeEngine {
                 })
         });
         let small_kept_out = small_kept && (box_bright || unanchored);
-        if let Some(pp) = p
-            && (box_bright || unanchored)
-            && self.a_open.len() >= 30
-            && !small_kept
-            && (!(0.45..=PUPIL_MAX_GROW).contains(&(pp.a / self.a_open.value))
-                || pp.inner > self.inner_open.value + self.levels.step(15.0)
-                || pp.vis < 0.5)
-        {
+        // The check described above, and what a pupil it refuses was refused for (RefusedFor).
+        let refused = p
+            .filter(|_| (box_bright || unanchored) && self.a_open.len() >= 30 && !small_kept)
+            .map(|pp| RefusedFor {
+                small: pp.a / self.a_open.value < 0.45,
+                large: pp.a / self.a_open.value > PUPIL_MAX_GROW,
+                pale: pp.inner > self.inner_open.value + self.levels.step(15.0),
+                part: pp.vis < 0.5,
+                vis: pp.vis,
+            })
+            .filter(RefusedFor::any);
+        if let Some(why) = refused {
+            for (n, hit) in self.refused.iter_mut().zip([why.small, why.large, why.pale, why.part]) {
+                *n += u32::from(hit);
+            }
             p = None;
             f.ok_pupil = false;
             f.diag.gated = true;
             (f.pupil_cx, f.pupil_cy, f.pupil_a, f.pupil_b, f.pupil_vis) = (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
-            (f.iris_r, f.iris_n) = (f64::NAN, 0);
+            (f.iris_r, f.iris_n, f.limbus_r, f.limbus_n) = (f64::NAN, 0, f64::NAN, 0);
         }
         // The extended search's edge follows the pupil: EXT_NEAR_PX left of one found near it, all the way out when it
         // is lost near it (or a blob cut by x_min looked like an ellipse), slowly back while it is well inside x_min.
@@ -1634,15 +1931,13 @@ impl EyeEngine {
         // than the pupil (a dark core of it at the dim side's lower thresholds), and the iris fit from it with it (the
         // developer's 2026-10-09 18:16 user calibration: a box learnt 10 levels darker, and a 0.2 s close missed).
         // Nor from a partial pupil of the fallback levels (above).
-        if f.ok_pupil
-            && !f.diag.extended
-            && !f.diag.dim
-            && !f.diag.fallback_partial
-            && f.iris_r.is_finite()
-            && f.iris_n >= 4
-            && sampled
-        {
-            self.r_est.push(f.iris_r, long_hz);
+        let iris_r = measured_iris_r(&f);
+        if iris_r.is_finite() && sampled {
+            self.r_est.push(iris_r, long_hz);
+        }
+        let limbus_r = measured_limbus_r(&f);
+        if limbus_r.is_finite() && f.limbus_clear && sampled {
+            self.limbus_est.push(limbus_r, long_hz);
         }
         if !self.t_first.is_finite() {
             self.t_first = t;
@@ -1691,6 +1986,12 @@ impl EyeEngine {
             f.ok_pupil && !f.diag.fallback_partial && f.pupil_vis >= PUPIL_MIN_VIS && roundness_ok && settled;
         let pd = self.pd.push(if pupil_whole { 2.0 * f.pupil_a / r } else { f64::NAN }, med_n);
         self.nopupil = if f.ok_pupil { 0 } else { self.nopupil + 1 };
+        if f.ok_pupil && std::mem::take(&mut self.lens_pending) {
+            // The first pupil after the lens edge was learnt again for want of it: the edge once more, from here on,
+            // so it comes from the eye's frames only (not from those of the empty HMD before)
+            self.restart_lens();
+        }
+        self.refs_vote(f.ok_pupil || f.diag.gated, refused, frames_in(LENS_REFS_RUN_S, fps, 2) as usize);
         if self.nopupil >= frames_in(PRIOR_RESET_S, fps, 2) && self.prev.is_some() {
             // prev_p stays: the lids and the box are still measured where the pupil last was.
             self.prev = None;
@@ -1701,6 +2002,17 @@ impl EyeEngine {
                 self.box_open_dim.push(box_f, long_hz);
             } else {
                 self.box_open.push(box_f, long_hz);
+                // Half box_open's span of the eye's pupils since the edge was learnt again: its median is theirs, and
+                // what it refuses from here on is refused by the eye's own references. Only its own samples count, not
+                // box_open_dim's: the refusing gate measures the box against box_open alone (`box_bright`), and the
+                // closed rule uses it whenever the last pupil was not the dim side's, so samples of the dim side would
+                // end the wait with box_open still holding what was learnt before (as from an empty HMD's spot).
+                // An eye whose pupils all come from the dim side keeps waiting; only refusals that say the references
+                // are wrong (`RefusedFor::refs_wrong`) can then start them over.
+                self.lens_refs_fresh += 1;
+                if self.lens_refs_pending && f64::from(self.lens_refs_fresh) >= BOX_OPEN_S / 2.0 * long_hz {
+                    self.lens_refs_pending = false;
+                }
             }
         }
         // The open level the box is held against: the dim side's while the last pupil came from there (`box_open_dim`).
@@ -1738,6 +2050,13 @@ impl EyeEngine {
             && no_pupil_long
             && !edge_held;
         self.since_closed = if closed { 0 } else { self.since_closed.saturating_add(1) };
+        // (held, not counted, while the eye reads closed: eyes shut for minutes never learn the edge again)
+        self.lens_nopupil = match (f.ok_pupil, closed) {
+            (true, _) => 0,
+            (false, true) => self.lens_nopupil,
+            (false, false) => self.lens_nopupil.saturating_add(1),
+        };
+        self.lens_any = if f.ok_pupil { 0 } else { self.lens_any.saturating_add(1) };
         // Wide and squint are 0 on a closed frame and for HOLD_S after it.
         let hold = self.since_closed <= frames_in(HOLD_S, fps, 1);
 
@@ -1914,6 +2233,7 @@ impl EyeEngine {
             lower: lo,
             box_f,
             r,
+            limbus_ref: self.ex.limbus_ref.unwrap_or(f64::NAN),
             pitch,
             xmax: self.xmax,
             x_min: self.x_min,
@@ -3710,6 +4030,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_measured_iris_comes_only_with_a_whole_pupil_and_enough_rim() {
+        let mut f = Features { ok_pupil: true, iris_r: 56.5, iris_n: 4, ..Features::default() };
+        assert_eq!(measured_iris_r(&f), 56.5);
+        // Too little of the rim seen, no pupil, or a pupil from a search that may not give a whole one: none
+        f.iris_n = 3;
+        assert!(measured_iris_r(&f).is_nan());
+        f.iris_n = 4;
+        for change in [0, 1, 2, 3] {
+            let mut g = f;
+            match change {
+                0 => g.ok_pupil = false,
+                1 => g.diag.extended = true,
+                2 => g.diag.dim = true,
+                _ => g.diag.fallback_partial = true,
+            }
+            assert!(measured_iris_r(&g).is_nan(), "{change}");
+        }
+        f.iris_r = f64::NAN;
+        assert!(measured_iris_r(&f).is_nan());
+    }
+
+    #[test]
+    fn the_measured_limbus_comes_from_its_own_rays_also_on_the_extended_search() {
+        let mut f = Features { ok_pupil: true, iris_r: 70.0, iris_n: 9, limbus_r: 49.5, limbus_n: 5, ..Features::default() };
+        assert_eq!((measured_limbus_r(&f), measured_iris_r(&f)), (49.5, 70.0));
+        f.limbus_n = 3;
+        assert!(measured_limbus_r(&f).is_nan() && measured_iris_r(&f) == 70.0);
+        f.limbus_n = 5;
+        // A pupil of the extended search (the eye in the temporal shading, the IPD dial narrower than the eyes): the
+        // live file's radius, not the running one's
+        let mut g = f;
+        g.diag.extended = true;
+        assert!(measured_limbus_r(&g) == 49.5 && measured_iris_r(&g).is_nan());
+        for change in [0, 1, 2] {
+            let mut g = f;
+            match change {
+                0 => g.ok_pupil = false,
+                1 => g.diag.dim = true,
+                _ => g.diag.fallback_partial = true,
+            }
+            assert!(measured_limbus_r(&g).is_nan(), "{change}");
+        }
+    }
+
+    #[test]
     fn wide_gate_needs_100_ms_above_half_and_stays_on_down_to_the_off_level() {
         let mut g = WideGate::default();
         let n = frames_in(WIDE_ON_S, FPS, 2);
@@ -5190,6 +5555,217 @@ mod tests {
         lid_frame_between(pupil, if open { 130..270 } else { 0..0 })
     }
 
+    #[test]
+    fn an_edge_learnt_without_the_pupil_is_learnt_again_from_the_frames_after() {
+        let p = Params::default();
+        // An empty HMD's frames: dark, with one brighter band (no eye, no lens edge where a worn one has it)
+        let mut empty = vec![6u8; vision::W * vision::H];
+        for y in 0..vision::H {
+            for x in 120..200 {
+                empty[y * vision::W + x] = 40;
+            }
+        }
+        let eye = lid_frame(Some((250.0, 200.0)), true);
+        let feed = |e: &mut EyeEngine, img: &[u8], t0: f64, secs: f64| -> Vec<Out> {
+            (0..(secs * FPS) as usize).map(|k| e.process_open(img, f64::NAN, f64::NAN, t0 + k as f64 / FPS, &p)).collect()
+        };
+        // The worn eye's own edge, from a fresh engine
+        let mut fresh = EyeEngine::default();
+        let worn = feed(&mut fresh, &eye, 0.0, 30.0);
+        let worn_x_min = worn.last().unwrap().x_min;
+        assert!(worn.last().unwrap().f.ok_pupil && fresh.lens_relearns().0 == 0);
+        // 30 s of the empty HMD first (learnt from it: another edge), then the eye with no stop of the frames between
+        let mut e = EyeEngine::default();
+        let before = feed(&mut e, &empty, 0.0, 30.0);
+        assert_ne!(before.last().unwrap().x_min, worn_x_min);
+        assert_eq!(e.lens_relearns().0, 1, "no pupil for LENS_RELEARN_S on the empty HMD already: learnt again there");
+        let after = feed(&mut e, &eye, 30.0, 40.0);
+        // ... the empty HMD's edge stays until LENS_RELEARN_S without the pupil (if the pupil isn't found in it), then
+        // the eye's own is learnt
+        assert_eq!(after.last().unwrap().x_min, worn_x_min, "{:?}", after.iter().map(|o| o.x_min).collect::<Vec<_>>());
+        assert!(after.last().unwrap().f.ok_pupil);
+        // ... and the empty HMD's minutes count as one stretch, however often it was learnt again in them
+        let mut long = EyeEngine::default();
+        feed(&mut long, &empty, 0.0, 300.0);
+        assert_eq!(long.lens_relearns().0, 1);
+        // Worn with the pupil found: never learnt again
+        let n = fresh.lens_relearns().0;
+        feed(&mut fresh, &eye, 30.0, 60.0);
+        assert_eq!(fresh.lens_relearns().0, n);
+        // Eyes shut for minutes (asleep in the headset): they read closed, so not learnt again at LENS_RELEARN_S, the
+        // edge kept until LENS_SHUT_S ...
+        let shut = feed(&mut fresh, &lid_frame(None, false), 90.0, LENS_SHUT_S - 1.0);
+        assert!(shut[shut.len() / 2..].iter().all(|o| o.closed), "the shut eye reads closed");
+        assert_eq!(fresh.lens_relearns().0, n);
+        assert!(shut.iter().all(|o| o.x_min == worn_x_min));
+        // ... then once each LENS_SHUT_S (one stretch), still reading closed; the eye's own edge again once it opens
+        let restarts = fresh.lens_restarts().0;
+        let shut = feed(&mut fresh, &lid_frame(None, false), 89.0 + LENS_SHUT_S, 301.0 - LENS_SHUT_S);
+        assert!(shut.iter().all(|o| o.closed), "the shut eye reads closed");
+        assert_eq!(fresh.lens_relearns().0, n + 1);
+        assert_eq!(fresh.lens_restarts().0 - restarts, (300.0 / LENS_SHUT_S) as u32 - 1);
+        // ... and once it opens, its own pupils taken (none refused): the open eye's references stay, so shut again
+        // past LENS_REFS_RUN_S it reads closed at once (references started over would hold the closed check off)
+        let woke = feed(&mut fresh, &eye, 390.0, LENS_REFS_RUN_S + 0.5);
+        assert!(woke[woke.len() - 30..].iter().all(|o| o.f.ok_pupil && !o.closed));
+        let blink = feed(&mut fresh, &lid_frame(None, false), 390.0 + LENS_REFS_RUN_S + 0.5, 1.0);
+        assert!(blink[10..].iter().all(|o| o.closed), "{:?}", blink.iter().map(|o| o.closed).collect::<Vec<_>>());
+        assert_eq!(fresh.lens_restarts().1, 0, "the references kept");
+        let back = feed(&mut fresh, &eye, 391.5 + LENS_REFS_RUN_S, 23.5 - LENS_REFS_RUN_S);
+        assert!(back.last().unwrap().f.ok_pupil && back.last().unwrap().x_min == worn_x_min);
+        // Without the pupil past LENS_RELEARN_S, not reading closed (the empty HMD again, its frames still coming):
+        // learnt again, then from the pupil's frames
+        let open = feed(&mut fresh, &empty, 415.0, LENS_RELEARN_S + 1.0);
+        assert!(open.iter().all(|o| !o.closed));
+        assert_eq!(fresh.lens_relearns().0, n + 2);
+        let back = feed(&mut fresh, &eye, 426.0, 30.0);
+        assert_eq!(back.last().unwrap().x_min, worn_x_min);
+        assert!(back.last().unwrap().f.ok_pupil && !back.last().unwrap().closed);
+        assert_eq!(fresh.lens_restarts().1, 0, "the references kept: the empty HMD's frames had no refused pupils");
+    }
+
+    #[test]
+    fn an_eye_that_took_an_empty_hmds_spots_for_pupils_and_reads_closed_once_worn_has_its_edge_learnt_again_at_the_cap() {
+        let run = |shut_s: f64| {
+            let p = Params { tune: Tune { lens_shut_s: shut_s, ..Tune::default() }, ..Params::default() };
+            let feed = |e: &mut EyeEngine, img: &[u8], t0: f64, secs: f64| -> Vec<Out> {
+                (0..(secs * FPS) as usize).map(|k| e.process_open(img, f64::NAN, f64::NAN, t0 + k as f64 / FPS, &p)).collect()
+            };
+            // An empty HMD, dim, with a dark spot taken for a pupil: the open box level is learnt from it
+            let hmd: Vec<u8> = lid_frame(Some((250.0, 200.0)), true).iter().map(|v| v / 4).collect();
+            let mut e = EyeEngine::default();
+            let empty = feed(&mut e, &hmd, 0.0, 60.0);
+            assert!(empty.iter().filter(|o| o.f.ok_pupil).count() * 10 > empty.len() * 8, "the spot is taken for a pupil");
+            // Worn, its pupil not found: the face's box is brighter than the dark one, so it reads closed
+            let face = lid_frame(None, true);
+            let mut restarts = Vec::new();
+            let worn: Vec<Out> = (0..(2.5 * LENS_SHUT_S * FPS) as usize)
+                .map(|k| {
+                    let t = 60.0 + k as f64 / FPS;
+                    let full = e.cm_n >= 40;
+                    let o = e.process_open(&face, f64::NAN, f64::NAN, t, &p);
+                    if full && e.cm_n < 40 {
+                        restarts.push(t);
+                    }
+                    o
+                })
+                .collect();
+            let open = worn[90..].iter().filter(|o| !o.closed).count();
+            assert_eq!(open, 0, "reads closed: {:?}", worn.iter().take(400).map(|o| (o.closed, o.f.ok_pupil)).collect::<Vec<_>>());
+            // Then the eye's own pupil in view
+            let back = feed(&mut e, &lid_frame(Some((250.0, 200.0)), true), 60.0 + 2.5 * LENS_SHUT_S, 20.0);
+            let taken = back[back.len() - 90..].iter().filter(|o| o.f.ok_pupil && !o.closed).count();
+            (e, restarts, taken)
+        };
+        // The closed-frame hold alone: never learnt again, and the eye's own pupil refused by what the spot taught
+        let (off, restarts, taken) = run(f64::INFINITY);
+        assert!(off.lens_relearns().0 == 0 && restarts.is_empty());
+        assert_eq!(off.lens_restarts().1, 0);
+        assert_eq!(taken, 0, "the pupil refused");
+        // With the cap: learnt again once LENS_SHUT_S is over (not at LENS_RELEARN_S), and again each cap later (one
+        // stretch for the journal)
+        let (on, restarts, taken) = run(LENS_SHUT_S);
+        assert_eq!(on.lens_relearns().0, 1, "one stretch");
+        // ... and the eye's own pupil taken at once with the edge learnt again (none refused): the open eye's references
+        // stay (LENS_REFS_GATED)
+        assert_eq!(on.lens_restarts().1, 0);
+        assert_eq!(taken, 90);
+        assert_eq!(restarts.len(), 2, "{restarts:?}");
+        for (k, t) in restarts.iter().enumerate() {
+            assert!((t - 60.0 - (k + 1) as f64 * LENS_SHUT_S).abs() < 1.0, "{restarts:?}");
+        }
+    }
+
+    #[test]
+    fn references_that_refuse_the_eyes_own_pupil_after_the_edge_is_learnt_again_start_over() {
+        let p = Params::default();
+        let feed = |e: &mut EyeEngine, img: &[u8], t0: f64, secs: f64| -> Vec<Out> {
+            (0..(secs * FPS) as usize).map(|k| e.process_open(img, f64::NAN, f64::NAN, t0 + k as f64 / FPS, &p)).collect()
+        };
+        // An empty HMD, dim, with a small dark spot taken for a pupil: the open box level and pupil size are learnt
+        // from it
+        let hmd: Vec<u8> = disc_frame(Some((250.0, 200.0, 12.0))).iter().map(|v| v / 8).collect();
+        let mut e = EyeEngine::default();
+        let empty = feed(&mut e, &hmd, 0.0, 60.0);
+        assert!(empty.iter().filter(|o| o.f.ok_pupil).count() * 10 > empty.len() * 8, "the spot is taken for a pupil");
+        // Worn: the eye's pupil, twice the spot's size in a brighter box, refused (it reads closed, so only LENS_SHUT_S
+        // learns the edge again) ...
+        let eye = lid_frame(Some((250.0, 200.0)), true);
+        let worn = feed(&mut e, &eye, 60.0, LENS_SHUT_S + 10.0);
+        let head = &worn[..(LENS_SHUT_S * FPS) as usize - 30];
+        assert!(head.iter().all(|o| !o.f.ok_pupil), "refused");
+        assert!(head[90..].iter().all(|o| o.f.diag.gated && o.closed));
+        // ... then, the run after it refused, the references start over and the pupil is taken
+        assert_eq!(e.lens_relearns().0, 1);
+        assert_eq!(e.lens_restarts().1, 1);
+        let tail = &worn[worn.len() - 90..];
+        assert!(tail.iter().all(|o| o.f.ok_pupil && !o.closed), "{:?}", tail.iter().map(|o| (o.f.ok_pupil, o.closed)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_half_shut_eye_after_the_edge_is_learnt_again_keeps_the_open_eyes_references() {
+        let p = Params::default();
+        let feed = |e: &mut EyeEngine, img: &[u8], t0: f64, secs: f64| -> Vec<Out> {
+            (0..(secs * FPS) as usize).map(|k| e.process_open(img, f64::NAN, f64::NAN, t0 + k as f64 / FPS, &p)).collect()
+        };
+        let eye = lid_frame(Some((250.0, 200.0)), true);
+        // Asleep in the headset: the eye's own references, then shut past LENS_SHUT_S, so the edge is learnt again and
+        // the references could start over
+        let asleep = || {
+            let mut e = EyeEngine::default();
+            feed(&mut e, &eye, 0.0, 40.0);
+            let shut = feed(&mut e, &lid_frame(None, false), 40.0, LENS_SHUT_S + 5.0);
+            assert!(shut[90..].iter().all(|o| o.closed));
+            assert_eq!(e.lens_restarts(), (1, 0));
+            e
+        };
+        let t = 45.0 + LENS_SHUT_S;
+        let run_n = frames_in(LENS_REFS_RUN_S, FPS, 2) as usize;
+        // Then sleepy, half-shut: the lid leaves a part of the pupil, refused on every frame for 3 s, as the half-open
+        // replays refused it (RefusedFor::refs_wrong: 0.30 to 0.49 x the open pupil's size, 0.28 to 0.57 of it seen, as
+        // dark as it; one just short of whole). Drawn frames do not give this: a lid drawn across `lid_frame`'s pupil
+        // leaves a cut the references take (0.8 x its size, 0.9 of it seen), so the refusals are fed to the vote.
+        let cut = |ratio: f64, vis: f64| RefusedFor { small: ratio < 0.45, large: false, pale: false, part: vis < 0.5, vis };
+        let lids = [cut(0.30, 0.28), cut(0.39, 0.44), cut(0.49, 0.45), cut(0.44, 0.57), cut(0.42, 0.74)];
+        assert!(lids.iter().all(|r| r.any() && !r.refs_wrong()));
+        let mut e = asleep();
+        for k in 0..3 * run_n {
+            e.refs_vote(true, Some(lids[k % lids.len()]), run_n);
+        }
+        // ... for what the lids do: the references stay, so shut again the eye reads closed at once (started over,
+        // they would hold the closed check off for 30 samples), and open, its pupil is taken
+        assert_eq!(e.lens_restarts().1, 0, "the references kept");
+        let blink = feed(&mut e, &lid_frame(None, false), t, 1.0);
+        assert!(blink[10..].iter().all(|o| o.closed), "{:?}", blink.iter().map(|o| o.closed).collect::<Vec<_>>());
+        let open = feed(&mut e, &eye, t + 1.0, 5.0);
+        assert!(open[open.len() - 90..].iter().all(|o| o.f.ok_pupil && !o.closed));
+        assert_eq!(e.lens_restarts().1, 0);
+        // Refused as references wrong for the eye on half the frames of a run: started over. Paler than they expect
+        // and 0.75 seen (the 2026-10-09 18:34 right eye), or seen whole and small (an empty HMD's larger spot taught
+        // them: the 2026-12-08 disc replay), or a spot smaller than the pupil (large, seen whole)
+        let pale = RefusedFor { small: false, large: false, pale: true, part: false, vis: 0.75 };
+        let small_whole = RefusedFor { small: true, large: false, pale: false, part: false, vis: 1.0 };
+        let large_whole = RefusedFor { small: false, large: true, pale: false, part: false, vis: 0.9 };
+        // (the vote alone, in an engine waiting as after a relearn)
+        let waiting = || EyeEngine { lens_refs_pending: true, ..EyeEngine::default() };
+        for wrong in [pale, small_whole, large_whole] {
+            assert!(wrong.refs_wrong());
+            let mut e = waiting();
+            for k in 0..run_n - 1 {
+                e.refs_vote(true, (k % 2 == 0).then_some(wrong), run_n);
+            }
+            assert_eq!(e.lens_restarts().1, 0, "not before a whole run");
+            e.refs_vote(true, None, run_n);
+            assert_eq!(e.lens_restarts().1, 1, "{wrong:?}");
+        }
+        // ... but not when as many refusals were the lids' (a lid cut and a wrong reference in turn: a quarter each)
+        let mut e = waiting();
+        for k in 0..3 * run_n {
+            e.refs_vote(true, [Some(pale), None, Some(lids[1]), None][k % 4], run_n);
+        }
+        assert_eq!(e.lens_restarts().1, 0);
+    }
+
     /// `lid_frame` with the eye open between the rows of `opening`.
     fn lid_frame_between(pupil: Option<(f64, f64)>, opening: std::ops::Range<usize>) -> Vec<u8> {
         let mut img = vec![150u8; vision::W * vision::H];
@@ -5283,6 +5859,58 @@ mod tests {
         assert!(!e.iris_first && !e.ex.iris_first);
     }
 
+    #[test]
+    fn the_running_limbus_radius_learns_only_where_both_limbus_rules_agree() {
+        // A pupil of radius 12 in an iris of radius 40 (60). Clear: on sclera 120, one rise out of the iris. Faint: on
+        // sclera 70 (its rise under the rays' threshold) with a band of 110 from x 330, 80 px out: the first rule
+        // takes the band, the weaker rise the limbus.
+        let eye = |sclera: u8, band: u8| {
+            let mut img = vec![sclera; vision::W * vision::H];
+            for y in 0..vision::H {
+                for x in 0..vision::W {
+                    let d = (x as f64 - 250.0).hypot(y as f64 - 200.0);
+                    img[y * vision::W + x] = if x >= 350 {
+                        4
+                    } else if x >= 330 {
+                        band
+                    } else if d < 12.0 {
+                        12
+                    } else if d < 40.0 {
+                        60
+                    } else {
+                        sclera
+                    };
+                }
+            }
+            img
+        };
+        let (clear, faint) = (eye(120, 120), eye(70, 110));
+        let p = Params::default();
+        // Only faint frames: nothing to learn from, the first rule's band as before
+        let mut e = EyeEngine::default();
+        let mut last = None;
+        for k in 0..200 {
+            last = Some(e.process(&faint, f64::NAN, k as f64 / FPS, &p));
+        }
+        let o = last.unwrap();
+        assert!(o.f.ok_pupil && !o.f.limbus_clear && (o.f.limbus_r - 80.0).abs() < 4.0, "{:?}", o.f);
+        assert!(o.limbus_ref.is_nan() && e.limbus_est.len() == 0);
+        // Clear frames first: the running limbus radius learns the limbus, and the faint frames after them keep it,
+        // while the running iris radius sits on the band
+        let mut e = EyeEngine::default();
+        for k in 0..100 {
+            let o = e.process(&clear, f64::NAN, k as f64 / FPS, &p);
+            assert!(o.f.ok_pupil && o.f.limbus_clear && (o.f.limbus_r - 40.0).abs() < 2.5, "{:?}", o.f);
+        }
+        let mut last = None;
+        for k in 100..400 {
+            last = Some(e.process(&faint, f64::NAN, k as f64 / FPS, &p));
+        }
+        let o = last.unwrap();
+        assert!(!o.f.limbus_clear && (o.f.limbus_r - 40.0).abs() < 2.5, "{:?}", o.f);
+        assert!((o.limbus_ref - 40.0).abs() < 2.5, "{}", o.limbus_ref);
+        assert!((e.r_est.value - 80.0).abs() < 4.0, "the running iris radius on the band: {}", e.r_est.value);
+    }
     #[test]
     fn a_lower_line_at_the_far_edge_of_its_band_keeps_the_last_lower_lid() {
         // Open: the lower lid is the sclera -> skin step at row 270.
@@ -5568,7 +6196,7 @@ mod tests {
             feed(&mut e, Some((200.0, 200.0)), 1.0, 10, &mut out);
             let near = *out.last().unwrap();
             // Further out (135..185, left of the window): only the extended search can find it (and its iris fit
-            // does not go into the iris radius)
+            // does not go into the iris radius; the live file still gets its limbus)
             let r_n = e.r_est.len();
             feed(&mut e, Some((160.0, 200.0)), 1.0, 10, &mut out);
             let past = *out.last().unwrap();
@@ -5591,6 +6219,7 @@ mod tests {
         assert_eq!(near.search_x_min, 186.0 - EXT_MAX_PX, "its small-x edge (175) less EXT_NEAR_PX, capped");
         assert!(past.f.ok_pupil && past.f.diag.extended && !past.closed, "{:?}", past.f.diag);
         assert!((past.f.pupil_cx - 160.0).abs() < 1.5 && past.x_min == 186.0, "{past:?}");
+        assert!(measured_limbus_r(&past.f) > 0.0 && measured_iris_r(&past.f).is_nan(), "{:?}", past.f);
         assert!(!closing.f.ok_pupil && !closing.f.diag.ext_tried, "{:?}", closing.f.diag);
         assert!(lost.iter().all(|o| !o.closed && !o.f.ok_pupil) && lost[9].edge_held && lost[9].edge_gap < 0.0, "{:?}", lost[9]);
         // Back: EXT_BACK_PX_S toward x_min, then there

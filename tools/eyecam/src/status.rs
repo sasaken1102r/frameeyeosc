@@ -506,6 +506,11 @@ pub enum Command {
     /// `glint template`: take new glint templates for the headset's slip (glint.rs) at the next still moment, answered
     /// by the control thread itself in every state (the panel asks after an eye fit's centre or a re-center).
     GlintTemplate,
+    /// `glints on <seconds>`: keep the glint tracking on for that long from now (GLINTS_LEASE_MAX_S at most; each one
+    /// replaces the last), whatever settings.json `glints` says, answered by the control thread itself in every state.
+    /// frameeyeosc sends it again every few seconds while its gaze_source "pupil" (or its gaze error check) wants the
+    /// glints near each pupil (the live file's glint points part); once it stops sending, the tracking stops by itself.
+    GlintsOn(u32),
     /// `relearn`: learn the relaxed eyes again (a new warm-up of the auto baseline; levels already known stay in use
     /// until it is over), keeping this wear's calibration. Only while idle with the eye video coming in.
     Relearn,
@@ -516,6 +521,12 @@ pub enum Command {
 
 /// The reply to `driftlog on <stem>` with a stem that isn't an eye log's name.
 pub const DRIFTLOG_BAD_NAME: &str = "ドリフトの記録の名前は eyes_YYYY-MM-DD_HH-MM-SS の形で";
+
+/// The longest `glints on` (s).
+pub const GLINTS_LEASE_MAX_S: u32 = 60;
+
+/// The reply to `glints on` without a whole number of seconds from 1 to GLINTS_LEASE_MAX_S.
+pub const GLINTS_ON_BAD_VALUE: &str = "glints on の秒数は 1 から 60 で";
 
 /// The reply to `set lid_veto` with anything but on or off.
 pub const LID_VETO_BAD_VALUE: &str = "lid_veto は on か off で";
@@ -540,6 +551,10 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         (Some("status"), None) => Command::Status,
         (Some("relearn"), None) => Command::Relearn,
         (Some("glint"), Some("template")) => Command::GlintTemplate,
+        (Some("glints"), Some("on")) => {
+            let v = words.next().and_then(|w| w.parse::<u32>().ok()).filter(|v| (1..=GLINTS_LEASE_MAX_S).contains(v));
+            Command::GlintsOn(v.ok_or(GLINTS_ON_BAD_VALUE)?)
+        }
         (Some("calib"), Some("wear")) => Command::Calib(CalibKind::Wear),
         (Some("calib"), Some("user")) => Command::Calib(CalibKind::User),
         (Some("live"), Some("on")) => Command::Live(true),
@@ -590,6 +605,12 @@ mod tests {
         assert_eq!(parse_command("relearn\n"), Ok(Command::Relearn));
         assert_eq!(parse_command("glint template\n"), Ok(Command::GlintTemplate));
         assert!(parse_command("glint").is_err());
+        assert_eq!(parse_command("glints on 15\n"), Ok(Command::GlintsOn(15)));
+        assert_eq!(parse_command("glints on 60"), Ok(Command::GlintsOn(GLINTS_LEASE_MAX_S)));
+        for bad in ["glints on", "glints on 0", "glints on 61", "glints on 1.5", "glints on x"] {
+            assert_eq!(parse_command(bad), Err(GLINTS_ON_BAD_VALUE.into()), "{bad}");
+        }
+        assert!(parse_command("glints on 5 now").is_err() && parse_command("glints off").is_err());
         assert!(parse_command("relearn now").is_err() && parse_command("relearn_").is_err());
         assert_eq!(parse_command("live off"), Ok(Command::Live(false)));
         assert!(parse_command("calib").is_err() && parse_command("live maybe").is_err());

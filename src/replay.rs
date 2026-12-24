@@ -294,6 +294,8 @@ fn camera_from(cells: &[&str]) -> Result<Option<(Live, [f64; 2])>, ()> {
         shape: [None; 2],
         // (the lower-lid raise is not in the log: camera_cheek replays without it)
         lower_lid: [None; 2],
+        // (nor the glints near the pupil: gaze_source "pupil" replays without its slip correction)
+        points: [None; 2],
     };
     Ok(Some((live, [values[per_eye - 1], values[2 * per_eye - 1]])))
 }
@@ -1406,15 +1408,31 @@ fn guard_line(sent: &[Sample]) -> String {
 
 /// Replay a recording with the new stages off and with `settings`, and print the comparison. An eyecam-rec replay
 /// output (its live CSV) instead goes through the eyeball filter alone (eyeball.rs replay_eyecam), with the factory
-/// eye-camera calibration `eyeball` names.
+/// eye-camera calibration `eyeball` names; and frames with their glints through the glint-pair correction alone
+/// (glint_pair.rs replay), from `slip_from`'s calibration (a pupil map file) when given.
 pub fn run(
     input: &Path,
     output: Option<&Path>,
+    slip_from: Option<&Path>,
     settings: &Settings,
     calibration: &LidCalibration,
     eyeball: EyeballSetup,
 ) -> Result<(), Box<dyn Error>> {
     let text = fs::read_to_string(input).map_err(|error| format!("{}: {error}", input.display()))?;
+    // (each eye's frames with their glints: gaze_source "pupil"'s glint-pair correction alone, glint_pair.rs)
+    if crate::glint_pair::is_replay(text.lines().next().unwrap_or("")) {
+        // (with --replay-slip-from, the glint pair starts from that pupil map file's calibration: for a recording with
+        // no fit in it, as the headset's own after a fit; a fit in the recording makes its own all the same)
+        let start = match slip_from {
+            Some(path) => Some(fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?),
+            None => None,
+        };
+        let report = crate::glint_pair::replay(&text, output, start.as_deref())
+            .map_err(|error| format!("{}: {error}", input.display()))?;
+        println!("{}: frames with their glints, through the glint-pair correction", input.display());
+        print!("{report}");
+        return Ok(());
+    }
     if eyeball::is_eyecam_replay(text.lines().next().unwrap_or("")) {
         let cameras = eyeball::load_calibration(&eyeball.calibration_path)?;
         let report = eyeball::replay_eyecam(&text, &cameras, output).map_err(|error| format!("{}: {error}", input.display()))?;

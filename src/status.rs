@@ -54,6 +54,9 @@ pub struct Status<'a> {
     pub dropped_rate: f32,
     pub tracking: bool,
     pub raw: Option<RawValues>,
+    /// The gaze source in use's own gaze before smoothing and the user's gaze scale (see SourceRawValues); None like
+    /// `raw`.
+    pub source_raw: Option<SourceRawValues>,
     pub sent: Option<SentValues>,
     pub calibration: CalibrationStatus,
     pub config_path: Option<&'a Path>,
@@ -78,10 +81,18 @@ pub struct Status<'a> {
     /// With gaze_source "eyeball": whether the eyeball's gaze is sent ("in_use") or why the eye server's is sent
     /// instead ("no_calibration", "no_camera", "no_map"; eyeball.rs EyeballGaze::state); None with any other source.
     pub eyeball: Option<&'static str>,
-    /// What the last whole eye fit (with gaze_source "eyeball") did to the eyeball's maps; None before one in this run.
+    /// What the last whole eye fit (with gaze_source "eyeball" or "pupil") did to the maps of the source in use (the
+    /// filter's for "eyeball", the pupil's for "pupil"); None before one in this run.
     pub eyeball_map: Option<EyeballMapStatus>,
+    /// With gaze_source "pupil": its glint-pair slip correction (glint_pair.rs); None with any other source.
+    pub pupil_slip: Option<PupilSlipStatus>,
     /// The last problem frameeyeosc logged (see `log_error`), kept after it clears; None if there was none yet.
     pub last_error: Option<LastError>,
+    /// The panel's guest eye test holds the owner's learning (guest.rs): the eyelid calibration neither learns nor is
+    /// saved, and gaze captures don't go into the eyeball maps (from the hand-over until the headset was taken off).
+    pub guest_hold: bool,
+    /// ...and the panel has let go: the hold lasts until the headset has been off for 5 s (guest.rs UntilOff).
+    pub guest_hold_until_off: bool,
 }
 
 /// What a whole eye fit did to the eyeball's maps (eyeball_map.rs FitOutcome), so the panel can say when the old map
@@ -93,7 +104,7 @@ pub struct EyeballMapStatus {
     /// "fitted" (a new map), "partial" (a new map for one eye, the other's old one stays: `reason` and `eye` say
     /// which and why), "kept" (the old one stays) or "not_made" (there is none).
     pub result: &'static str,
-    /// Why not: "misses", "not_settled" or "other"; None when fitted.
+    /// Why not: "misses", "no_pupil" (the eye camera saw no pupil), "not_settled" or "other"; None when fitted.
     pub reason: Option<&'static str>,
     /// The eye the reason is about: "left", "right" or "both"; None when fitted or not one eye's.
     pub eye: Option<&'static str>,
@@ -122,6 +133,42 @@ impl EyeballMapStatus {
                 [false, false] => None,
             },
             misses_deg: outcome.misses_deg.map(|m| m.map(|m| (m * 100.0).round() / 100.0)),
+        }
+    }
+}
+
+/// gaze_source "pupil"'s slip correction as it is now.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct PupilSlipStatus {
+    /// Whether each eye (left, right) has the glint pair's calibration from a whole eye fit (no correction without).
+    pub calibrated: [bool; 2],
+    /// Where each eye's K (how its glint pair follows its pupil) came from: "fit" (the fit's frames), "cells" (the
+    /// fit's pupil cells: the fit's own failed the check), "default" (the usual K: both failed) or "none" (no
+    /// calibration).
+    pub k_from: [&'static str; 2],
+    /// Each eye whose last whole fit made no calibration because its glint pair was seen too little (in too few
+    /// frames, or with the pupil moving too little where it was): the panel suggests re-seating the headset and a whole
+    /// fit again. False again after a whole fit that calibrates the eye.
+    pub short: [bool; 2],
+    /// Each eye's correction since its map was fitted (px in its eye camera's picture, x then y; rounded to 0.1).
+    pub correction_px: [[f64; 2]; 2],
+    /// Each eye's last estimate of the slip (px, same frame as correction_px; rounded to 0.1), null without one: a
+    /// step needs both eyes' last 3 more than glint_pair::STEP_PX from their correction, or both eyes' medians of the
+    /// last glint_pair::LONG_S (glint_pair.rs).
+    pub estimate_px: [Option<[f64; 2]>; 2],
+    /// The corrections taken since frameeyeosc started (the headset moved).
+    pub steps: u32,
+}
+
+impl PupilSlipStatus {
+    pub fn of(glint: &crate::glint_pair::GlintPair) -> Self {
+        Self {
+            calibrated: glint.calibration().map(|cal| cal.is_some()),
+            k_from: glint.calibration().map(|cal| cal.map_or("none", |cal| cal.from.name())),
+            short: glint.short(),
+            correction_px: glint.correction().map(|c| c.map(|v| (v * 10.0).round() / 10.0)),
+            estimate_px: glint.estimates().map(|r| r.map(|r| r.map(|v| (v * 10.0).round() / 10.0))),
+            steps: glint.steps,
         }
     }
 }
@@ -196,6 +243,20 @@ pub fn log_error(line: &str) {
 pub struct RawValues {
     pub openness: [f32; 2],
     pub openness_scaled: [f32; 2],
+    pub gaze: [f32; 2],
+    pub gaze_left: [f32; 2],
+    pub gaze_right: [f32; 2],
+}
+
+/// The gaze source in use's own gaze in -1..1 (combined, left, right), after every step that reads the eyes (the eye
+/// fit's correction, the camera source, the hold while the eyes are shut, ...) and before any smoothing and the user's
+/// gaze scale: the gaze sent with smoothing off, before the scale. The combined pair is what the gaze error check's
+/// FEOM / FEOS carry for that source. `raw` above stays Valve's own gaze before anything of frameeyeosc's.
+#[derive(Serialize)]
+pub struct SourceRawValues {
+    /// "valve", "eyeball" or "pupil": whose gaze it is (the camera source chosen while its gaze runs; "valve" while
+    /// Valve's is sent instead).
+    pub source: &'static str,
     pub gaze: [f32; 2],
     pub gaze_left: [f32; 2],
     pub gaze_right: [f32; 2],

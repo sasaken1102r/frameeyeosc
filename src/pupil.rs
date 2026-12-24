@@ -9,8 +9,11 @@
 //! eye server's openness is stuck at 0), and it is inside the fit's range (RANGE_MARGIN_DEG); two eyes further apart
 //! than EYES_APART_DEG are both left out (one of them is wrong). One eye missing: the other plus the last known
 //! difference between them. Both missing: the last gaze held for HOLD_S, then the eye
-//! server's gaze shifted by the last known difference between it and the pupil gaze. Every change of where it comes
-//! from eases over BLEND_S from the gaze as it was, so nothing jumps.
+//! server's gaze shifted by the last known difference between it and the pupil gaze (with the eyeball source and both
+//! eyes frozen, after FROZEN_HOLD_S, it goes on from the gaze as last sent and follows the eye server's movement from
+//! there, that offset fading over VALVE_ANCHOR_S; with gaze_source "pupil" by the eye cameras, step_pupils, first the eye
+//! server's own pupils, and its gaze corrected for how that difference changes over the view). Every change of where it comes from eases over BLEND_S from the gaze
+//! as it was, so nothing jumps.
 
 use crate::config::{GazeSource, Settings};
 
@@ -33,10 +36,6 @@ pub const HOLD_S: f64 = 0.3;
 pub const BLEND_S: f64 = 0.25;
 /// The differences that bridge a missing eye (left - right) and both (eye server - pupil) are smoothed over this (s).
 pub const DIFF_TAU_S: f64 = 1.0;
-/// The eyeball source: with one eye frozen (eyeball.rs FROZEN_S), the other is used with the difference only while that
-/// was learnt within this (s); else the eye server's gaze. (The 14:51 eye log, 2026-11-15: with 3 s the upper-left dot
-/// went out on the right eye plus a difference learnt two dots before, 14.6 degrees off; the eye server's was 5.5.)
-pub const DIFF_FRESH_S: f64 = 0.5;
 /// The log line for a change of source is at most one per this long (s); the changes in between are counted in it.
 pub const LOG_CHANGE_S: f64 = 5.0;
 /// ...and the shares of the time come once per this long (s).
@@ -50,6 +49,44 @@ pub const APART_SAMPLES: u32 = 3;
 /// VALVE_MINUS_FREEZE_S (s; longer, it is a real change of the eye server's and is learnt).
 pub const VALVE_MINUS_FREEZE_DEG: f32 = 3.0;
 pub const VALVE_MINUS_FREEZE_S: f64 = 0.5;
+/// When the eye server's gaze takes over because both eyes are frozen (the eyeball source, after FROZEN_HOLD_S), it goes
+/// on from the gaze as last sent and follows the eye server's movement from there: the offset between the two at that
+/// moment is added and fades linearly to nothing over this long (s), leaving the eye server's gaze shifted as before.
+/// The shifted eye server's gaze is a difference learnt over seconds and can sit several degrees from where the eye just
+/// looked, so the change jumps less (replayed figures in the changelog and the commit). Longer (3 s, or kept while it
+/// lasts) carried the last gaze's own error and made the worst stretches worse. Two eyes too far apart and both eyes
+/// missing are not anchored (see combine).
+pub const VALVE_ANCHOR_S: f64 = 1.0;
+/// The eyeball source with both eyes frozen: the last gaze from an eye is held this long (s, since it was last given)
+/// before the eye server's takes over (short stretches, a squint of a moment, keep where the eye was). Longer holds (0.6,
+/// 1 s) carried a gaze that had already drifted and made the longer stretches worse on the same replays.
+pub const FROZEN_HOLD_S: f64 = 0.3;
+/// gaze_source "pupil" (step_pupils): with both pupils missing the eye server's gaze takes over shifted by the difference
+/// learnt last, as always, and moved on by how that difference changes over the view. (The eye server's self-calibration
+/// can leave its gaze turned about straight ahead, so the difference learnt at one place is wrong at another.) How much
+/// it changes per degree is learnt from the shift's own error: with a pupil seen, how far the shift is off, against how
+/// far the eye server's gaze has gone from where the shift was learnt. The shift is about a second old (DIFF_TAU_S), so a
+/// sudden change between the two gazes (the headset moving, the slip correction stepping) is in the shift a second
+/// later, as before, and gets into the slopes only with that second's samples; a straight line with a mean of its own
+/// kept most of such a change for tens of seconds. Least squares, fading over this long (s) of samples with the pupils
+/// seen (a time without them, however long, doesn't fade it)...
+pub const TURN_TAU_S: f64 = 30.0;
+/// ...with the slopes pulled towards none (the shift alone) by this much (degrees^2 s: as much as two seconds of looking
+/// 10 degrees from where the shift was learnt), so a gaze that hardly moved while learning gives no slopes. (Replayed
+/// with the pupils taken away at dots, 15-60 s and a pull of 100-300 come out about the same.)
+pub const TURN_PULL: f64 = 200.0;
+/// ...and at most this many degrees are added for each degree from where the shift was learnt: what a gaze turned by 40
+/// degrees needs (2 sin 20).
+pub const TURN_SLOPE_MAX: f64 = 0.7;
+/// A sample counts at most this long (s) for it.
+const TURN_DT_MAX_S: f64 = 0.1;
+/// Samples missing for longer than this (s: the headset taken off, or the eye server restarting)...
+const TURN_GAP_S: f64 = 1.0;
+/// ...leave this share of what was learnt before (the headset put back on often gives about the same turn again, not
+/// always: a few seconds of looking around outweigh it; the shift is learnt anew before any of it is used)...
+const TURN_GAP_KEEP: f64 = 1.0 / 3.0;
+/// ...and it is forgotten after this long without samples (s).
+const TURN_KEEP_S: f64 = 300.0;
 
 /// One eye's map from its pupil pair to its direction (degrees), and its centre for this wear.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -66,6 +103,11 @@ pub struct EyeMap {
     /// look further out than the dots never bends back. None: the map as it is everywhere (an affine map, or a Q9 map
     /// from a file before the box).
     pub bounds: Option<[[f32; 2]; 2]>,
+    /// Taken off the input before the map, in the map's own units (for the eyeball's pupil map: its pupil place, in
+    /// degrees): set by a re-center of that map so that the input looking at the centre dot now maps there
+    /// (eyeball_map.rs input_center_of). Zero for every other map, and for a pupil map until its first re-center after
+    /// a whole fit.
+    pub input_center: [f32; 2],
 }
 
 /// No quadratic terms: an affine map.
@@ -74,6 +116,7 @@ pub const NO_QUAD: [[f32; 3]; 2] = [[0.0; 3]; 2];
 impl EyeMap {
     /// The eye's direction (yaw, pitch in degrees) for its pupil pair.
     pub fn apply(&self, [u, v]: [f32; 2]) -> [f32; 2] {
+        let [u, v] = [u - self.input_center[0], v - self.input_center[1]];
         let [y, p] = match self.bounds.filter(|_| self.quad != NO_QUAD) {
             // Outside the box: the map at the nearest point of the box, and on from there by its slopes there
             Some([[u0, u1], [v0, v1]]) if u0 <= u1 && v0 <= v1 => {
@@ -119,6 +162,7 @@ pub fn mapped(settings: &Settings) -> Option<[EyeMap; 2]> {
     let eye = |index: usize| -> Option<EyeMap> {
         let [a, b, c, d, e, f] = values[index];
         Some(EyeMap {
+            input_center: [0.0; 2],
             yaw: [a?, b?, c?],
             pitch: [d?, e?, f?],
             center: centers[index].map(|center| center.unwrap_or(0.0)),
@@ -231,6 +275,86 @@ fn ease(value: &mut Option<[f32; 2]>, to: [f32; 2], by: f32) {
     });
 }
 
+/// Two eyes' directions too far apart to be of one gaze (EYES_APART_DEG).
+fn too_far_apart(left: [f32; 2], right: [f32; 2]) -> bool {
+    let apart = sub(left, right);
+    (apart[0] * apart[0] + apart[1] * apart[1]).sqrt() > EYES_APART_DEG
+}
+
+/// How the difference between the eye server's gaze and the pupils' changes over the view (TURN_TAU_S): the sums of a
+/// least-squares fit of the shift's error on the way from where the shift was learnt (degrees), each sample weighted by
+/// its time. Kept over PupilGaze::reset (a gap in the samples), see TURN_GAP_S.
+#[derive(Clone, Copy, Debug, Default)]
+struct ValveTurn {
+    // A guest test holds the owner's maps (guest.rs): nothing is learnt or used
+    held: bool,
+    // The last sample's time, and the maps the pupils' gaze was made with (it starts over with others: a fit, a
+    // re-center)
+    last: Option<f64>,
+    maps: Option<[EyeMap; 2]>,
+    // When it last learnt
+    learnt_at: Option<f64>,
+    way_way: [[f64; 2]; 2],
+    error_way: [[f64; 2]; 2],
+}
+
+impl ValveTurn {
+    /// The next sample, before `learn` and `further`.
+    fn go_on(&mut self, time: f64, maps: &[EyeMap; 2]) {
+        let gap = self.last.map_or(0.0, |last| time - last);
+        if self.maps != Some(*maps) || !(0.0..=TURN_KEEP_S).contains(&gap) {
+            *self = Self { held: self.held, ..Self::default() };
+        } else if gap > TURN_GAP_S {
+            self.way_way.iter_mut().chain(&mut self.error_way).flatten().for_each(|v| *v *= TURN_GAP_KEEP);
+        }
+        self.last = Some(time);
+        self.maps = Some(*maps);
+    }
+
+    /// A sample with the pupils' gaze seen, `dt` s after the one before: the eye server's gaze `way` from where the
+    /// shift was learnt, and what the shifted gaze lacked to the pupils' (`error`).
+    fn learn(&mut self, time: f64, dt: f64, way: [f32; 2], error: [f32; 2]) {
+        let dt = dt.clamp(0.0, TURN_DT_MAX_S);
+        if self.held || dt <= 0.0 || !way.iter().chain(&error).all(|v| v.is_finite()) {
+            return;
+        }
+        let keep = (-dt / TURN_TAU_S).exp();
+        let (way, error) = (way.map(f64::from), error.map(f64::from));
+        for i in 0..2 {
+            for j in 0..2 {
+                self.way_way[i][j] = self.way_way[i][j] * keep + dt * way[i] * way[j];
+                self.error_way[i][j] = self.error_way[i][j] * keep + dt * error[i] * way[j];
+            }
+        }
+        self.learnt_at = Some(time);
+    }
+
+    /// What to add to the shifted eye server's gaze this `way` from where the shift was learnt (None before any sample
+    /// was learnt).
+    fn further(&self, way: [f32; 2]) -> Option<[f32; 2]> {
+        self.learnt_at.filter(|_| !self.held)?;
+        let way = way.map(f64::from);
+        let (xx, xy, yy) = (self.way_way[0][0] + TURN_PULL, self.way_way[0][1], self.way_way[1][1] + TURN_PULL);
+        let det = xx * yy - xy * xy;
+        let out = self.error_way.map(|[x, y]| ((x * yy - y * xy) * way[0] + (y * xx - x * xy) * way[1]) / det);
+        let (length, most) = (out[0].hypot(out[1]), TURN_SLOPE_MAX * way[0].hypot(way[1]));
+        let by = if length > most { most / length } else { 1.0 };
+        let out = out.map(|v| (v * by) as f32);
+        out.iter().all(|v| v.is_finite()).then_some(out)
+    }
+}
+
+/// What step_pupils tells `combine` beyond the other sources.
+#[derive(Clone, Copy, Debug)]
+struct Pupils {
+    /// Which eyes go by the eye server's own pupil.
+    stood_in: [bool; 2],
+    /// Both eyes open (not shut for the gaze).
+    both_open: bool,
+    /// The eye server's gaze is its own (main.rs process: usable for both eyes, and not held).
+    valve_ok: bool,
+}
+
 /// One sample's pupil gaze.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Step {
@@ -248,10 +372,10 @@ pub struct PupilGaze {
     last_time: Option<f64>,
     // Left - right of the mapped eyes (degrees), smoothed over DIFF_TAU_S while both are used.
     diff: Option<[f32; 2]>,
-    // When the difference was last learnt
-    diff_at: Option<f64>,
-    // The eye server's gaze - the pupil gaze (degrees), smoothed while a pupil is used.
+    // The eye server's gaze - the pupil gaze (degrees), smoothed while a pupil is used, and the eye server's gaze it was
+    // learnt at, smoothed alike.
     valve_minus: Option<[f32; 2]>,
+    valve_minus_at: Option<[f32; 2]>,
     // When a pupil was last used, and the gaze it gave.
     last_good: Option<(f64, [f32; 2])>,
     // The gaze as last given, and where it came from.
@@ -259,6 +383,8 @@ pub struct PupilGaze {
     in_use: Option<InUse>,
     // Since when a change of source eases, and the difference it eases away.
     blend: Option<(f64, [f32; 2])>,
+    // Since when the eye server's gaze is in use, and the offset it went on with (VALVE_ANCHOR_S).
+    valve_anchor: Option<(f64, [f32; 2])>,
     // The maps of the last sample: a new map or centre (a re-center, "Clear center correction") eases in like a change
     // of source.
     maps: Option<[EyeMap; 2]>,
@@ -268,12 +394,29 @@ pub struct PupilGaze {
     // differed from the eyeball gaze by more than VALVE_MINUS_FREEZE_DEG beyond the difference learnt
     apart_run: u32,
     valve_doubt_since: Option<f64>,
+    // gaze_source "pupil" only (step_pupils): how the eye server's difference changes over the view, how long before the
+    // last sample that was learnt if the sample went by it, since when the eye server's own pupils could stand in
+    // without a break, and which eyes went by them in the last sample
+    turn: ValveTurn,
+    turned: Option<f64>,
+    stand_since: Option<f64>,
+    stood_in: [bool; 2],
 }
 
 impl PupilGaze {
-    /// Start over (a gap in the samples).
+    /// Start over (a gap in the samples). (What step_pupils learnt of the eye server's gaze goes on: ValveTurn.)
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self { turn: self.turn, ..Self::default() };
+    }
+
+    /// Whether a guest test holds the owner's maps (guest.rs), told before each sample: what step_pupils learnt of the
+    /// eye server's gaze (ValveTurn) is forgotten when a hold begins and when it ends, and neither learnt nor used
+    /// while it lasts, so nothing of the owner's eyes goes to the guest nor of the guest's to the owner. (The maps
+    /// don't change for a guest, so they don't tell.)
+    pub fn hold_turn(&mut self, held: bool) {
+        if self.turn.held != held {
+            self.turn = ValveTurn { held, ..ValveTurn::default() };
+        }
     }
 
     /// One sample: its time, both eyes' maps, the eye server's estimate_extra, which eyes are open (not shut for the
@@ -311,7 +454,7 @@ impl PupilGaze {
             let pair = pairs[eye].filter(|_| open[eye])?;
             Some(maps[eye].apply(pair)).filter(|mapped| in_range(*mapped))
         });
-        self.combine(time, by, maps, eyes, valve, None, [true; 2], [false; 2])
+        self.combine(time, dt, by, maps, eyes, valve, None, [true; 2], [false; 2], None)
     }
 
     /// The same for gaze_source "eyeball" (eyeball.rs): each eye's own direction from its filter (degrees, before its
@@ -323,8 +466,8 @@ impl PupilGaze {
     /// `moving`: an eye moves fast (eyeball.rs saccade): the eye server's difference is not learnt then. `trusted`:
     /// each eye goes by its ellipse (EyeballGaze::trusted); the left - right difference is learnt only while both do,
     /// the eye server's only while every eye in use does. `frozen`: an eye gone by its pupil alone for a while
-    /// (EyeballGaze::frozen) is not used: the other with the difference if that is fresh (DIFF_FRESH_S), else the eye
-    /// server's, at once.
+    /// (EyeballGaze::frozen) is not used: the other with the last learnt difference (of any age), or with both frozen
+    /// the eye server's, at once.
     pub fn step_eyes(
         &mut self,
         time: f64,
@@ -346,16 +489,85 @@ impl PupilGaze {
             let own = own[eye].filter(|_| open[eye])?;
             Some(maps[eye].apply(own)).filter(|mapped| in_range(*mapped))
         });
-        self.combine(time, by, maps, eyes, valve, Some(moving), trusted, frozen)
+        self.combine(time, dt, by, maps, eyes, valve, Some(moving), trusted, frozen, None)
+    }
+
+    /// The same for gaze_source "pupil" (the eyeball source with eyeball_input "pupil"): `own` each eye's pupil place from
+    /// eyecam-rec (degrees, before its map; None while it has seen none lately), `stand_in` the same from the eye
+    /// server's own pupil for an eye without it (EyeballGaze::stand_in). It stands in only where the eye server's gaze
+    /// would have taken over: neither eye with a pupil of its own to go by, both open, and that (with the stand-in there
+    /// all the while) for longer than HOLD_S; until then the last gaze is held as always, so the edges of a blink and
+    /// half-shut eyes, which eyecam-rec turns down on purpose, don't go by it, nor does a pair that comes and goes. (A
+    /// change between the two is eased like a change of source; the differences are not learnt from it.) For one missing
+    /// eye it doesn't: where eyecam-rec turns a pupil down, the eye server's is off more than usual too, and the eye left
+    /// with the difference learnt between the two did better in replays. With no stand-in either, the eye server's gaze
+    /// takes over, shifted and moved on by what was learnt of its turn (TURN_TAU_S); with an eye shut, only shifted.
+    /// `valve_ok`: the eye server's gaze is its own (usable for both eyes, not held): its turn is learnt only then.
+    pub fn step_pupils(
+        &mut self,
+        time: f64,
+        maps: &[EyeMap; 2],
+        own: [Option<[f32; 2]>; 2],
+        stand_in: [Option<[f32; 2]>; 2],
+        open: [bool; 2],
+        valve: [f32; 2],
+        valve_ok: bool,
+        moving: bool,
+    ) -> Step {
+        if self.fading || self.last_time.is_some_and(|last| time < last) {
+            self.reset();
+        }
+        let dt = self.last_time.map_or(0.0, |last| (time - last).max(0.0));
+        self.last_time = Some(time);
+        let by = (1.0 - (-dt / DIFF_TAU_S).exp()) as f32;
+        let both_open = open == [true; 2];
+        let mapped = |places: [Option<[f32; 2]>; 2]| {
+            [0, 1].map(|eye| {
+                let place = places[eye].filter(|_| open[eye])?;
+                Some(maps[eye].apply(place)).filter(|mapped| in_range(*mapped))
+            })
+        };
+        let mut eyes: [Option<[f32; 2]>; 2] = mapped(own);
+        let mut stood_in = [false; 2];
+        let standing = Some(stand_in)
+            .filter(|_| both_open && eyes == [None, None])
+            .map(|places| mapped([0, 1].map(|eye| places[eye].filter(|_| own[eye].is_none()))))
+            .filter(|eyes| *eyes != [None, None] && !matches!(eyes, [Some(left), Some(right)] if too_far_apart(*left, *right)));
+        match standing {
+            // (since the sample before, the last that could have had a pupil: over at the sample the hold is)
+            Some(standing) if time - *self.stand_since.get_or_insert(time - dt) > HOLD_S => {
+                eyes = standing;
+                stood_in = eyes.map(|eye| eye.is_some());
+            }
+            Some(_) => {}
+            None => self.stand_since = None,
+        }
+        self.turn.go_on(time, maps);
+        let pupils = Pupils { stood_in, both_open, valve_ok };
+        let trusted = stood_in.map(|stood_in| !stood_in);
+        self.combine(time, dt, by, maps, eyes, valve, Some(moving), trusted, [false; 2], Some(pupils))
+    }
+
+    /// Which eyes went by the eye server's own pupil in the last sample (step_pupils).
+    pub fn stood_in(&self) -> [bool; 2] {
+        self.stood_in
+    }
+
+    /// Whether the last sample went by the eye server's gaze with what was learnt of its turn (step_pupils): how long
+    /// before (s) that was last learnt.
+    pub fn turned(&self) -> Option<f64> {
+        self.turned
     }
 
     /// Each eye's mapped direction (None: not used) to the combined gaze: their mean, one eye plus the last difference,
     /// held, or the eye server's shifted, each change eased. `eyeball`: None for the pupil source (two eyes too far apart
     /// are held like two missing ones, the eye server's difference learnt whenever a pupil gives the gaze); Some(moving)
-    /// for the eyeball source (see step_eyes).
+    /// for the eyeball source (see step_eyes). `pupils`: for step_pupils (the eye server's gaze is then moved on by its
+    /// turn, not only shifted); None for the others. `dt`: since the last sample (s).
     fn combine(
         &mut self,
         time: f64,
+        dt: f64,
         by: f32,
         maps: &[EyeMap; 2],
         mut eyes: [Option<[f32; 2]>; 2],
@@ -363,12 +575,17 @@ impl PupilGaze {
         eyeball: Option<bool>,
         trusted: [bool; 2],
         frozen: [bool; 2],
+        pupils: Option<Pupils>,
     ) -> Step {
         let mut apart_now = false;
         // A frozen eye (the eyeball source: by its pupil alone for a while, eyeball.rs FROZEN_S) is not used: one left,
-        // it with the difference if that was learnt lately (both eyes going by their ellipse), else the eye server's;
-        // none left, the eye server's at once (no hold at the frozen gaze). The same when the frozen eye is missing
-        // anyway (shut, outside the fit's range, not fresh): the other one never takes a difference of any age.
+        // it with the last learnt difference (of any age; learnt only while both eyes went by their ellipse); none
+        // left, the last gaze from an eye held for FROZEN_HOLD_S, then the eye server's (not the frozen gaze; from the
+        // last gaze sent, VALVE_ANCHOR_S). (Before, the other eye was used only with a
+        // difference learnt within 0.5 s, else the eye server's. In the developer's 25-minute run of 2026-11-29 a frozen
+        // eye sent the eye server's gaze 20% of the time; where the other eye was usable, the shifted eye server's gaze
+        // was a median 9.7 degrees off it, the other eye with an old difference 3.5. On the gaze check of the 14:51 eye
+        // log of 2026-11-15, replayed, the upper-left dot went from 8.5 degrees off to 3.8.)
         let mut to_valve = false;
         if frozen.iter().any(|f| *f) {
             for eye in 0..2 {
@@ -376,8 +593,7 @@ impl PupilGaze {
                     eyes[eye] = None;
                 }
             }
-            let diff_fresh = self.diff_at.is_some_and(|at| time - at <= DIFF_FRESH_S);
-            to_valve = eyes == [None, None] || !diff_fresh;
+            to_valve = eyes == [None, None];
             if to_valve {
                 eyes = [None, None];
             }
@@ -385,8 +601,7 @@ impl PupilGaze {
         // Two eyes far apart: one of them is wrong (a pupil lost at the lens edge, the headset being put on), and which
         // can't be told, so neither is used
         if let [Some(left), Some(right)] = eyes {
-            let apart = sub(left, right);
-            if (apart[0] * apart[0] + apart[1] * apart[1]).sqrt() > EYES_APART_DEG {
+            if too_far_apart(left, right) {
                 eyes = [None, None];
                 apart_now = true;
             }
@@ -394,6 +609,7 @@ impl PupilGaze {
         self.apart_run = if apart_now { self.apart_run.saturating_add(1) } else { 0 };
         let hold_apart = eyeball.is_none() || self.apart_run < APART_SAMPLES;
         let half_diff = scaled(self.diff.unwrap_or([0.0; 2]), 0.5);
+        let mut turned = None;
         let (target, in_use) = match eyes {
             [Some(left), Some(right)] => {
                 // (learnt only while both eyes are trusted: with the eyeball source, both going by their ellipse; an
@@ -401,7 +617,6 @@ impl PupilGaze {
                 // eye when it is left alone, as at a corner on the headset 2026-11-15: 15.7 degrees off)
                 if trusted == [true; 2] {
                     ease(&mut self.diff, sub(left, right), by);
-                    self.diff_at = Some(time);
                 }
                 (scaled(add(left, right), 0.5), InUse::Pupil)
             }
@@ -409,8 +624,34 @@ impl PupilGaze {
             [None, Some(right)] => (add(right, half_diff), InUse::Right),
             [None, None] => match self.last_good {
                 Some((at, gaze)) if time - at <= HOLD_S && (hold_apart || !apart_now) && !to_valve => (gaze, InUse::Hold),
-                _ => (sub(valve, self.valve_minus.unwrap_or([0.0; 2])), InUse::Valve),
+                Some((at, gaze)) if to_valve && time - at <= FROZEN_HOLD_S => (gaze, InUse::Hold),
+                _ => {
+                    let shifted = sub(valve, self.valve_minus.unwrap_or([0.0; 2]));
+                    let at = self.valve_minus_at.filter(|_| pupils.is_some_and(|pupils| pupils.both_open));
+                    match at.and_then(|at| self.turn.further(sub(valve, at))) {
+                        Some(further) => {
+                            turned = self.turn.learnt_at.map(|at| time - at);
+                            (add(shifted, further), InUse::Valve)
+                        }
+                        None => (shifted, InUse::Valve),
+                    }
+                }
             },
+        };
+        // Both eyes frozen (the eyeball source): the eye server's gaze goes on from the gaze as last sent (the offset at
+        // the change, fading over VALVE_ANCHOR_S). Only that change: two eyes too far apart, or both missing, go to the
+        // eye server's as before (the apart case at once, as it was made on 2026-11-15: a gaze catching up a beat late)
+        let target = if in_use == InUse::Valve {
+            if self.in_use != Some(InUse::Valve) {
+                self.valve_anchor = to_valve.then(|| (time, sub(self.out.unwrap_or(target), target)));
+            }
+            match self.valve_anchor {
+                Some((since, offset)) => add(target, scaled(offset, (1.0 - (time - since) / VALVE_ANCHOR_S).max(0.0) as f32)),
+                None => target,
+            }
+        } else {
+            self.valve_anchor = None;
+            target
         };
         if matches!(in_use, InUse::Pupil | InUse::Left | InUse::Right) {
             self.last_good = Some((time, target));
@@ -439,8 +680,18 @@ impl PupilGaze {
                     }
                     _ => true,
                 };
+            // (its turn, against the shift as learnt until now; the pause over a big difference above is for the shift:
+            // looking elsewhere is what the turn is learnt from)
+            if pupils.is_some_and(|pupils| pupils.both_open && pupils.valve_ok)
+                && trusted_in_use
+                && eyeball != Some(true)
+                && let Some((minus, at)) = self.valve_minus.zip(self.valve_minus_at)
+            {
+                self.turn.learn(time, dt, sub(valve, at), sub(minus, sub(valve, target)));
+            }
             if learn {
                 ease(&mut self.valve_minus, sub(valve, target), by);
+                ease(&mut self.valve_minus_at, valve, by);
             }
         }
         // A change of source eases from the gaze as it was; the first sample (gaze_source just set to "pupil", or after
@@ -451,7 +702,13 @@ impl PupilGaze {
         };
         let new_maps = self.maps.is_some_and(|old| old != *maps);
         self.maps = Some(*maps);
-        if before != in_use || new_maps {
+        // (an eye going over to the eye server's own pupil, or back, too, and the eye server's gaze with its turn or only
+        // shifted)
+        let stood_in = pupils.map_or([false; 2], |pupils| pupils.stood_in);
+        let swapped = self.stood_in != stood_in || self.turned.is_some() != turned.is_some();
+        self.stood_in = stood_in;
+        self.turned = turned;
+        if before != in_use || new_maps || swapped {
             self.blend = Some((time, sub(out, target)));
         }
         let (gaze, blending) = match self.blend {
@@ -505,10 +762,33 @@ pub struct SourceLog {
     last_line: Option<f64>,
     pending: u32,
     counts: [u32; 5],
+    // Of those samples, how many had the left / right eye go by the eye server's own pupil (PupilGaze::stood_in)
+    stood_in: [u32; 2],
+    // ...and how many went by the eye server's gaze with its turn, learnt at most this long before (PupilGaze::turned)
+    turned: u32,
+    turned_age: f64,
     since: Option<f64>,
 }
 
 impl SourceLog {
+    /// What step_pupils fell back on in the sample the next `note` is about: PupilGaze::stood_in and turned.
+    pub fn note_fallback(&mut self, stood_in: [bool; 2], turned: Option<f64>) {
+        for (count, stood_in) in self.stood_in.iter_mut().zip(stood_in) {
+            *count += u32::from(stood_in);
+        }
+        if let Some(age) = turned {
+            self.turned += 1;
+            self.turned_age = self.turned_age.max(age);
+        }
+    }
+
+    /// The next minute's counts.
+    fn start_over(&mut self) {
+        self.counts = [0; 5];
+        self.stood_in = [0; 2];
+        (self.turned, self.turned_age) = (0, 0.0);
+    }
+
     /// Take a sample's source (None: the eye server's gaze as always, gaze_source "valve" or no map); the lines to log.
     pub fn note(&mut self, time: f64, in_use: Option<InUse>) -> Vec<String> {
         let mut lines = Vec::new();
@@ -538,11 +818,11 @@ impl SourceLog {
             let since = *self.since.get_or_insert(time);
             if time - since >= LOG_SHARES_S || time < since {
                 lines.push(self.shares_line());
-                self.counts = [0; 5];
+                self.start_over();
                 self.since = Some(time);
             }
         } else {
-            self.counts = [0; 5];
+            self.start_over();
             self.since = None;
         }
         lines
@@ -551,9 +831,24 @@ impl SourceLog {
     fn shares_line(&self) -> String {
         let total = self.counts.iter().sum::<u32>().max(1) as f32;
         let share = |source: InUse| 100.0 * self.counts[source.index()] as f32 / total;
+        let stood_in = match self.stood_in {
+            [0, 0] => String::new(),
+            eyes => {
+                let [left, right] = eyes.map(|n| 100.0 * n as f32 / total);
+                format!(" (by the eye server's own pupil: L {left:.1}%, R {right:.1}%)")
+            }
+        };
+        let turned = match self.turned {
+            0 => String::new(),
+            n => format!(
+                " (eye server turned: {:.1}%, last learnt up to {:.0} s before)",
+                100.0 * n as f32 / total,
+                self.turned_age
+            ),
+        };
         format!(
             "Gaze source over the last {LOG_SHARES_S:.0} s: pupil {:.1}%, one eye {:.1}% (L {:.1}%, R {:.1}%), \
-             held {:.1}%, eye server {:.1}% of {} samples",
+             held {:.1}%, eye server {:.1}% of {} samples{stood_in}{turned}",
             share(InUse::Pupil),
             share(InUse::Left) + share(InUse::Right),
             share(InUse::Left),
@@ -574,6 +869,7 @@ mod tests {
     // A made-up map: 200 degrees per unit, the pair (0.2, 0.1) straight ahead for both eyes, v up as pitch down.
     fn map() -> EyeMap {
         EyeMap {
+            input_center: [0.0; 2],
             yaw: [-40.0, 200.0, 0.0],
             pitch: [20.0, 0.0, -200.0],
             center: [0.0, 0.0],
@@ -893,12 +1189,284 @@ mod tests {
         assert!((0..5).all(|i| idle.fade(i as f64 * DT, [1.0, 1.0]).is_none()));
     }
 
+    // A made-up self-calibration of the eye server's: its gaze turned by 25 degrees about straight ahead and shifted.
+    fn turned_valve([x, y]: [f32; 2]) -> [f32; 2] {
+        let (s, c) = 25f32.to_radians().sin_cos();
+        [c * x - s * y + 12.0, s * x + c * y - 9.0]
+    }
+
+    // Looking about at sample i: up to 15 degrees to the sides, 10 up and down.
+    fn about(i: usize) -> [f32; 2] {
+        let a = i as f32 / 90.0;
+        [15.0 * (0.7 * a).sin(), 10.0 * (1.1 * a).cos()]
+    }
+
+    const IDENTITY: EyeMap =
+        EyeMap { input_center: [0.0; 2], yaw: [0.0, 1.0, 0.0], pitch: [0.0, 0.0, 1.0], center: [0.0; 2], quad: NO_QUAD, bounds: None };
+
+    #[test]
+    fn with_both_pupils_missing_the_pupil_source_turns_the_eye_servers_gaze_onto_the_pupils() {
+        let maps = [IDENTITY; 2];
+        let off = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        let (mut turned, mut shifted) = (PupilGaze::default(), PupilGaze::default());
+        for i in 0..2700 {
+            let (time, g) = (i as f64 * DT, about(i));
+            turned.step_pupils(time, &maps, [Some(g); 2], [None; 2], [true; 2], turned_valve(g), true, false);
+            shifted.step_eyes(time, &maps, [Some(g); 2], [true; 2], turned_valve(g), false, [true; 2], [false; 2]);
+        }
+        // Both pupils gone, looking elsewhere in turn, for minutes (nothing learnt meanwhile, nothing forgotten)
+        for i in 2700..2700 + 90 * 180 {
+            let (time, g) = (i as f64 * DT, about(i));
+            let step = turned.step_pupils(time, &maps, [None; 2], [None; 2], [true; 2], turned_valve(g), true, false);
+            if i > 2700 + 60 {
+                assert_eq!(step.in_use, InUse::Valve);
+                // (the slopes' pull towards none leaves a few degrees at the far places)
+                assert!(off(step.gaze, g) < 3.0, "{i}: {:?} for {g:?}", step.gaze);
+                assert!((turned.turned().unwrap() - (i - 2699) as f64 * DT).abs() < 1e-6);
+            }
+        }
+        // (shifted only, as the eyeball source does it: up to several degrees off at the other places)
+        let mut worst = 0f32;
+        for i in 2700..2700 + 90 * 20 {
+            let (time, g) = (i as f64 * DT, about(i));
+            let step = shifted.step_eyes(time, &maps, [None; 2], [true; 2], turned_valve(g), false, [true; 2], [false; 2]);
+            if i > 2700 + 60 {
+                worst = worst.max(off(step.gaze, g));
+            }
+        }
+        assert!(worst > 7.0, "{worst}");
+    }
+
+    #[test]
+    fn an_eye_servers_gaze_learnt_at_one_place_is_only_shifted() {
+        // The eyes on one dot (0.2 degrees of jitter) while learning: no slopes to learn, so the difference is the
+        // shift alone, as before
+        let maps = [IDENTITY; 2];
+        let mut gaze = PupilGaze::default();
+        for i in 0..900 {
+            let g = [5.0 + 0.2 * (i as f32).sin(), 2.0 + 0.2 * (1.7 * i as f32).cos()];
+            gaze.step_pupils(i as f64 * DT, &maps, [Some(g); 2], [None; 2], [true; 2], turned_valve(g), true, false);
+        }
+        let shift = sub([5.0, 2.0], turned_valve([5.0, 2.0]));
+        let mut last = None;
+        for i in 900..990 {
+            let valve = turned_valve([-10.0, 8.0]);
+            last = Some((gaze.step_pupils(i as f64 * DT, &maps, [None; 2], [None; 2], [true; 2], valve, true, false), add(valve, shift)));
+        }
+        let (step, want) = last.unwrap();
+        assert!((step.gaze[0] - want[0]).abs() < 0.5 && (step.gaze[1] - want[1]).abs() < 0.5, "{step:?} {want:?}");
+        // Nothing learnt at all: the eye server's as it is
+        let mut fresh = PupilGaze::default();
+        assert_eq!(fresh.step_pupils(0.0, &maps, [None; 2], [None; 2], [true; 2], [3.0, 4.0], true, false).gaze, [3.0, 4.0]);
+    }
+
+    #[test]
+    fn a_sudden_change_between_the_two_gazes_is_in_the_shift_a_second_later_not_in_the_slopes_for_long() {
+        // The eye server's gaze (or the pupils', as when the slip correction steps) stepping by 10 degrees 5 s before
+        // both pupils go: no further off than the shift alone, wherever the eyes look then
+        let maps = [IDENTITY; 2];
+        let off = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        for step in [[10.0, 0.0], [0.0, -10.0]] {
+            let (mut turned, mut shifted) = (PupilGaze::default(), PupilGaze::default());
+            let valve = |i: usize| add(turned_valve(about(i)), if i >= 2700 - 450 { step } else { [0.0; 2] });
+            for i in 0..2700 {
+                let (time, own) = (i as f64 * DT, [Some(about(i)); 2]);
+                turned.step_pupils(time, &maps, own, [None; 2], [true; 2], valve(i), true, false);
+                shifted.step_eyes(time, &maps, own, [true; 2], valve(i), false, [true; 2], [false; 2]);
+            }
+            let (mut with, mut without) = (0f32, 0f32);
+            for i in 2700..2700 + 90 * 20 {
+                let time = i as f64 * DT;
+                let a = turned.step_pupils(time, &maps, [None; 2], [None; 2], [true; 2], valve(i), true, false);
+                let b = shifted.step_eyes(time, &maps, [None; 2], [true; 2], valve(i), false, [true; 2], [false; 2]);
+                if i > 2700 + 60 {
+                    (with, without) = (with.max(off(a.gaze, about(i))), without.max(off(b.gaze, about(i))));
+                }
+            }
+            assert!(with < 4.0 && with < 0.6 * without, "{step:?}: {with} {without}");
+        }
+    }
+
+    #[test]
+    fn the_turn_adds_at_most_its_share_of_the_way_from_where_the_shift_was_learnt() {
+        let mut turn = ValveTurn::default();
+        turn.go_on(0.0, &[IDENTITY; 2]);
+        assert_eq!(turn.further([10.0, 0.0]), None);
+        for i in 0..2700 {
+            let way = about(i);
+            turn.learn(i as f64 * DT, DT, way, scaled(way, -3.0));
+        }
+        let far = turn.further([30.0, 0.0]).unwrap();
+        assert!((far[0].hypot(far[1]) - 21.0).abs() < 1e-3 && far[0] < -20.0, "{far:?}");
+        assert_eq!(turn.further([0.0; 2]), Some([0.0; 2]));
+    }
+
+    #[test]
+    fn the_turn_is_learnt_only_from_an_eye_servers_gaze_of_its_own_with_both_eyes_open() {
+        let maps = [IDENTITY; 2];
+        for (open, valve_ok, moving, learns) in [
+            ([true; 2], true, false, true),
+            ([true; 2], false, false, false),
+            ([true, false], true, false, false),
+            ([true; 2], true, true, false),
+        ] {
+            let mut gaze = PupilGaze::default();
+            for i in 0..900 {
+                let g = about(i);
+                gaze.step_pupils(i as f64 * DT, &maps, [Some(g); 2], [None; 2], open, turned_valve(g), valve_ok, moving);
+            }
+            assert_eq!(gaze.turn.learnt_at.is_some(), learns, "{open:?} {valve_ok} {moving}");
+        }
+    }
+
+    #[test]
+    fn the_turn_is_eased_in_and_out_as_an_eye_opens_and_shuts() {
+        let maps = [IDENTITY; 2];
+        let mut gaze = PupilGaze::default();
+        for i in 0..2700 {
+            let g = about(i);
+            gaze.step_pupils(i as f64 * DT, &maps, [Some(g); 2], [None; 2], [true; 2], turned_valve(g), true, false);
+        }
+        let valve = turned_valve([-14.0, 8.0]);
+        let steps: Vec<Step> = (2700..3000)
+            .map(|i| {
+                let open = [true, !(2800..2900).contains(&i)];
+                let step = gaze.step_pupils(i as f64 * DT, &maps, [None; 2], [None; 2], open, valve, true, false);
+                // (the hold ends at 2726 or 2727)
+                assert!((2725..2729).contains(&i) || gaze.turned().is_some() == (i > 2727 && open[1]), "{i}");
+                step
+            })
+            .collect();
+        // (shut: only shifted, several degrees elsewhere)
+        assert!((steps[190].gaze[0] - steps[90].gaze[0]).hypot(steps[190].gaze[1] - steps[90].gaze[1]) > 3.0);
+        assert!(largest_step(&steps[50..]) < 0.6, "{}", largest_step(&steps[50..]));
+    }
+
+    #[test]
+    fn the_eye_servers_own_pupils_stand_in_after_the_hold_eased_and_without_teaching() {
+        let maps = [IDENTITY; 2];
+        let mut gaze = PupilGaze::default();
+        let mut steps = Vec::new();
+        for i in 0..300 {
+            // The left pupil gone from 100 on, both from 200 on; the eye server's own 2 degrees off each
+            let own = [(i < 100).then_some([5.0, 1.0]), (i < 200).then_some([3.0, 1.0])];
+            let stand_in = [(i >= 100).then_some([7.0, 1.0]), (i >= 200).then_some([5.0, 1.0])];
+            steps.push(gaze.step_pupils(i as f64 * DT, &maps, own, stand_in, [true; 2], [-6.0, 0.0], true, false));
+            assert_eq!(gaze.stood_in(), [i >= 227; 2], "{i}");
+        }
+        // The last gaze held first, as without it; the eye server's gaze never in between
+        let names: Vec<InUse> = steps.iter().map(|step| step.in_use).collect();
+        assert!(names[..100].iter().chain(&names[227..]).all(|n| *n == InUse::Pupil));
+        assert!(names[100..200].iter().all(|n| *n == InUse::Right) && names[200..227].iter().all(|n| *n == InUse::Hold), "{names:?}");
+        assert!((steps[99].gaze[0] - 4.0).abs() < 1e-3 && (steps[226].gaze[0] - 4.0).abs() < 1e-3, "{:?}", steps[226]);
+        assert!((steps[299].gaze[0] - 6.0).abs() < 1e-3, "{:?}", steps[299]);
+        assert!(largest_step(&steps[50..]) < 0.1, "{}", largest_step(&steps[50..]));
+        // The differences are eyecam-rec's: left - right still 2, the eye server's still 10 off
+        assert!((gaze.diff.unwrap()[0] - 2.0).abs() < 1e-3 && (gaze.valve_minus.unwrap()[0] + 10.0).abs() < 1e-3, "{gaze:?}");
+        // One eye's alone: with the difference learnt, as one eye's own
+        let one = gaze.step_pupils(300.0 * DT, &maps, [None; 2], [None, Some([5.0, 1.0])], [true; 2], [-6.0, 0.0], true, false);
+        assert_eq!((one.in_use, gaze.stood_in()), (InUse::Right, [false, true]));
+        // An eye shut: nothing stands in, the last gaze held; and not at once when it opens again
+        let shut = gaze.step_pupils(301.0 * DT, &maps, [None; 2], [Some([9.0, 1.0]); 2], [true, false], [-6.0, 0.0], true, false);
+        assert_eq!((shut.in_use, gaze.stood_in()), (InUse::Hold, [false; 2]));
+        gaze.step_pupils(302.0 * DT, &maps, [None; 2], [Some([9.0, 1.0]); 2], [true; 2], [-6.0, 0.0], true, false);
+        assert_eq!(gaze.stood_in(), [false; 2]);
+        // eyecam-rec's own pupil goes first
+        gaze.step_pupils(303.0 * DT, &maps, [Some([5.0, 1.0]); 2], [Some([9.0, 1.0]); 2], [true; 2], [-6.0, 0.0], true, false);
+        assert_eq!(gaze.stood_in(), [false; 2]);
+    }
+
+    #[test]
+    fn a_blink_a_pair_that_comes_and_goes_or_two_far_apart_never_stand_in() {
+        let maps = [IDENTITY; 2];
+        // Both pupils gone from sample 90 on: for 0.25 s only, with a pair missing every tenth sample, and with the two
+        // eyes' places too far apart
+        let there = |_: usize| [Some([9.0, 1.0]); 2];
+        let cases: [(&str, usize, &dyn Fn(usize) -> [Option<[f32; 2]>; 2]); 3] = [
+            ("blink", 112, &there),
+            ("comes and goes", 400, &|i| if i % 10 == 0 { [None; 2] } else { there(i) }),
+            ("apart", 400, &|_| [Some([15.0, 1.0]), Some([-15.0, 1.0])]),
+        ];
+        for (name, back, stand_in) in cases {
+            let mut gaze = PupilGaze::default();
+            for i in 0..450 {
+                let gone = (90..back).contains(&i);
+                let own = [(!gone).then_some([3.0, 1.0]); 2];
+                let stands = if gone { stand_in(i) } else { [None; 2] };
+                let step = gaze.step_pupils(i as f64 * DT, &maps, own, stands, [true; 2], [3.0, 1.0], true, false);
+                assert_eq!(gaze.stood_in(), [false; 2], "{name} {i}");
+                assert!((step.gaze[0] - 3.0).abs() < 1e-3, "{name} {i}: {step:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_turn_goes_on_over_a_gap_but_not_with_other_maps_after_long_or_over_a_guest() {
+        let maps = [IDENTITY; 2];
+        let mut learnt = PupilGaze::default();
+        for i in 0..2700 {
+            let g = about(i);
+            learnt.step_pupils(i as f64 * DT, &maps, [Some(g); 2], [None; 2], [true; 2], turned_valve(g), true, false);
+        }
+        let end = 2700.0 * DT;
+        let first = |gap: f64, maps: &[EyeMap; 2], guest: bool| {
+            // (as main.rs does after a gap)
+            let mut gaze = learnt.clone();
+            gaze.reset();
+            if guest {
+                gaze.hold_turn(true);
+                gaze.hold_turn(false);
+            }
+            // The pupils seen for half a second at one place, then gone while looking at another
+            for i in 0..45 {
+                let g = [5.0, 2.0];
+                gaze.step_pupils(end + gap + i as f64 * DT, maps, [Some(g); 2], [None; 2], [true; 2], turned_valve(g), true, false);
+            }
+            let mut step = None;
+            for i in 45..120 {
+                let valve = turned_valve([-10.0, 8.0]);
+                step = Some(gaze.step_pupils(end + gap + i as f64 * DT, maps, [None; 2], [None; 2], [true; 2], valve, true, false));
+            }
+            (step.unwrap().gaze, gaze.turn.way_way[0][0])
+        };
+        let near = |gaze: [f32; 2]| (gaze[0] + 10.0).hypot(gaze[1] - 8.0);
+        let (gaze, before) = first(0.5, &maps, false);
+        assert!(near(gaze) < 1.5, "{gaze:?}");
+        // (a third of it kept: the pull weighs more)
+        let (gaze, after) = first(90.0, &maps, false);
+        assert!(near(gaze) < 3.0 && (after / before - 1.0 / 3.0).abs() < 0.01, "{gaze:?} {after} {before}");
+        // Forgotten: the eye server's gaze as shifted at the first place
+        let centred = [EyeMap { center: [1.0, 0.0], ..IDENTITY }; 2];
+        for (gaze, sum) in [first(TURN_KEEP_S + 1.0, &maps, false), first(0.5, &centred, false), first(0.5, &maps, true)] {
+            assert!(near(gaze) > 5.0 && sum < 1e-6, "{gaze:?} {sum}");
+        }
+    }
+
+    #[test]
+    fn a_guest_hold_neither_learns_nor_uses_the_turn() {
+        let maps = [IDENTITY; 2];
+        let mut gaze = PupilGaze::default();
+        gaze.hold_turn(true);
+        for i in 0..2700 {
+            let g = about(i);
+            gaze.step_pupils(i as f64 * DT, &maps, [Some(g); 2], [None; 2], [true; 2], turned_valve(g), true, false);
+        }
+        assert_eq!((gaze.turn.learnt_at, gaze.turn.way_way), (None, [[0.0; 2]; 2]));
+        for i in 2700..2800 {
+            gaze.step_pupils(i as f64 * DT, &maps, [None; 2], [None; 2], [true; 2], turned_valve(about(i)), true, false);
+            assert_eq!(gaze.turned(), None);
+        }
+        // (kept over a gap: it is told anew before every sample, and a gap doesn't end a test)
+        gaze.reset();
+        assert!(gaze.turn.held);
+    }
+
     #[test]
     fn the_eyeball_source_combines_its_eyes_as_the_pupils_are_combined() {
         // Each eye's own direction through its map (here 1 degree each, the right eye's centre 2 degrees right): both
         // eyes their mean, one eye plus their last difference, neither held and then the eye server's, every change
         // eased from where the gaze was
-        let identity = EyeMap { yaw: [0.0, 1.0, 0.0], pitch: [0.0, 0.0, 1.0], center: [0.0, 0.0], quad: [[0.0; 3]; 2], bounds: None };
+        let identity = EyeMap { input_center: [0.0; 2], yaw: [0.0, 1.0, 0.0], pitch: [0.0, 0.0, 1.0], center: [0.0, 0.0], quad: [[0.0; 3]; 2], bounds: None };
         let maps = [identity, EyeMap { center: [2.0, 0.0], ..identity }];
         let mut gaze = PupilGaze::default();
         let mut steps = Vec::new();
@@ -995,8 +1563,8 @@ mod tests {
         let mut gaze = PupilGaze::default();
         let far = [FIT_YAW_DEG + RANGE_MARGIN_DEG + 1.0, 0.0];
         assert_eq!(gaze.step_eyes(0.0, &maps, [Some(far), Some([2.0, 0.0])], [true; 2], [0.0; 2], false, [true; 2], [false; 2]).in_use, InUse::Right);
-        // A frozen eye is not used. Both frozen together near where they were (the upper-left on the headset): the eye
-        // server's at once (after the easing), never the frozen gaze, and no hold
+        // A frozen eye is not used. Both frozen together near where they were (the upper-left on the headset): the last
+        // gaze from the eyes held for FROZEN_HOLD_S, then the eye server's, never the frozen gaze
         // (200 samples both eyes trusted at 5 and 3: the difference 2, the eye server's difference -10; then `n`
         // samples with the eyes frozen at 25 / 23 and the eye server at -6)
         let frozen_run = |frozen: [bool; 2], n: usize| {
@@ -1014,11 +1582,13 @@ mod tests {
         let both = frozen_run([true; 2], 60);
         assert_eq!(both.in_use, InUse::Valve);
         assert!(!both.blending && (both.gaze[0] - 4.0).abs() < 0.05, "{both:?}");
-        // One frozen: the other eye with the difference while that is fresh (DIFF_FRESH_S), then the eye server's
+        // One frozen: the other eye with the difference learnt before, however old (not the eye server's)
         let one = frozen_run([false, true], 20);
         assert_eq!(one.in_use, InUse::Left);
         assert!((one.gaze[0] - 24.0).abs() < 0.05 || one.blending, "{one:?}");
-        assert_eq!(frozen_run([false, true], 90).in_use, InUse::Valve);
+        let later = frozen_run([false, true], 900);
+        assert_eq!(later.in_use, InUse::Left);
+        assert!(!later.blending && (later.gaze[0] - 24.0).abs() < 0.05, "{later:?}");
         // Released at once: the eyes again on the next sample (eased)
         let mut gaze = PupilGaze::default();
         for i in 0..100 {
@@ -1052,10 +1622,93 @@ mod tests {
     }
 
     #[test]
+    fn both_frozen_hold_the_last_gaze_at_most_frozen_hold_s_then_the_eye_server_from_it_fading_over_valve_anchor_s() {
+        // Both eyes trusted at 5 and 3 (the gaze 4; the eye server at -6, its difference -10), then both frozen at 25 /
+        // 23 while the eye server reads 0 (shifted: 10), and 2 (shifted: 12) from half a second after the change
+        let identity = EyeMap { input_center: [0.0; 2], yaw: [0.0, 1.0, 0.0], pitch: [0.0, 0.0, 1.0], center: [0.0, 0.0], quad: [[0.0; 3]; 2], bounds: None };
+        let maps = [identity, EyeMap { center: [2.0, 0.0], ..identity }];
+        let mut gaze = PupilGaze::default();
+        for i in 0..200 {
+            gaze.step_eyes(i as f64 * DT, &maps, [Some([5.0, 1.0]), Some([1.0, 1.0])], [true; 2], [-6.0, 0.0], false, [true; 2], [false; 2]);
+        }
+        let last_good = 199.0 * DT;
+        let mut since = None;
+        for i in 200..400 {
+            let time = i as f64 * DT;
+            let after = time - last_good;
+            let valve = [if after >= FROZEN_HOLD_S + 0.5 { 2.0 } else { 0.0 }, 0.0];
+            let step = gaze.step_eyes(time, &maps, [Some([25.0, 1.0]), Some([21.0, 1.0])], [true; 2], valve, false, [true; 2], [true; 2]);
+            if after <= FROZEN_HOLD_S {
+                // The last gaze from the eyes, held (not the frozen gaze)
+                assert_eq!(step.in_use, InUse::Hold, "{after}");
+                assert!((step.gaze[0] - 4.0).abs() < 1e-4 && (step.gaze[1] - 1.0).abs() < 1e-4, "{after}: {step:?}");
+                continue;
+            }
+            // Then the eye server's: from the gaze as last sent, its own moves followed, the offset (4 - 10) gone after
+            // VALVE_ANCHOR_S, and no jump at the change
+            assert_eq!(step.in_use, InUse::Valve, "{after}");
+            let since = *since.get_or_insert(time);
+            let left = (1.0 - (time - since) / VALVE_ANCHOR_S).max(0.0) as f32;
+            let expected = valve[0] + 10.0 - 6.0 * left;
+            assert!((step.gaze[0] - expected).abs() < 1e-3 && (step.gaze[1] - 1.0).abs() < 1e-3, "{after}: {step:?} {expected}");
+            if time - since >= VALVE_ANCHOR_S {
+                assert!(!step.blending && (step.gaze[0] - 12.0).abs() < 1e-4, "{after}: {step:?}");
+            }
+        }
+        assert!(since.is_some_and(|s| s - last_good <= FROZEN_HOLD_S + DT), "{since:?}");
+    }
+
+    #[test]
+    fn two_eyes_too_far_apart_or_both_missing_go_to_the_eye_server_without_the_anchor() {
+        // Both eyes trusted at 5 and 3 (the gaze 4; the eye server at -6, its difference -10); then the eye server reads
+        // 0 (shifted: 10) and the eyes either jump 30 degrees apart or are both gone: the eye server's shifted gaze once
+        // the hold (apart: APART_SAMPLES; missing: HOLD_S) and the easing are over, with no anchor
+        let identity = EyeMap { input_center: [0.0; 2], yaw: [0.0, 1.0, 0.0], pitch: [0.0, 0.0, 1.0], center: [0.0, 0.0], quad: [[0.0; 3]; 2], bounds: None };
+        let maps = [identity, EyeMap { center: [2.0, 0.0], ..identity }];
+        for (eyes, settled_after) in [([Some([25.0, 1.0]), Some([-5.0, 1.0])], BLEND_S + 0.05), ([None, None], HOLD_S + BLEND_S + 0.05)] {
+            let mut gaze = PupilGaze::default();
+            for i in 0..200 {
+                gaze.step_eyes(i as f64 * DT, &maps, [Some([5.0, 1.0]), Some([1.0, 1.0])], [true; 2], [-6.0, 0.0], false, [true; 2], [false; 2]);
+            }
+            for i in 200..300 {
+                let time = i as f64 * DT;
+                let step = gaze.step_eyes(time, &maps, eyes, [true; 2], [0.0, 0.0], false, [true; 2], [false; 2]);
+                assert!(gaze.valve_anchor.is_none(), "{eyes:?} {i}");
+                if time - 199.0 * DT >= settled_after {
+                    assert_eq!(step.in_use, InUse::Valve, "{eyes:?} {i}");
+                    assert!(!step.blending && (step.gaze[0] - 10.0).abs() < 1e-4, "{eyes:?} {i}: {step:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn while_an_eye_has_its_ellipse_neither_the_frozen_hold_nor_the_anchored_eye_server_comes_in() {
+        // The eye server swinging 20 degrees either way: both eyes in use, or one frozen and the other with the difference
+        // learnt before; neither held nor the eye server's, and no anchor kept
+        let identity = EyeMap { input_center: [0.0; 2], yaw: [0.0, 1.0, 0.0], pitch: [0.0, 0.0, 1.0], center: [0.0, 0.0], quad: [[0.0; 3]; 2], bounds: None };
+        let maps = [identity, EyeMap { center: [2.0, 0.0], ..identity }];
+        let swing = |i: usize| [if (i / 30) % 2 == 0 { 20.0 } else { -20.0 }, 0.0];
+        let mut gaze = PupilGaze::default();
+        for i in 0..200 {
+            let step = gaze.step_eyes(i as f64 * DT, &maps, [Some([5.0, 1.0]), Some([1.0, 1.0])], [true; 2], swing(i), false, [true; 2], [false; 2]);
+            assert!(i == 0 || step.in_use == InUse::Pupil, "{i}: {step:?}");
+            assert!(i < 30 || (step.gaze[0] - 4.0).abs() < 1e-4, "{i}: {step:?}");
+            assert!(gaze.valve_anchor.is_none());
+        }
+        for i in 200..400 {
+            let step = gaze.step_eyes(i as f64 * DT, &maps, [Some([25.0, 1.0]), Some([21.0, 1.0])], [true; 2], swing(i), false, [true; 2], [false, true]);
+            assert_eq!(step.in_use, InUse::Left, "{i}");
+            assert!(i < 230 || (step.gaze[0] - 24.0).abs() < 1e-4, "{i}: {step:?}");
+            assert!(gaze.valve_anchor.is_none());
+        }
+    }
+
+    #[test]
     fn the_eyeball_source_learns_the_eye_servers_difference_only_from_trusted_eyes_and_never_an_old_eye_difference() {
         // (as above: the left eye 5, the right 1 + its centre 2; both trusted for 200 samples: the difference 2, the
         // eye server's difference -6 - 4 = -10)
-        let identity = EyeMap { yaw: [0.0, 1.0, 0.0], pitch: [0.0, 0.0, 1.0], center: [0.0, 0.0], quad: [[0.0; 3]; 2], bounds: None };
+        let identity = EyeMap { input_center: [0.0; 2], yaw: [0.0, 1.0, 0.0], pitch: [0.0, 0.0, 1.0], center: [0.0, 0.0], quad: [[0.0; 3]; 2], bounds: None };
         let maps = [identity, EyeMap { center: [2.0, 0.0], ..identity }];
         let settled = || {
             let mut gaze = PupilGaze::default();
@@ -1067,14 +1720,15 @@ mod tests {
         // The eyes hop 20 degrees right; the right eye's filter goes by its pupil alone and stays where it was, the
         // left one too (both still in use, not yet frozen: refused frames do not count towards FROZEN_S) for 1 s while
         // the eye server follows the hop (14); then both count as frozen: the eye server's gaze less the difference
-        // learnt before (14 + 10 = 24), not one learnt from the stuck eyes (14 - 4 = 10)
+        // learnt before (14 + 10 = 24), not one learnt from the stuck eyes (14 - 4 = 10); read once the hold
+        // (FROZEN_HOLD_S) and the anchor's fade (VALVE_ANCHOR_S) are over
         for trusted in [[true, false], [false, true], [false; 2]] {
             let mut gaze = settled();
             for i in 200..290 {
                 gaze.step_eyes(i as f64 * DT, &maps, [Some([5.0, 1.0]), Some([1.0, 1.0])], [true; 2], [14.0, 0.0], false, trusted, [false; 2]);
             }
             let mut last = None;
-            for i in 290..350 {
+            for i in 290..350 + ((FROZEN_HOLD_S + VALVE_ANCHOR_S) / DT).ceil() as usize {
                 last = Some(gaze.step_eyes(i as f64 * DT, &maps, [Some([5.0, 1.0]), Some([1.0, 1.0])], [true; 2], [14.0, 0.0], false, trusted, [true; 2]));
             }
             let last = last.unwrap();
@@ -1093,9 +1747,9 @@ mod tests {
         let last = last.unwrap();
         assert_eq!(last.in_use, InUse::Valve);
         assert!(last.gaze[0] < 10.0, "{last:?}");
-        // A frozen eye that is missing anyway (outside the fit's range, not fresh): the other one only with a fresh
-        // difference (DIFF_FRESH_S) too. The right eye gone for 1 s (the left alone with the difference, as ever), then
-        // back frozen but outside the range: the eye server's, not the left with the 1 s old difference
+        // A frozen eye that is missing anyway (outside the fit's range, not fresh): the other one with the difference
+        // as well. The right eye gone for 1 s (the left alone with the difference, as ever), then back frozen but
+        // outside the range: still the left with the 1 s old difference
         let mut gaze = settled();
         for i in 200..290 {
             gaze.step_eyes(i as f64 * DT, &maps, [Some([5.0, 1.0]), None], [true; 2], [-6.0, 0.0], false, [true, false], [false; 2]);
@@ -1103,16 +1757,23 @@ mod tests {
         assert_eq!(gaze.step_eyes(290.0 * DT, &maps, [Some([5.0, 1.0]), None], [true; 2], [-6.0, 0.0], false, [true, false], [false; 2]).in_use, InUse::Left);
         let far = [FIT_YAW_DEG + RANGE_MARGIN_DEG + 1.0, 0.0];
         let missing = gaze.step_eyes(291.0 * DT, &maps, [Some([5.0, 1.0]), Some(far)], [true; 2], [-6.0, 0.0], false, [true, false], [false, true]);
-        assert_eq!(missing.in_use, InUse::Valve);
-        // ...while with a fresh difference the left eye goes on with it
+        assert_eq!(missing.in_use, InUse::Left);
+        // ...as with a fresh one
         let mut gaze = settled();
         let fresh = gaze.step_eyes(200.0 * DT, &maps, [Some([5.0, 1.0]), Some(far)], [true; 2], [-6.0, 0.0], false, [true, false], [false, true]);
         assert_eq!(fresh.in_use, InUse::Left);
-        // A reset forgets when the difference was learnt with the rest: one eye frozen right after it, the eye server's
+        // A reset forgets the difference with the rest: one eye frozen right after it, the other alone as it reads
         let mut gaze = settled();
         gaze.reset();
         let after = gaze.step_eyes(200.0 * DT, &maps, [Some([5.0, 1.0]), Some([1.0, 1.0])], [true; 2], [-6.0, 0.0], false, [true; 2], [false, true]);
-        assert_eq!(after.in_use, InUse::Valve);
+        assert_eq!(after.in_use, InUse::Left);
+        // Both frozen: the last gaze held (FROZEN_HOLD_S), then the eye server's
+        let mut gaze = settled();
+        let both = gaze.step_eyes(200.0 * DT, &maps, [Some([5.0, 1.0]), Some([1.0, 1.0])], [true; 2], [-6.0, 0.0], false, [true; 2], [true; 2]);
+        assert_eq!(both.in_use, InUse::Hold);
+        let later = 199.0 * DT + FROZEN_HOLD_S + DT;
+        let both = gaze.step_eyes(later, &maps, [Some([5.0, 1.0]), Some([1.0, 1.0])], [true; 2], [-6.0, 0.0], false, [true; 2], [true; 2]);
+        assert_eq!(both.in_use, InUse::Valve);
     }
 
     #[test]
@@ -1136,5 +1797,23 @@ mod tests {
         let shares = lines.last().unwrap();
         assert!(shares.starts_with("Gaze source over the last 60 s: pupil "), "{shares}");
         assert!(shares.contains("eye server 0.0%"), "{shares}");
+        assert!(shares.ends_with(" samples"), "{shares}");
+        // The next minute, with the left eye by the eye server's own pupil in every other sample: said, and only there
+        let mut minute = |log: &mut SourceLog, left: bool| {
+            let mut n = 0;
+            loop {
+                time += DT;
+                n += 1;
+                log.note_fallback([left && n % 2 == 0, false], (left && n % 4 == 0).then_some(n as f64 / 100.0));
+                if let Some(line) = log.note(time, Some(InUse::Pupil)).into_iter().find(|line| line.contains("over the last")) {
+                    return line;
+                }
+            }
+        };
+        let shares = minute(&mut log, true);
+        let end = " samples (by the eye server's own pupil: L 50.0%, R 0.0%) (eye server turned: 25.0%, last learnt up to 54 s before)";
+        assert!(shares.ends_with(end), "{shares}");
+        let shares = minute(&mut log, false);
+        assert!(shares.ends_with(" samples"), "{shares}");
     }
 }

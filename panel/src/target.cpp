@@ -34,9 +34,10 @@ void centeredText(const Pen& pen, double cx, double baseline, const std::string&
  * @param label as renderTarget
  * @param seconds as renderTarget
  * @param progress as renderTarget
+ * @param count as renderTarget
  */
 void drawTarget(cairo_surface_t* surface, const FontSet& fonts, gaze_fit::TargetStyle style, const std::string& label,
-                int seconds, double progress) {
+                int seconds, double progress, TargetCount count) {
     using gaze_fit::TargetStyle;
     const int size = kTargetImageSize;
     cairo_t* cr = cairo_create(surface);
@@ -75,8 +76,8 @@ void drawTarget(cairo_surface_t* surface, const FontSet& fonts, gaze_fit::Target
         pen.color(kText);
         cairo_arc(cr, c, c, size * 0.042, 0, 2 * M_PI);
         cairo_fill(cr);
-        // The seconds left, small and muted under the dot so they don't pull the eyes away
-        if (seconds > 0) centeredText(pen, c, c + size * 0.22, std::to_string(seconds), size * 0.12, size, kTextMuted);
+        // No seconds under the dot: a digit there pulled the eyes down while the gaze was measured (the ring shows the
+        // time left)
     } else {
         // The eyes-shut step: its words (one line, or two a little smaller), and while counting down to closing, a
         // large number
@@ -101,6 +102,12 @@ void drawTarget(cairo_surface_t* surface, const FontSet& fonts, gaze_fit::Target
         if (counting) centeredText(pen, c, c + size * 0.21, std::to_string(seconds), size * 0.18, size * 0.5, kAccent);
     }
 
+    // The step count: below the ring, in the dark disc's rim (the ring between it and the dot), small and muted
+    if (count.of > 0 && count.step > 0) {
+        const std::string text = std::to_string(count.step) + "/" + std::to_string(count.of);
+        centeredText(pen, c, c + size * 0.455, text, size * 0.075, size * 0.3, kTextMuted);
+    }
+
     cairo_surface_flush(surface);
     cairo_destroy(cr);
 }
@@ -108,9 +115,9 @@ void drawTarget(cairo_surface_t* surface, const FontSet& fonts, gaze_fit::Target
 }  // namespace
 
 void renderTarget(const FontSet& fonts, gaze_fit::TargetStyle style, const std::string& label, int seconds,
-                  double progress, std::vector<uint8_t>& rgba, const std::string& pngPath) {
+                  double progress, std::vector<uint8_t>& rgba, const std::string& pngPath, TargetCount count) {
     cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, kTargetImageSize, kTargetImageSize);
-    drawTarget(surface, fonts, style, label, seconds, progress);
+    drawTarget(surface, fonts, style, label, seconds, progress, count);
     surfaceToRgba(surface, rgba);
     if (!pngPath.empty()) cairo_surface_write_to_png(surface, pngPath.c_str());
     cairo_surface_destroy(surface);
@@ -121,15 +128,19 @@ TargetPainter::~TargetPainter() {
 }
 
 bool TargetPainter::paint(const FontSet& fonts, gaze_fit::TargetStyle style, const std::string& label, int seconds,
-                          double progress) {
+                          double progress, TargetCount count) {
     const long ring = std::lround(std::clamp(progress, 0.0, 1.0) * kRingSteps);
-    const std::string key = std::to_string(static_cast<int>(style)) + "|" + std::to_string(seconds) + "|" +
-                            std::to_string(ring) + "|" + label;
+    // The dot doesn't show the seconds, so they don't make it draw again
+    const int shown = style == gaze_fit::TargetStyle::Dot ? 0 : seconds;
+    if (count.of <= 0 || count.step <= 0) count = TargetCount();
+    const std::string key = std::to_string(static_cast<int>(style)) + "|" + std::to_string(shown) + "|" +
+                            std::to_string(ring) + "|" + std::to_string(count.step) + "/" +
+                            std::to_string(count.of) + "|" + label;
     if (key == key_) return false;
     if (surface_ == nullptr) {
         surface_ = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, kTargetImageSize, kTargetImageSize);
     }
-    drawTarget(surface_, fonts, style, label, seconds, static_cast<double>(ring) / kRingSteps);
+    drawTarget(surface_, fonts, style, label, shown, static_cast<double>(ring) / kRingSteps, count);
     surfaceToRgba(surface_, rgba_);
     key_ = key;
     return true;
@@ -243,6 +254,19 @@ void renderGazeDot(DotKind kind, std::vector<uint8_t>& rgba, const std::string& 
         cairo_fill(cr);
         cairo_set_source_rgb(cr, kDotOther.r, kDotOther.g, kDotOther.b);
         diamond(size * 0.36);
+        cairo_fill(cr);
+    } else if (kind == DotKind::ValveRaw) {
+        // A plus sign (its middle where the gaze points), dark edge first
+        const auto plus = [&](double r, double half) {
+            cairo_rectangle(cr, c - r, c - half, 2 * r, 2 * half);
+            cairo_rectangle(cr, c - half, c - r, 2 * half, 2 * r);
+        };
+        cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
+        cairo_set_source_rgb(cr, kBg.r, kBg.g, kBg.b);
+        plus(size * 0.48, size * 0.17);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, kDotValveRaw.r, kDotValveRaw.g, kDotValveRaw.b);
+        plus(size * 0.38, size * 0.08);
         cairo_fill(cr);
     } else {
         const Color fill = kind == DotKind::Left ? kDotLeft : (kind == DotKind::Right ? kDotRight : kDotBoth);

@@ -1,9 +1,12 @@
 // What the panel remembers of itself between starts (not a setting): which sub-tab of the Output, Gaze, Eyelids and
 // Advanced tabs was open last, whether the gaze scale's pairs are linked (their locks), the up gains the last whole
-// eye fits measured (the fit writes their mean, gaze_fit::meanUpGain), and whether "Get test versions" is on.
+// eye fits measured (the fit writes their mean, gaze_fit::meanUpGain), whether "Get test versions" is on, and the last
+// gaze error check's numbers for the Eye fit tab's "Gaze source" cards.
 // Kept in its own small file, $XDG_STATE_HOME/frameeyeosc/panel.json (~/.local/state/frameeyeosc/panel.json), next to
 // the records, so config.json isn't rewritten for it: frameeyeosc never sees it, and "Reset all" leaves it alone.
 #pragma once
+
+#include "json.h"
 
 #include <string>
 #include <vector>
@@ -239,5 +242,23 @@ std::vector<std::string> readIntrosSeen(const std::string& path, bool& known);
  * @return true if written
  */
 bool writeIntrosSeen(const std::string& path, const std::vector<std::string>& ids, std::string& error);
+
+/**
+ * The last gaze error check's numbers for the Eye fit tab's "Gaze source" cards ("gaze_sources_measured":
+ * gaze_measure::sourceErrorsJson's object).
+ * @param path the file
+ * @return the object (null the first time, or when the file is missing or broken; gaze_measure::sourceErrorsFromJson
+ *         reads either as never measured)
+ */
+JsonValue readGazeSources(const std::string& path);
+
+/**
+ * Remember the last gaze error check's numbers (the file's other members are kept).
+ * @param path the file (its folder is made if missing)
+ * @param value gaze_measure::sourceErrorsJson's object
+ * @param error why it failed
+ * @return true if written
+ */
+bool writeGazeSources(const std::string& path, const JsonValue& value, std::string& error);
 
 }  // namespace ui_state

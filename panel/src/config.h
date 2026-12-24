@@ -137,12 +137,16 @@ constexpr const char* kGazeDebugDotsDistanceM = "gaze_debug_dots_distance_m";
 constexpr const char* kGazeDebugRings = "gaze_debug_rings";
 /** With the dots and a pupil map: one more dot for the gaze source not in use (frameeyeosc computes it). */
 constexpr const char* kGazeDebugDotsCompare = "gaze_debug_dots_compare";
+/** The panel's own: with the debug gaze dots, one more dot for Valve's gaze as the eye server gives it, before the eye
+ *  fit, the gaze guard, smoothing and the gaze scale (from the sample's own datagram; off by default; frameeyeosc
+ *  ignores it). */
+constexpr const char* kGazeDebugDotsValveRaw = "gaze_debug_dots_valve_raw";
 /** The headset's slip taken out of the pupil gaze (frameeyeosc's pupil_slip.rs; a test, edited by hand only). */
 constexpr const char* kPupilSlipCorrection = "pupil_slip_correction";
 /** Valve's gaze guarded by the pupils (frameeyeosc's gaze_guard.rs; a test, edited by hand only). */
 constexpr const char* kGazeGuard = "gaze_guard";
-/** What gaze_source "eyeball"'s maps take: "filter" (the default) or "pupil" (a test, edited by hand only). Listed so
- *  that "Reset all" puts it back. */
+/** What gaze_source "eyeball"'s maps take: "filter" (the default) or "pupil" (a test, edited by hand only; gaze_source
+ *  "pupil" runs that way whatever this says). Listed so that "Reset all" puts it back. */
 constexpr const char* kEyeballInput = "eyeball_input";
 /** The eye cameras' lower lid sent as CheekSquint (a test, edited by hand only; listed so "Reset all" turns it off). */
 constexpr const char* kCameraCheek = "camera_cheek";
@@ -173,9 +177,10 @@ constexpr const char* kLidFitOpenLeft = "lid_fit_open_left";
 constexpr const char* kLidFitOpenRight = "lid_fit_open_right";
 constexpr const char* kLidFitDownLeft = "lid_fit_down_left";
 constexpr const char* kLidFitDownRight = "lid_fit_down_right";
-/** Where frameeyeosc's gaze comes from: kGazeSources ("valve", or "eyeball": a test, frameeyeosc's eyeball filter with
- *  a map it fits itself at the next whole eye fit; "Gaze source" on the Eye fit tab). "pupil" (each eye's pupil position
- *  with the pupil map below) is no longer offered: frameeyeosc runs it as "eyeball" (eyeballGazeInConfig). */
+/** Where frameeyeosc's gaze comes from: kGazeSources ("valve"; "eyeball", a test: frameeyeosc's eyeball filter with a
+ *  map it fits itself at the next whole eye fit; "pupil", a test: each eye's pupil position from the eye cameras with a
+ *  map of its own, run on the eyeball engine with the pupil as its input; the Eye fit tab's "Gaze source" rows). A
+ *  whole fit with either camera source makes both their maps (eyeballGazeInConfig). */
 constexpr const char* kGazeSource = "gaze_source";
 /** Each eye's pupil map (frameeyeosc's src/pupil.rs): yaw = pupil_yaw + pupil_yaw_u * u + pupil_yaw_v * v in degrees,
  *  pitch likewise, from the eye's pupil pair (u, v) as the eye server gives it. The whole eye fit writes them
@@ -214,14 +219,14 @@ constexpr const char* kOutputLivelink = "livelink";  ///< Live Link Face packets
 constexpr const char* kOutputModule = "frameeyeosc";  ///< FEO1 packets for VRCFaceTracking's FrameEyeOSC module
 /** eye_tracking_active values: how EyeTrackingActive is sent in VRChat mode and to osc extra outputs */
 constexpr const char* kActiveTypes[3] = {"bool", "float", "off"};
-/** auto_recenter values, in the order the Eye fit tab's "When put on" row shows them: nothing, or one dot (the
+/** auto_recenter values, as the Eye fit tab's re-center switch writes them (off, on): nothing, or one dot (the
  *  default) */
 constexpr const char* kAutoRecenterModes[2] = {"off", "center"};
 /** lid_widen values, in the order the Eyelids tab shows them: never, less, normal (the default), more */
 constexpr const char* kLidWidenModes[4] = {"off", "low", "normal", "high"};
-/** gaze_source values: the eye server's gaze (the default), the pupil map's (no longer offered; run as "eyeball"), or
- *  the eyeball filter's (its map is frameeyeosc's own, not in config.json). The Eye fit tab's "Gaze source" row shows
- *  the first and the last */
+/** gaze_source values: the eye server's gaze (the default), the pupil position's from the eye cameras, or the eyeball
+ *  filter's (the two camera sources' maps are frameeyeosc's own, not in config.json). The Eye fit tab's "Gaze source"
+ *  rows show all three, in the order Valve, eyeball, pupil position until measured (then by the error) */
 constexpr const char* kGazeSources[3] = {"valve", "pupil", "eyeball"};
 /** Default ports of the output types (used while "port" is null). */
 constexpr int kPortVrchat = 9000;

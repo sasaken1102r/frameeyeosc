@@ -785,6 +785,13 @@ Actions Session::tick(double now, const Dashboard& dashboard, const EyeStatus& s
                                    ? std::clamp((settle - (now - phaseAt_)) / settle, 0.0, 1.0)
                                    : std::clamp(left / capture, 0.0, 1.0);
         }
+        // Which step this is, all the while it is shown (the same through its capture and its tries; the eyes-shut
+        // step's too); drawn below the ring (TargetCount)
+        const int count = pointCount(mode_, corners_);
+        if (count > 1) {
+            actions.countStep = index_ + 1;
+            actions.countOf = count;
+        }
         // Glide from the previous target to this one at the start of a step (smoothstep easing)
         const Target& from = target(previousPoint_);
         const Target& to = target(point());

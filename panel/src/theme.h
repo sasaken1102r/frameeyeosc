@@ -59,6 +59,8 @@ constexpr Color kDotLeft = hexColor(0x6ee2ff);
 constexpr Color kDotRight = hexColor(0xd9701c);
 /** The extra debug dot (gaze_debug_dots_compare: the gaze source not in use): violet, and a diamond, not a circle */
 constexpr Color kDotOther = hexColor(0xc58cff);
+/** The Valve raw dot (gaze_debug_dots_valve_raw: Valve's gaze before frameeyeosc's fit): lime, and a plus sign */
+constexpr Color kDotValveRaw = hexColor(0xb4e34a);
 /** The gaze error check's picture: Valve's offsets in the compare dot's violet (kDotOther), the pupils' in amber */
 constexpr Color kMeasurePupil = hexColor(0xf0b429);
 constexpr Color kSuccess = hexColor(0x3fb950);    ///< sending

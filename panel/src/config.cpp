@@ -184,6 +184,7 @@ const std::vector<SettingSpec>& settingSpecs() {
         {key::kGazeDebugDotsDistanceM, SettingType::Number, 1.0, "", 0.3, 2.0, 0.1, 1},
         {key::kGazeDebugRings, SettingType::Bool, 1, "", 0, 1, 1, 0},
         {key::kGazeDebugDotsCompare, SettingType::Bool, 0, "", 0, 1, 1, 0},
+        {key::kGazeDebugDotsValveRaw, SettingType::Bool, 0, "", 0, 1, 1, 0},
         {key::kPupilSlipCorrection, SettingType::Bool, 0, "", 0, 1, 1, 0},
         {key::kGazeGuard, SettingType::Bool, 0, "", 0, 1, 1, 0},
         {key::kEyeballInput, SettingType::String, 0, "filter", 0, 0, 0, 0},

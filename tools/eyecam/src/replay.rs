@@ -85,6 +85,8 @@ pub struct Session {
     pub cues: Vec<(String, f64, f64)>,
     /// After `resample`: per eye, which stored frame each frame is (None: all of them, in order).
     map: [Option<Vec<usize>>; 2],
+    /// Development only: the grey levels' factor on reading (`set_gain`; 1 = as stored).
+    gain: f64,
 }
 
 /// Valve samples: time, per-eye gaze pitch (degrees) and openness.
@@ -179,7 +181,7 @@ impl Session {
             }
             Err(_) => Vec::new(),
         };
-        Ok(Self { dir: dir.to_path_buf(), swapped, files, upside_down, t_cam, valve, cues, map: [None, None] })
+        Ok(Self { dir: dir.to_path_buf(), swapped, files, upside_down, t_cam, valve, cues, map: [None, None], gain: 1.0 })
     }
 
     /// Number of frames of an anatomical eye (0 = L, 1 = R).
@@ -224,6 +226,59 @@ impl Session {
         }
     }
 
+    /// Development only (`--hold START,LOOP,SECONDS`): from START s into the session (from its first frame) the frames
+    /// of the next LOOP s play over and over for SECONDS, then the session goes on, every later time (the frames',
+    /// Valve's samples', the cues') SECONDS later. On a step with the eyes shut it makes a shut span that long.
+    pub fn hold(&mut self, start: f64, looped: f64, secs: f64) {
+        let t0 = self.t_cam.iter().filter_map(|t| t.iter().copied().find(|v| v.is_finite())).fold(f64::INFINITY, f64::min);
+        let (a, b) = (t0 + start, t0 + start + looped);
+        for e in 0..2 {
+            let stored = self.frames(e).min(self.t_cam[e].len());
+            let src = |k: usize| self.map[e].as_ref().map_or(k, |m| m[k]);
+            let (mut map, mut times) = (Vec::new(), Vec::new());
+            let inside: Vec<usize> = (0..stored).filter(|&k| self.t_cam[e][k] >= a && self.t_cam[e][k] < b).collect();
+            for k in 0..stored {
+                let t = self.t_cam[e][k];
+                if t < a || inside.is_empty() {
+                    map.push(src(k));
+                    times.push(t);
+                    continue;
+                }
+                if k == inside[0] {
+                    // (the looped frames, each at its own spacing, until SECONDS are filled)
+                    let mut at = a;
+                    'fill: loop {
+                        for &j in &inside {
+                            let next = if j + 1 < stored { self.t_cam[e][j + 1] - self.t_cam[e][j] } else { 1.0 / 90.0 };
+                            if at >= a + secs {
+                                break 'fill;
+                            }
+                            map.push(src(j));
+                            times.push(at);
+                            at += next.clamp(1e-3, 0.1);
+                        }
+                    }
+                }
+                map.push(src(k));
+                times.push(t + secs);
+            }
+            self.map[e] = Some(map);
+            self.t_cam[e] = times;
+        }
+        for t in self.valve.t.iter_mut().filter(|t| **t >= a) {
+            *t += secs;
+        }
+        for c in self.cues.iter_mut().filter(|c| c.1 >= a) {
+            c.1 += secs;
+        }
+    }
+
+    /// Development only (`--gain G`): every frame read with its grey levels times G (as a darker picture: feat's tests'
+    /// `dimmed`, the 26 recordings made darker at 0.7 x and 0.5 x).
+    pub fn set_gain(&mut self, g: f64) {
+        self.gain = g;
+    }
+
     /// Whether an anatomical eye's file holds the camera that stores its picture upside down (read flips it).
     pub fn upside_down(&self, eye: usize) -> bool {
         self.upside_down[eye]
@@ -237,6 +292,11 @@ impl Session {
             for y in 0..H / 2 {
                 let (a, b) = out.split_at_mut((H - 1 - y) * W);
                 a[y * W..(y + 1) * W].swap_with_slice(&mut b[..W]);
+            }
+        }
+        if self.gain != 1.0 {
+            for v in out.iter_mut() {
+                *v = (*v as f64 * self.gain).round().clamp(0.0, 255.0) as u8;
             }
         }
         Ok(())
@@ -494,6 +554,43 @@ pub fn write_live(s: &Session, out: &Path, opts: &LiveOpts) -> Result<f64, Strin
             engines[e].seed(&w[e]);
         }
     }
+    // (development only: EYECAM_PREFIX="L.raw,R.raw,SECONDS" runs each engine on those frames (W x H each, as the
+    // engine sees them, cycled) at 90 a second for SECONDS before the session, without a new wear between: an empty
+    // HMD's frames, then the put-on with no stop of the frames, as on the headset 2026-12-15 (live::LENS_RELEARN_S))
+    if let Ok(v) = std::env::var("EYECAM_PREFIX") {
+        const USE: &str = "EYECAM_PREFIX needs L.raw,R.raw[,SECONDS]";
+        let parts: Vec<&str> = v.split(',').collect();
+        if parts.len() < 2 {
+            return Err(USE.into());
+        }
+        let secs: f64 = match parts.get(2) {
+            Some(x) => x.parse().ok().filter(|s: &f64| s.is_finite() && *s > 0.0).ok_or(USE)?,
+            None => 60.0,
+        };
+        let t_start = (0..2).filter_map(|e| s.t_cam[e].first().copied()).fold(f64::INFINITY, f64::min);
+        for e in 0..2 {
+            let raw = std::fs::read(parts[e]).map_err(|err| format!("{}: {err}", parts[e]))?;
+            let frames = raw.len() / FRAME;
+            if frames == 0 {
+                return Err(format!("{}: shorter than one frame ({FRAME} bytes)", parts[e]));
+            }
+            let n_pre = (secs * 90.0) as usize;
+            let (mut found, mut closed) = (0usize, 0usize);
+            for k in 0..n_pre {
+                let i = k % frames;
+                let t = t_start - secs - 1.0 + k as f64 / 90.0;
+                let o = engines[e].process_open(&raw[i * FRAME..(i + 1) * FRAME], f64::NAN, f64::NAN, t, &params[e]);
+                found += o.f.ok_pupil as usize;
+                closed += o.closed as usize;
+            }
+            eprintln!(
+                "prefix {}: {n_pre} frames of {}, the pupil in {found}, read closed {closed}; lens edge learnt again in {} stretch(es)",
+                ["L", "R"][e],
+                parts[e],
+                engines[e].lens_relearns().0
+            );
+        }
+    }
     let block_end = opts.block_steps.and_then(|n| s.cues.get(n.checked_sub(1)?)).map(|(_, t0, sec)| t0 + sec);
     let mut block: [Vec<Sample>; 2] = [Vec::new(), Vec::new()];
     let mut all: [Vec<Sample>; 2] = [Vec::new(), Vec::new()];
@@ -711,6 +808,22 @@ pub fn write_live(s: &Session, out: &Path, opts: &LiveOpts) -> Result<f64, Strin
         }
     }
     w.flush().map_err(|e| e.to_string())?;
+    eprintln!(
+        "lens edge learnt again for want of the pupil: L {} / R {} stretch(es), L {} / R {} time(s) in all, the open eye's references started over L {} / R {} time(s), search window from x {:.0} / {:.0} at the end",
+        engines[0].lens_relearns().0,
+        engines[1].lens_relearns().0,
+        engines[0].lens_restarts().0,
+        engines[1].lens_restarts().0,
+        engines[0].lens_restarts().1,
+        engines[1].lens_restarts().1,
+        engines[0].lens_relearns().1,
+        engines[1].lens_relearns().1
+    );
+    let why = |e: usize| {
+        let n = engines[e].refused_for();
+        format!("small {} / large {} / pale {} / part {}", n[0], n[1], n[2], n[3])
+    };
+    eprintln!("pupils refused by the open eye's references, by what for: L {}, R {}", why(0), why(1));
     if let Some(mut d) = drift {
         d.finish(f64::NAN);
         let st = d.status(false);

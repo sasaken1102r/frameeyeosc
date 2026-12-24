@@ -48,6 +48,7 @@ struct UiText {
     const char* eyeRateRefused;  ///< ...the eye data still low after that (the offer shows again)
     const char* lidsTitle;          ///< eyelids heading
     const char* legendRaw;          ///< raw value (legend)
+    const char* legendBeforeSmoothing;  ///< the gaze pads' ring: the gaze source's own before smoothing (legend)
     const char* legendSent;         ///< sent value (legend)
     const char* left;               ///< "L"
     const char* right;              ///< "R"
@@ -238,14 +239,8 @@ struct UiText {
     const char* hintDespike;
 
     // Eye fit tab
-    const char* rowFit;
-    const char* hintFit;
-    const char* hintFitEyeball;      ///< ...with the eyeball source (the four corners too: longer)
-    const char* fitStart;            ///< the one big button before any fit
-    const char* fitAgain;            ///< the same button once fitted
-    const char* fitCenterOnly;       ///< small button: re-center the gaze only (the middle dot)
+    const char* rowFit;              ///< the fit box's title
     const char* fitStop;
-    const char* fitIntro;            ///< before any fit (fitHowTo follows it)
     const char* fitNeedsRunning;
     const char* fitLocked;
     const char* fitCamerasCalibrating;  ///< the fit buttons grey while the eye cameras calibrate
@@ -254,40 +249,79 @@ struct UiText {
     const char* fitHowToCenter;      ///< (re-centering)
     const char* fitDone;             ///< right after a full fit
     const char* fitDoneCenter;       ///< right after re-centering
-    const char* fitDoneAtFormat;     ///< ...with the last whole fit's date and time ("Fitted (%s)", "11/15 10:38")
     const char* fitCardBoth;         ///< the card's one muted line under it: gaze and both eyelids fitted...
+    // "Measure IPD" (ipd_screen.h): its button beside "Fit again", its page on the Eye fit tab, the line under its dot
+    const char* ipdMeasure;          ///< the button
+    const char* ipdTitle;            ///< the page's title
+    const char* ipdLookDot;          ///< measuring: the line under the dot, and the page's big line
+    const char* ipdMeasuringHow;     ///< ...under it on the page
+    const char* ipdStillLookDot;     ///< past the usual time, still measuring: the line under the dot
+    const char* ipdStillMeasuring;   ///< ...the page's line under the big one
+    const char* ipdAdviseFormat;     ///< the result under the dot: set it to (%s the target, %s the setting now)
+    const char* ipdFineFormat;       ///< ...the setting is right (%s the setting now)
+    const char* ipdTargetFormat;     ///< the result's big line on the page (%s the target)
+    const char* ipdAverageFormat;    ///< ...what it rests on, from two results on (%s how many)
+    const char* ipdBefore;           ///< ...nothing measured this time: the one result from before
+    const char* ipdBeforeAverageFormat;  ///< ...the average of the results from before (%s how many)
+    const char* ipdFailedBefore;     ///< ...it couldn't measure this time: the one result from before
+    const char* ipdFailedBeforeAverageFormat;  ///< ...the average of the results from before (%s how many)
+    const char* ipdSettingFormat;    ///< ...the setting now under it (%s)
+    const char* ipdSettingOk;        ///< ...after it, when it is right
+    const char* ipdTurnHow;          ///< ...how to change it
+    const char* ipdNote;             ///< ...how sure it is
+    const char* ipdFailed;           ///< couldn't measure: the page's big line
+    const char* ipdFailedCaption;    ///< ...the line under the dot
+    const char* ipdFailNoGeometry;   ///< ...why: no factory eye-camera calibration
+    const char* ipdFailNoCameras;    ///< ...no frames from the eye cameras
+    const char* ipdFailTooFew;       ///< ...too few frames with a pupil
+    const char* ipdFailUnsteady;     ///< ...never steady
+    const char* ipdFailImplausible;  ///< ...the pupils where no eye sits
+    const char* ipdFailDialEnd;      ///< ...the dial near an end
+    const char* ipdFailFarOff;       ///< ...the dial further from the eyes than it measures right
+    const char* ipdFailMiddleFirst;  ///< ...the dial narrower than the middle, not measured at the middle first
+    const char* ipdFailOutOfRange;   ///< ...an estimate the dial can't be set to
+    const char* ipdFailOddValue;     ///< ...an estimate no IPD is likely to be
+    const char* ipdDialMiddleFormat; ///< ...with the dial near an end: set it to the middle (%s mm) first
+    const char* ipdFailedDialCaption;  ///< ...the line under the dot then
+    const char* ipdAgain;            ///< "Measure again"
+    const char* ipdClose;            ///< "Close"
     const char* fitCardGazeOnly;     ///< ...the gaze only (the eyelids learned)...
     const char* fitCardGazeLeftLid;  ///< ...the gaze and one eye's eyelid...
     const char* fitCardGazeRightLid;
     const char* fitCardLidsOnly;     ///< ...the eyelids only (no gaze fit)...
     const char* fitCardLeftLidOnly;  ///< ...one eye's eyelid only
     const char* fitCardRightLidOnly;
-    const char* fitEyeballKeptFormat;     ///< ...or, with the eyeball source, the last whole fit kept its old map (%s why;
-                                          ///< a line break before "fit again": the card starts a line there)
-    const char* fitEyeballNotMadeFormat;  ///< ...or made none (%s why)
+    const char* fitEyeballKeptFormat;     ///< ...or, with a camera source, the last whole fit kept its old map (%s the
+                                          ///< source, fitMapSource; %s why; a line break before "fit again": the card
+                                          ///< starts a line there)
+    const char* fitEyeballNotMadeFormat;  ///< ...or made none (%s the source, %s why)
+    const char* fitMapSource[2];          ///< the source those say: the eyeball's, the pupil position's
     const char* fitEyeballMisses;         ///< why: an eye's map missed the dots (%s the eye)...
-    const char* fitEyeballNotSettled;     ///< ...an eye's filter hadn't settled (%s the eye)...
+    const char* fitEyeballNotSettled;     ///< ...an eye's filter hadn't settled (%s the eye; said as our camera model's, not
+                                          ///< the wearer's eyes)...
+    const char* fitEyeballNoPupil;        ///< ...the eye camera saw no pupil in an eye at a dot (%s the eye)...
     const char* fitEyeballOther;          ///< ...anything else
     const char* fitEyeballEyes[3];        ///< the eye: left, right, both
-    const char* fitEyeballPartialFormat;  ///< ...or a new map for one eye, the other's kept (%s the eye, %s why)
+    const char* fitSlipShort[3];          ///< ...or, with the pupil position, an eye's glint pair seen too little at the
+                                          ///< last whole fit (left, right, both): the slip correction is off, re-seating
+                                          ///< and a whole fit again may help (pupilSlipShortLine)
+    const char* fitEyeballPartialFormat;  ///< ...or a new map for one eye, the other's kept (%s the eye, %s the source,
+                                          ///< %s why)
     const char* fitEyeballWhyMisses;      ///< why, said of that eye: its map missed the dots...
-    const char* fitEyeballWhyNotSettled;  ///< ...its filter hadn't settled
-    const char* fitNotYet;           ///< the folded result line before any fit
+    const char* fitEyeballWhyNotSettled;  ///< ...its filter hadn't settled...
+    const char* fitEyeballWhyNoPupil;     ///< ...or the eye camera saw no pupil in it
     const char* fitGazeCenterFormat; ///< "Gaze center: L-R %s, U-D %s"
     const char* fitStandInLeft;      ///< after a full fit: Valve read the left eye stuck at 0 and the eye camera saw it
                                      ///< open, so its gaze counted and its lid fit was kept (gaze_fit::Notes::standIn)
     const char* fitStandInRight;
     const char* fitStandInCenterLeft;   ///< the same after re-centering (no lid fit there)
     const char* fitStandInCenterRight;
-    const char* fitInfoTitle;        ///< the box under "Fine-tune" while it is folded: why fit...
-    const char* fitInfoWhy;          ///< ...it works without, fitting makes gaze and eyelids exact; each wear one dot
-    const char* fitHelpButton;       ///< the button under it: what each button does (opens the help page)
     const char* fitHelpTitle;        ///< the help page: its title...
     const char* fitHelpBack;         ///< ...its back button...
-    const char* fitHelpNames[7];     ///< ...and per entry (fit, re-center, clear center, reset, when put on, gaze
-                                     ///< source, fine-tune): its name...
-    const char* fitHelpTexts[7];     ///< ...what it does...
-    const char* fitHelpUses[7];      ///< ...and when to use it
+    const char* fitHelpNames[8];     ///< ...and per entry (fit, measure IPD, re-center, clear center, reset, when put
+                                     ///< on, gaze source, fine-tune): its name...
+    const char* fitHelpTexts[8];     ///< ...what it does...
+    const char* fitHelpUses[8];      ///< ...and when to use it
     const char* fitFailed;
     const char* failCancelled;       ///< "Stop" pressed
     const char* fitUnchanged;        ///< under a stop (Cancelled, Left, DashboardOpened): "Nothing was changed"
@@ -328,12 +362,6 @@ struct UiText {
     const char* targetOpen;
     const char* fitReset;
     const char* fitDetails;          ///< the fold with the values by hand
-    const char* fitSoundsOn;         ///< the sound switch, on ("Sounds: on")
-    const char* fitSoundsOff;
-    const char* rowAutoRecenter;     ///< the row for what runs when the headset is put on...
-    const char* hintAutoRecenter;
-    const char* autoRecenterOff;     ///< ...and its choices: nothing...
-    const char* autoRecenterCenter;  ///< ...or re-centering (the middle dot)
     const char* rowOffset;
     const char* hintOffset;
     const char* rowGain;
@@ -347,11 +375,55 @@ struct UiText {
     const char* rowDownHold;         ///< holding the sideways gaze when looking far down
     const char* hintDownHold;
     const char* rowGazeSource;       ///< where the gaze comes from (gaze_source; a test)...
-    const char* hintGazeSource;      ///< ...its hint, under the row title (the eyeball needs a whole fit first)...
-    const char* gazeSourceStandard;  ///< ...and its choices: Valve's gaze (the eye server's)...
-    const char* gazeSourceEyeball;   ///< ...or the eyeball filter (frameeyeosc fits its own map at the next whole fit)
-    const char* gazeSourceWaitFit;   ///< under the row: "Eyeball" chosen, Valve's gaze sent until the next whole fit...
+    const char* gazeSourceStandard;  ///< ...Valve's gaze (the eye server's) in its rows and detail panel
+    const char* gazeSourceWaitFitFormat;  ///< under the row: a camera source chosen (%s: its card name), Valve's gaze
+                                          ///< sent until the next whole fit...
     const char* gazeSourceNoCamera;  ///< ...or for want of the eye cameras (calibration or eyecam-rec)
+    const char* gazeCardEyeball;     ///< the "Gaze source" cards' names (Valve's is gazeSourceStandard): the eyeball...
+    const char* gazeCardPupil;       ///< ...the pupil position
+    const char* gazeBadgeUsual;      ///< the badge on Valve's card...
+    const char* gazeBadgeTest;       ///< ...on the two camera sources' (a test)...
+    const char* gazeBadgeRecommended;  ///< ...and on the one recommended (gaze_measure::recommendedSource)
+    const char* gazeCardBeforeFit;   ///< beside a row's greyed number: measured before the last whole fit or Reset
+    const char* gazeCardPros[3][2];  ///< the detail panel: each source's two good points (Valve, eyeball, pupil
+                                     ///< position)...
+    const char* gazeCardCons[3][2];  ///< ...and its two weak points
+    const char* gazeCardNeedNone;    ///< ...its line above its button: no eye fit needed (Valve)...
+    const char* gazeCardNeedFit;     ///< ...or a whole eye fit needed (the camera sources)
+    const char* gazeNotMeasured;     ///< "Gaze source"'s header line before any check: what measuring tells...
+    const char* gazeMeasureStale;    ///< ...or, the numbers measured before the last whole fit or Reset: measure again...
+    const char* gazeMeasureStopped;  ///< before it, when the last check stopped partway (the rows keep the result
+                                     ///< before, with its date)...
+    const char* gazeMeasureFailed;   ///< ...or it couldn't measure
+    // The Eye fit tab (one box for the fit at the top, then "Gaze source" as a bar per source with a detail panel)
+    const char* fitStatusNotYet;     ///< the fit box's status: nothing fitted yet...
+    const char* fitStatusFitted;     ///< ...fitted (when unknown)...
+    const char* fitStatusFittedFormat;  ///< ...fitted, with when the last whole fit was (%s: "12/13 21:10")...
+    const char* fitStatusUnusable;   ///< ...or the buttons can't be pressed (the reason under the row)
+    const char* fitWholeFormat;      ///< its main button: the whole fit (%s: its seconds, 32 or 20)...
+    const char* fitWholeAgainFormat; ///< ...once something is fitted
+    const char* fitCenterShort;      ///< ...and the re-center (the middle dot)
+    const char* gazeHeaderMeasuredFormat;  ///< after "Gaze source": when the numbers were measured (%s: "12/13 21:12")
+    const char* gazeMeasureAgainLong;  ///< its button at the right, once measured (how long it takes)...
+    const char* gazeMeasureFirstShort; ///< ...or before any check
+    const char* gazeGuide;           ///< under the bars: what the degrees mean (once measured)...
+    const char* gazeIntro;           ///< ...or, before any check, why one might try the camera sources (hedged)
+    const char* gazeGainFormat;      ///< above the guide when a test source is recommended: switching to it (%s its
+                                     ///< name) takes the error from Valve's to its own (%s "4.6° → 2.1°")...
+    const char* gazeGainInUseFormat; ///< ...or, that source already in use, what it gives now
+    const char* gazeSourceWhat[3];   ///< the detail panel, under its state: what each source is (Valve, eyeball,
+                                     ///< pupil position)
+    const char* gazeDevFormat;       ///< the developer's own error with a source (%s "1.6°"; gaze_measure::
+                                     ///< kDeveloperErrors, the sources with one), hedged: in a row the wearer hasn't
+                                     ///< measured, and always in the detail panel
+    const char* gazeDetailInUse;     ///< the detail panel: the source shown is the one in use...
+    const char* gazeDetailOtherFormat;  ///< ...or another is (%s: its name)
+    const char* gazeUseFormat;       ///< its button: switch to it (%s: its name)...
+    const char* gazeUseFitFormat;    ///< ...one whose map comes with the next whole fit...
+    const char* gazeUsing;           ///< ...or it is in use already (greyed)
+    const char* rewearSwitch;        ///< the footer's switch: re-center when the headset is put on (auto_recenter)
+    const char* fitMenuSoundsOn;     ///< the "..." menu's sound switch, on...
+    const char* fitMenuSoundsOff;    ///< ...and off
     const char* fitGazeEyeballUnused;  ///< "Fine-tune"'s gaze page with the eyeball source: its gaze center and range
                                        ///< are not used (the eyeball has its own map from the eye fit)
     const char* rowEyeLog;           ///< the eye log row (Advanced tab)
@@ -472,9 +544,8 @@ struct UiText {
     const char* recordFileCalib;
     const char* recordCode;         ///< before the diagnostic code
     const char* recordMissing;      ///< the record's folder is gone
-    const char* recordSavedFit;     ///< the bar on a failed fit
-    const char* recordSavedCalib;   ///< ...and on a failed calibration
-    const char* recordShow;         ///< its button
+    const char* recordSavedCalib;   ///< the bar on a failed calibration
+    const char* recordShow;         ///< its button, and a failed fit's
     const char* recordStopped;      ///< the reason of a run stopped partway
     const char* recordPanelClosed;  ///< ...of one still running when the panel closed
     const char* recordCalibSilent;  ///< ...of a calibration eyecam-rec stopped answering during
@@ -1109,14 +1180,13 @@ struct UiText {
     const char* rowGazeRings;        ///< the rings switch under the dots ("Ring: before the scale")
     const char* hintGazeRings;
     const char* gazeRingsNote;       ///< right of its switch: when the rings show
-    const char* rowGazeCompare;      ///< the other gaze source's dot (gaze_debug_dots_compare), under the rings
-    const char* hintGazeCompare;
-    const char* gazeCompareNeedsMap; ///< why its switch is grey: no pupil map yet (a whole eye fit makes it)
-    const char* hintGazeCompareEyeball;    ///< its hint with gaze_source "eyeball" (the other dot is Valve's)
-    const char* gazeCompareNeedsEyeball;   ///< ...why its switch is grey then: the eyeball isn't sent yet
-    const char* gazeCompareSent;     ///< its legend: the dot of the gaze being sent...
-    const char* gazeCompareValve;    ///< ...and the extra dot: Valve's gaze (gaze_source "pupil")...
-    const char* gazeComparePupil;    ///< ...or the pupils' (gaze_source "valve")
+    const char* rowGazeExtra;        ///< "Extra dots" under the rings: Valve's raw gaze and the other gaze source's
+    const char* hintGazeExtra;       ///< ...its hint after the sent dot's colour, while the other chip isn't grey
+    const char* gazeExtraValveRaw;   ///< the Valve raw dot's chip (gaze_debug_dots_valve_raw): before the eye fit
+    const char* gazeExtraValveFitted;  ///< the other source's chip with gaze_source "eyeball": Valve's, after the fit
+    const char* gazeExtraPupil;      ///< ...and with "valve": the pupils' (gaze_debug_dots_compare)
+    const char* gazeCompareNeedsMap; ///< the hint while that chip is grey: no pupil map yet (a whole eye fit makes it)
+    const char* gazeCompareNeedsEyeball;   ///< ...with "eyeball": the eyeball isn't sent yet
     const char* rowMeasure;          ///< the gaze error check (gaze_measure.h), on Debug tools
     const char* hintMeasure;
     const char* measureStart;        ///< its button
@@ -1166,6 +1236,8 @@ struct UiText {
     const char* measureBriefEyeball;
     const char* measureBriefGuarded;  ///< the guarded gaze (frameeyeosc's gaze_guard), only while it was there
     const char* measureBriefAnd;
+    const char* measureSourcesFormat;  ///< the result's line with the three sources on the same dots (each "2.1°" or
+                                       ///< "—"): Valve, the eyeball, the pupil position (the "Gaze source" cards')
     const char* kindMeasure;
     const char* measureOrderForward;  ///< the check's result: which way it went through the places
     const char* measureOrderReverse;         ///< the record's kind
@@ -1214,6 +1286,94 @@ struct UiText {
     const char* reseatStoppedFormat; ///< (%s re-seats done, %s re-seats)
     const char* reseatTimedOutFormat;  ///< the eyes didn't come back after a re-seat (%s: seconds waited)
     const char* kindReseat;          ///< the record's kind
+    const char* guestSettle;          ///< its first step's line: worn, looking ahead
+    const char* guestRest;            ///< a break between blocks
+    const char* guestLidsHow;         ///< the break before the eyelid block: narrowing vs half-closing
+    const char* guestSquint;          ///< narrow the eyes on the dot (the lower lids up, as in bright light)
+    const char* guestHalf;            ///< half-close them (the upper lids down, relaxed, as if sleepy)
+    const char* guestReopen;          ///< open them again
+    const char* guestBlink;           ///< blink three times
+    const char* guestRow;             ///< the guest eye test's row on Debug tools and its sheet's title (guest_test.h)
+    const char* guestStart;               ///< ...its button beside Eye recording's "Start recording"
+    const char* guestRowCountFormat;  ///< ...with sessions kept (%d sessions, %s their size)
+    const char* guestSessions;        ///< ...and the list
+    const char* guestAbout;           ///< under the sheet's title
+    const char* guestReseatToggle;    ///< ...the re-seat round
+    const char* guestPlanFormat;      ///< ...what happens (%s minutes)
+    const char* guestHoldNote;        ///< ...what the hand-over does
+    const char* guestIpdHint;         ///< ...measuring the guest's IPD first ("Measure IPD" on the Eye fit tab)
+    const char* guestSpaceFormat;     ///< ...the free space (%s free, %s the eye video at most)
+    const char* guestNoSpaceFormat;   ///< ...not enough (%s needed)
+    const char* guestNeedsData;       ///< ...frameeyeosc not running or no eye data
+    const char* guestNoVideo;         ///< ...the eye cameras not idle
+    const char* guestHandOver;        ///< ...its main button
+    const char* guestConsentLead;     ///< the consent (the guest reads it)
+    const char* guestWhatTitle;       ///< ...what
+    const char* guestWhat;
+    const char* guestWhereTitle;      ///< ...where
+    const char* guestWhere;
+    const char* guestUseTitle;        ///< ...how it is used
+    const char* guestUse;
+    const char* guestStopTitle;       ///< ...stopping it
+    const char* guestStopText;
+    const char* guestMinorTitle;      ///< ...minors
+    const char* guestMinor;
+    const char* guestAgree;           ///< ...agree
+    const char* guestDecline;         ///< ...decline
+    const char* guestWaitHold;        ///< ...while frameeyeosc hasn't said it holds the owner's learning
+    const char* guestNoHold;          ///< ...frameeyeosc can't hold it (an older one)
+    const char* guestStepFormat;      ///< the run: the step (%s of %s)
+    const char* guestRunHow;          ///< ...how it goes
+    const char* guestDoneTitle;       ///< the result: ran to its end
+    const char* guestStoppedTitle;    ///< ...stopped
+    const char* guestFailedTitle;     ///< ...failed
+    const char* guestNoData;          ///< ...why: no samples
+    const char* guestHandBack;        ///< ...hand the headset back
+    const char* guestSeenTitle;       ///< ...how often the cameras found each pupil
+    const char* guestLookOpen;        ///< ...the rows
+    const char* guestLookSquint;
+    const char* guestLookHalf;
+    const char* guestLookBlink;
+    const char* guestLeft;            ///< ...the columns
+    const char* guestRight;
+    const char* guestValveOpen;       ///< ...Valve read both eyes open enough
+    const char* guestErrorTitle;      ///< ...off the dots in the held-out rounds
+    const char* guestOwnerMaps;       ///< ...after the camera source's name
+    const char* guestOwnerSameFormat; ///< ...the owner's files the same (%s files)
+    const char* guestOwnerChangedFormat; ///< ...changed (%s their names)
+    const char* guestHoldMissing;     ///< ...frameeyeosc never held the learning
+    const char* guestFolderFormat;    ///< ...where (%s)
+    const char* guestVideoMoved;      ///< ...the eye video
+    const char* guestVideoPending;
+    const char* guestVideoNoneFormat;
+    const char* guestErrorFormat;     ///< ...a file couldn't be written
+    const char* guestListTitle;       ///< the list
+    const char* guestListEmpty;
+    const char* guestListNote;        ///< ...under it
+    const char* guestResultDone;      ///< ...a session's result
+    const char* guestResultStopped;
+    const char* guestResultFailed;
+    const char* guestResultRunning;   ///< ...a session the panel didn't finish
+    const char* guestNoVideoShort;    ///< ...without its video
+    const char* guestDelete;          ///< ...its delete button
+    const char* guestDeleteConfirmFormat; ///< ...asked first (%s the label)
+    const char* guestDeleteYes;
+    const char* guestDeleteNo;
+    const char* guestDeletedFormat;   ///< ...done (%s the label)
+    const char* guestDeleteFailedFormat; ///< ...failed (%s why)
+    const char* guestVideoLeftShort;  ///< ...a session whose eye video is still in eyecam-rec's folder
+    const char* guestRelearnHint;     ///< the result: the owner may relearn the eye cameras once wearing it again
+    const char* guestHeldLine;        ///< the left column while the guest test holds the owner's learning
+    const char* guestHeldRefusedRunning; ///< ...a press refused meanwhile (guest_test::allowedWhileHeld)
+    const char* guestReleaseTitle;    ///< ...after it, until the headset has been off for 5 s: a card's title
+    const char* guestReleaseWait;     ///< ...what is held until when
+    const char* guestReleaseAsk;      ///< ...its press: the owner wears it
+    const char* guestHeldRefused;     ///< ...a press refused then
+    const char* guestReleaseConfirmTitle;  ///< ...confirming: owner only
+    const char* guestReleaseCancel;   ///< ...not after all
+    const char* guestReleaseConfirm;  ///< ...end the hold
+    const char* guestReleasing;       ///< ...confirmed, frameeyeosc not there yet
+    const char* guestChangedShort;    ///< the list: the owner's files changed (at the end or once the hold was over)
     const char* rowUpdateCheck;
     const char* hintUpdateCheck;
     const char* updateUpToDateFormat;   ///< "Up to date (%s)"

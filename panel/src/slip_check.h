@@ -219,8 +219,8 @@ public:
      * Start (a test already going starts over).
      * @param now the panel's monotonic seconds
      * @param unixNow wall clock
-     * @param eyeball gaze_source is "eyeball" (or "pupil", which runs as it): the eyeball filter's gaze is scored in
-     *        the pupils' place (Result::eyeball)
+     * @param eyeball gaze_source is "eyeball": the camera gaze scored in the pupils' place is the eyeball filter's
+     *        (Result::eyeball); with "pupil" it is the pupil position's, called as the pupils' is
      */
     void start(double now, double unixNow, bool eyeball = false);
 

@@ -16,6 +16,8 @@
 #include "gaze_measure.h"
 #include "slip_check.h"
 #include "reseat_check.h"
+#include "guest_test.h"
+#include "ipd_screen.h"
 #include "i18n.h"
 #include "recorder.h"
 #include "report.h"
@@ -57,9 +59,20 @@ struct PanelModel {
     Language language = Language::Ja;
     frame_updater::UpdateStatus update;  ///< new-release check and install (see frame-updater)
     gaze_fit::View fit;          ///< the eye fit session (Eye fit tab)
-    gaze_measure::View measure;  ///< the gaze error check (Advanced > Debug tools)
+    ipd_screen::View ipd;        ///< "Measure IPD" (its page in place of the Eye fit tab's while it is open)
+    gaze_measure::View measure;  ///< the gaze error check (Advanced > Debug tools, and the Eye fit tab's "Gaze source")
+    gaze_measure::SourceErrors gazeSources;  ///< the last finished check's numbers for the "Gaze source" cards (kept
+                                             ///< in panel.json: ui_state::readGazeSources)
     slip_check::View slip;       ///< the headset slip test (under it)
     reseat_check::View reseat;   ///< the headset re-seat test (beside it)
+    guest_test::Sheet guest;     ///< the guest eye test (under them, developer only; its sheet on the Advanced tab)
+    bool guestHeldHere = false;  ///< ...the panel holds the owner's learning for it (frameeyeosc's status says so too,
+                                 ///< and after the panel let go, until the headset was off): the left column says so
+    bool guestRefusedShown = false;  ///< ...a press it refused, said there for a few seconds
+    bool guestMarker = false;    ///< ...frameeyeosc's marker that the hold waits for the headset to come off (held even
+                                 ///< while its status is stale: frameeyeosc down)
+    bool guestReleaseAsk = false;   ///< ...the owner's "the owner wears it" pressed: asking to confirm
+    bool guestReleasing = false;    ///< ...confirmed: waiting for frameeyeosc to end the hold
     bool fitRetry = false;       ///< ...stopped by the dashboard opening while re-centering by itself, which tries
                                  ///< again once the dashboard is closed (auto_recenter::Watcher::fitEnded)
     recorder::View recording;    ///< the eye log (Advanced tab, and a mark in the left column while it records)
@@ -76,6 +89,8 @@ struct PanelModel {
     std::string moduleLinkError; ///< why the Output tab's module link didn't open the browser ("" = none; its own
                                  ///< line under the link, never the eye cameras' setup's eyecam.spawnError)
     eye_rate::View eyeRate;      ///< SteamVR's eye camera speed (the left column's "Set 90", "Having trouble"'s row)
+    bool cameraMaps[2] = {false, false};  ///< the camera sources' map files are there (eyeballMapFiles: [0] the
+                                          ///< eyeball's, [1] the pupil position's; readCameraMaps)
 };
 
 /**
@@ -162,20 +177,47 @@ extern const char* const kPupilCenterKeys[2][2];
 FitInConfig fitInConfig(const SettingsView& view);
 
 /**
- * Whether config.json holds a pupil map for both eyes (the "Gaze source" row's "Pupil position" can be chosen).
+ * Whether config.json holds a pupil map for both eyes (the eye server's pupil pair's map, which the whole fit writes
+ * whatever gaze_source says: with "valve" the compare dot and the checks' pupils use it).
  * @param view the settings
  * @return true if both eyes' six values are set
  */
 bool pupilMapInConfig(const SettingsView& view);
 
 /**
- * Whether the gaze comes from the eyeball filter: gaze_source "eyeball", or "pupil", which frameeyeosc runs as
- * "eyeball" now (the panel no longer offers it). The "Gaze source" row shows either as "Eyeball", and the checks
- * (gaze error, slip, re-seat) call their camera gaze the eyeball's.
+ * Whether the gaze comes from the eye cameras: gaze_source "eyeball", or "pupil" (frameeyeosc runs it on the eyeball
+ * engine with the pupil as its input: status.json's "eyeball" says how either does, and a whole fit with either makes
+ * both their maps, with the four corners).
  * @param view the settings
  * @return true for "eyeball" or "pupil"
  */
 bool eyeballGazeInConfig(const SettingsView& view);
+
+/**
+ * Whether a whole fit shows the four corners: frameeyeosc fits its two camera maps (eyeball and pupil position) on
+ * nine dots at every whole fit while the eye cameras run, whatever gaze_source is, so with a camera source chosen, or
+ * with eyecam-rec's live values reaching frameeyeosc (status.json "camera"."present"). Nothing the panel writes uses
+ * the corners.
+ * @param view the settings
+ * @param status frameeyeosc's status
+ * @return true to show them
+ */
+bool fitCorners(const SettingsView& view, const EyeStatus& status);
+
+/**
+ * The Eye fit tab's "Gaze source" card chosen: gaze_source as written ("eyeball", "pupil"; "valve" or anything else
+ * reads as Valve, frameeyeosc's default).
+ * @param view the settings
+ * @return the source
+ */
+gaze_measure::GazeSource chosenGazeSource(const SettingsView& view);
+
+/**
+ * gaze_source's value for a card, as kGazeSources' index (PanelAction::SetGazeSource's arg).
+ * @param source the card's source
+ * @return 0 for Valve, 2 for the eyeball, 1 for the pupil position
+ */
+int gazeSourceArg(gaze_measure::GazeSource source);
 
 /** What the eyeball source does now, as frameeyeosc says (status.json "eyeball"). */
 enum class EyeballNow {
@@ -329,7 +371,7 @@ std::vector<std::string> fitResetKeys();
  * are hidden (EyePanel::devTools), gaze_debug_dots_compare off too. "Other gaze too" only shows with the eyeball then,
  * and left on with Valve, frameeyeosc would go on working out the pupil position's gaze for a dot nobody can turn off.
  * @param root config.json's object
- * @param source the source chosen ("valve" or "eyeball")
+ * @param source the source chosen ("valve", "eyeball" or "pupil")
  * @param devTools the developer's checks are shown (then the switch stays as it is)
  */
 void applyGazeSource(JsonValue& root, const std::string& source, bool devTools);
@@ -342,6 +384,24 @@ void applyGazeSource(JsonValue& root, const std::string& source, bool devTools);
  * @return the two files' paths (empty when configPath has no folder)
  */
 std::vector<std::string> eyeballMapFiles(const std::string& configPath);
+
+/**
+ * Looks whether the camera sources' map files are there (PanelModel::cameraMaps), next to configPath. Only looks:
+ * frameeyeosc writes them at a whole fit.
+ * @param model the model (its configPath; cameraMaps set)
+ */
+void readCameraMaps(PanelModel& model);
+
+/**
+ * Whether choosing a source on the Eye fit tab's "Gaze source" sends its gaze at once: Valve always; a camera source
+ * once its map is there (cameraMaps) and, when it is the one chosen, frameeyeosc doesn't say it waits for one (status
+ * "eyeball" "no_map"). Otherwise its button says the whole fit comes next.
+ * @param model the model
+ * @param view the settings shown
+ * @param source the source
+ * @return true when its map is ready
+ */
+bool gazeSourceMapReady(const PanelModel& model, const SettingsView& view, gaze_measure::GazeSource source);
 
 /**
  * What a re-center ("Re-center only", and the automatic one when the headset is put on) writes, and so what "Clear

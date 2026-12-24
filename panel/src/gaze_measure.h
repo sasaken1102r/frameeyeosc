@@ -12,8 +12,11 @@
 // pupils, not easing from another source), its main number while a map is there so the two compare like with like,
 // and on every counted sample. With frameeyeosc's gaze guard on (gaze_guard), Valve's gaze is its own, without the
 // guard, and the guarded gaze (what gaze_guard sends) comes with each sample in a datagram of its own just before it
-// ("FEOG"); it is scored on the same samples as Valve's, as a third source. Nothing here talks to OpenVR or cairo
-// (measure-test).
+// ("FEOG"); it is scored on the same samples as Valve's, as a third source. Each sample also comes with the two
+// eye-camera sources' own gazes (gaze_source "eyeball" and "pupil", "FEOS": the one not in use worked out a second
+// time, as above), scored by the same rules as the pupils' (both eyes, not easing), so the Eye fit tab's "Gaze source"
+// cards can show each source's error on the same dots and recommend one (recommendedSource). Nothing here talks to
+// OpenVR or cairo (measure-test).
 #pragma once
 
 #include "i18n.h"
@@ -49,6 +52,16 @@ constexpr size_t kSampleSize = 40;
  * sends none.
  */
 constexpr size_t kGuardSize = 48;
+/**
+ * The two eye-camera sources' gazes for the next sample (version 1; frameeyeosc's src/dots.rs "FEOS"), sent just before
+ * that sample's own datagram (after its FEOR and FEOG), little-endian: b"FEOS", 1, flags (bit 0 the eyeball source has
+ * its maps and the cameras' calibration, so its gaze is its own; bit 1 the same for the pupil source; bit 2 the
+ * eyeball's gaze is still easing from the source before; bit 3 the same for the pupil's), the eyeball's state and the
+ * pupil's (as the sample's pupils' state, PupilState), the sample time (f64, the same as its sample's), the eyeball's x
+ * and y, the pupil's x and y (f32; 1.0 = 45°, before smoothing and the user's gaze scale; 0 without its maps). A panel
+ * from before ignores it (another magic and size); a frameeyeosc from before sends none.
+ */
+constexpr size_t kSourcesSize = 32;
 /** How many places the dot goes to. */
 constexpr int kPositionCount = 15;
 /** The countdown at the centre before the first place. */
@@ -149,6 +162,25 @@ struct Raw {
     RawEye eye[2];                       ///< left, right
 };
 
+/** The eye-camera sources in FEOS, in its order (the index into SourceGazes::source, Sample::own, PositionScore::own
+ *  and Result::own). */
+enum class CameraSource { Eyeball = 0, Pupil = 1 };
+constexpr int kCameraSourceCount = 2;
+
+/** One eye-camera source's gaze with a sample (FEOS). */
+struct SourceGaze {
+    bool present = false;     ///< it has its maps (and the cameras' calibration): the gaze is its own
+    bool easing = false;      ///< still easing from the source before (not scored)
+    PupilState state = PupilState::None;
+    float gaze[2] = {0, 0};   ///< x, y; 1.0 = 45°; meaningful while present
+};
+
+/** Both eye-camera sources' gazes for a sample (kSourcesSize). */
+struct SourceGazes {
+    double time = 0.0;        ///< the sample's time
+    SourceGaze source[kCameraSourceCount];
+};
+
 /** One sample from frameeyeosc. */
 struct Sample {
     double time = 0.0;          ///< the eye server's sample time
@@ -166,6 +198,8 @@ struct Sample {
     float guard[2] = {0, 0};    ///< the guarded gaze, x, y; 1.0 = 45°
     float guardOffset[4] = {0, 0, 0, 0};  ///< the offset added: the left eye's x, y, the right eye's x, y
     Raw raw;                    ///< what the pupil gaze is worked out from (the FEOR before it, if one came)
+    bool ownCame = false;       ///< the eye-camera sources' own gazes came with it (the FEOS before it)
+    SourceGaze own[kCameraSourceCount];  ///< ...the eyeball's and the pupil's (CameraSource)
 };
 
 /** The gaze guard's values for a sample (kGuardSize). */
@@ -210,6 +244,30 @@ std::vector<uint8_t> encodeGuard(const Guard& guard);
  * @return true if they were put on it
  */
 bool attachGuard(const Guard& guard, Sample& sample);
+
+/**
+ * Read the eye-camera sources' gazes (FEOS).
+ * @param data the bytes
+ * @param size how many
+ * @param out the gazes
+ * @return false if they are not that (of version 1), or a present source's gaze isn't finite
+ */
+bool decodeSources(const uint8_t* data, size_t size, SourceGazes& out);
+
+/**
+ * Write the eye-camera sources' gazes (for tests).
+ * @param gazes the gazes (a source not present is written as zeros)
+ * @return the bytes
+ */
+std::vector<uint8_t> encodeSources(const SourceGazes& gazes);
+
+/**
+ * Put the eye-camera sources' gazes on their sample: only when the times are the same (they came just before it).
+ * @param gazes the gazes
+ * @param sample the sample
+ * @return true if they were put on it
+ */
+bool attachSources(const SourceGazes& gazes, Sample& sample);
 
 /**
  * Write a sample (for tests).
@@ -327,6 +385,8 @@ struct PositionScore {
     SourceScore valveSame;            ///< Valve on the samples the pupils were scored on
     SourceScore pupil;
     SourceScore guarded;              ///< the guarded gaze (gaze_guard) on every counted sample that has it
+    SourceScore own[kCameraSourceCount];  ///< each eye-camera source's own gaze (FEOS, CameraSource) on the counted
+                                          ///< samples where it had both eyes and wasn't easing
     int window = 0;                   ///< samples in its window (from kSettleSec on)
     int states[kStateCount] = {};     ///< ...by the pupils' state
 };
@@ -352,6 +412,9 @@ struct Result {
     Overall pupil;
     bool guardSeen = false;           ///< samples came with the gaze guard's values (gaze_guard on)
     Overall guarded;
+    bool ownSeen = false;             ///< samples came with the eye-camera sources' gazes (FEOS)
+    bool ownPresent[kCameraSourceCount] = {};  ///< ...a sample said that source had its maps
+    Overall own[kCameraSourceCount];  ///< each eye-camera source (CameraSource)
     int window = 0;                   ///< samples in the windows
     int states[kStateCount] = {};
     Missing missing;                  ///< samples without their FEOR / FEOG (measure.json "missing_datagrams")
@@ -371,6 +434,87 @@ bool valveSameMain(const Result& result);
  * @return Valve's main number (valveSameMain)
  */
 const Overall& valveMain(const Result& result);
+
+/** The three gaze sources the Eye fit tab's "Gaze source" cards show, in their order: Valve's gaze, the eyeball's, the
+ *  pupil position's (gaze_source "valve", "eyeball", "pupil"). */
+enum class GazeSource { Valve = 0, Eyeball = 1, Pupil = 2 };
+constexpr int kGazeSourceCount = 3;
+
+/**
+ * @param source a source
+ * @return its gaze_source value and its name in panel.json and measure.json: "valve", "eyeball" or "pupil"
+ */
+const char* sourceName(GazeSource source);
+
+/** One source's error in a check, as its card shows it. */
+struct SourceError {
+    bool measured = false;  ///< it counted at one place at least (an eye-camera source: and had its maps)
+    double error = NAN;     ///< its Overall::error (degrees): the median of the places' median errors
+    int positions = 0;      ///< the places it counted at
+    int shared = 0;         ///< ...of them, the places Valve counted at too (on every counted sample)
+};
+
+/** A check's errors for the three sources (the cards' numbers; kept in panel.json between starts). */
+struct SourceErrors {
+    double unixTime = 0.0;  ///< when the check ended (Unix seconds; 0 = never measured)
+    bool stale = false;     ///< a whole eye fit or a Reset changed the maps since (shown greyed, nothing recommended)
+    int valvePlaces = 0;    ///< the places Valve counted at (on every counted sample: Result::valve)
+    SourceError source[kGazeSourceCount];  ///< GazeSource's order
+};
+
+/** An eye-camera source is recommended over Valve only if its error is at least this much lower (degrees)... */
+constexpr double kRecommendMarginDeg = 0.5;
+/** ...and it counted at least at this share of the places Valve counted at. */
+constexpr double kRecommendShare = 0.8;
+
+/** One source's error on the developer's own eyes, for the cards: what a first-time wearer can expect before
+ *  measuring (one person's eyes; it differs from person to person). */
+struct DeveloperError {
+    bool known;    ///< there is a number to show (none: nothing said on that source's card)
+    double error;  ///< degrees (SourceErrors' number: the median of the places' median errors)
+};
+/**
+ * The developer's errors, in GazeSource's order: each the median over the developer's five gaze error checks with the
+ * current methods (December 2026: after the pupil position's glint-slip correction and the eyeball map; each check
+ * right after a whole eye fit), taken from those checks' measure.json "sources". Valve 3.16-8.51° (13-15 places), the
+ * pupil position 1.16-3.04° (13-14 places). None for the eyeball: it counted at only 4-10 of the 15 places in those
+ * checks (below kRecommendShare of Valve's), so its number isn't comparable with the others.
+ */
+constexpr DeveloperError kDeveloperErrors[kGazeSourceCount] = {{true, 5.19}, {false, 0.0}, {true, 1.55}};
+
+/**
+ * A finished check's errors for the cards: Valve's main number (valveMain, as the check's result shows it), and each
+ * eye-camera source's own (Result::own; not measured without its maps or with no place counted).
+ * @param result the check's scores
+ * @param unixTime when it ended
+ * @return the errors
+ */
+SourceErrors sourceErrors(const Result& result, double unixTime);
+
+/**
+ * The source to recommend: of those measured, the one with the lowest error, where an eye-camera source (a test) only
+ * counts if it beats Valve by kRecommendMarginDeg or more and counted at kRecommendShare or more of Valve's places
+ * (SourceErrors::valvePlaces). None while Valve wasn't measured (nothing to go by), nor once the numbers are stale.
+ * @param errors the last check's errors
+ * @return the GazeSource's index, or -1 for none
+ */
+int recommendedSource(const SourceErrors& errors);
+
+/**
+ * The errors as panel.json keeps them (also measure.json's "sources"): {"time" (whole Unix seconds), "valve_places",
+ * and per source {"error_deg" (null if not measured), "positions", "shared"}}; "stale": true once they are.
+ * @param errors the errors
+ * @return the object
+ */
+JsonValue sourceErrorsJson(const SourceErrors& errors);
+
+/**
+ * Read them back (anything missing or out of range reads as not measured; a missing or broken "time" as never
+ * measured).
+ * @param value the object
+ * @return the errors
+ */
+SourceErrors sourceErrorsFromJson(const JsonValue& value);
 
 /**
  * Score the samples.
@@ -403,7 +547,9 @@ struct Tick {
     double pitchDeg = 0.0;
     int seconds = 0;          ///< the countdown on the dot (0 = none)
     double progress = 0.0;    ///< the ring: how much of this place's time is left
-    bool hopped = false;      ///< the dot just moved to a new place (or appeared): a cue
+    int countStep = 0;        ///< the step count below the dot's ring ("7/15"; 0 = none in the countdown)
+    int countOf = 0;          ///< ...of this many places
+    bool hopped = false;     ///< the dot just moved to a new place (or appeared): a cue
     bool ended = false;       ///< the run just ended (done, stopped or failed)
 };
 
@@ -415,8 +561,8 @@ public:
      * @param now the panel's monotonic seconds
      * @param unixNow wall clock
      * @param order which way through the places
-     * @param eyeball gaze_source is "eyeball" (or "pupil", which runs as it): frameeyeosc scores the eyeball filter's
-     *        gaze in the pupils' place (Result::eyeball)
+     * @param eyeball gaze_source is "eyeball": the sample's camera gaze (FEOM's) is the eyeball filter's
+     *        (Result::eyeball); with "pupil" it is the pupil position's, called as the pupils' is
      */
     void start(double now, double unixNow, Order order = Order::Forward, bool eyeball = false);
 
@@ -476,7 +622,9 @@ private:
 
 /**
  * measure.json: the run's times (wall clock in ms, as summary.json's), the plan, per place its dot, when it was shown
- * (seconds from the start) and each source's medians and counts and the states' counts, and the overall numbers.
+ * (seconds from the start) and each source's medians and counts and the states' counts, and the overall numbers; with
+ * the eye-camera sources' gazes (FEOS) theirs too ("eyeball_source", "pupil_source"), and always "sources": the three
+ * cards' numbers (sourceErrorsJson) with the one recommended (recommendedSource; null for none).
  * @param view the run
  * @param shownAt when each place was shown (monotonic)
  * @param startedAt when the run started (monotonic)
@@ -588,10 +736,12 @@ public:
 private:
     int fd_ = -1;
     std::string path_;
-    // The FEOG and FEOR before a sample come in either order; each is kept for the next sample (attached only when
+    // The FEOG, FEOR and FEOS before a sample come in any order; each is kept for the next sample (attached only when
     // its time is the same) and dropped once a sample has come
     Guard pending_;               ///< the gaze guard's values read last, for the sample after them
     bool hasPending_ = false;
+    SourceGazes sources_;         ///< the eye-camera sources' gazes read last (FEOS), for the sample after them
+    bool sourcesWaiting_ = false;
     bool rawWaiting_ = false;   ///< a sample's raw values came: they go with the next sample of the same time
     double rawTime_ = 0.0;
     Raw raw_;

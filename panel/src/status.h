@@ -25,7 +25,7 @@ struct EyeballMapStatus {
     double at = 0.0;          ///< when (Unix seconds)
     std::string result;       ///< "fitted", "partial" (one eye's new, the other's kept), "kept" (the old map
                               ///< stays) or "not_made" (there is none)
-    std::string reason;       ///< why not: "misses", "not_settled" or "other"; "" when fitted
+    std::string reason;       ///< why not: "misses", "no_pupil", "not_settled" or "other"; "" when fitted
     std::string eye;          ///< the eye that is about: "left", "right", "both"; "" when not one eye's
     double misses[2] = {NAN, NAN};  ///< how far each eye's map missed its dots (degrees), where measured
 };
@@ -116,6 +116,13 @@ struct EyeStatus {
     Pair lidsVrcft {};       ///< the same in VRCFT's scale (0.75 = relaxed)
     Pair sentGaze {};        ///< gaze sent, x / y
     Pair rawGazeEye[2] {};   ///< each eye's own gaze before smoothing (left, right), x / y
+    /// status.json's source_raw (frameeyeosc 0.11 on): the gaze source in use's own gaze before smoothing and the gaze
+    /// scale (after the eye fit, the camera source, the hold while the eyes are shut, ...), where `gaze` above is
+    /// Valve's own before anything of frameeyeosc's
+    bool hasSourceRaw = false;
+    std::string sourceRawName;  ///< whose: "valve", "eyeball" or "pupil"
+    Pair sourceGaze {};         ///< combined, x / y (-1..1)
+    Pair sourceGazeEye[2] {};   ///< each eye's (left, right)
     Pair sentGazeEye[2] {};  ///< each eye's gaze as sent (the combined one unless independent_eyes)
     Pair squint {};          ///< squint sent from the eye cameras, left / right (NaN while not sent)
     double pupilDilation = NAN;  ///< pupil dilation sent from the eye cameras (NaN while not sent)
@@ -141,12 +148,23 @@ struct EyeStatus {
     std::string sourceError;          ///< why frameeyeosc can't read the eye tracker (it keeps trying); empty if it can
     std::string dominantEye;  ///< "left" / "right" while "Track Dominant Eye Only" is on; empty otherwise
     EyeballMapStatus eyeballMap;  ///< what the last whole fit did to the eyeball's maps
+    /// With gaze_source "pupil" (status.json pupil_slip.short; false from an older frameeyeosc): each eye (left, right)
+    /// whose last whole fit saw its glint pair too little to calibrate the slip correction (none until a whole fit
+    /// calibrates it)
+    bool pupilSlipShort[2] = {false, false};
     std::string eyeball;      ///< with gaze_source "eyeball": "in_use", or why the eye server's gaze is sent instead
                               ///< ("no_calibration", "no_camera", "no_map"); empty otherwise (or from an older one)
     bool opennessSaturated = false;  ///< a relaxed open eye reads 1.0 (SteamOS 0.4.3), so widening can't come through
     std::vector<std::string> locked;  ///< config keys set on the command line
     JsonValue effective;              ///< the settings in effect (config keys)
     GazeCaptureStatus capture;        ///< the latest gaze capture
+    std::string gazeInUse;    ///< with gaze_source "pupil" and a pupil map: where the sent gaze comes from ("pupil",
+                              ///< "left", "right", "hold", "valve"); empty otherwise
+    bool hasGuestHold = false;  ///< status.json has "guest_hold" (a frameeyeosc that holds its learning for the guest
+                                ///< eye test: guest_test.h)
+    bool guestHold = false;     ///< ...the panel's guest test holds it now (from the hand-over until the headset
+                                ///< was taken off after the test)
+    bool guestHoldUntilOff = false;  ///< ...the panel has let go: held until the headset has been off for 5 s
     std::string lastError;            ///< the last problem frameeyeosc logged ("last_error"; "" = none, or an older one)
     double lastErrorTime = 0.0;       ///< ...when (Unix seconds)
 
@@ -186,6 +204,15 @@ std::string defaultStatusPath();
  * @return the status (present = false if missing or unreadable)
  */
 EyeStatus readStatus(const std::string& path, double now);
+
+/**
+ * The gaze the sidebar's pads show as "before smoothing": the gaze source in use's own (source_raw), or with a
+ * frameeyeosc from before it, Valve's own (raw.gaze).
+ * @param status the status
+ * @param eye -1 the combined gaze, 0 the left eye's, 1 the right eye's
+ * @return the gaze (not valid() when there is none)
+ */
+const Pair& gazeBeforeSmoothing(const EyeStatus& status, int eye);
 
 /**
  * Parse the text of a status file (split out for --status tests and fake states).

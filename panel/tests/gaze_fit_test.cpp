@@ -367,11 +367,14 @@ void testFullSession() {
     Actions a = s.tick(now, kOpen, runningWith(0, false, {}));
     CHECK(a.showTarget && a.style == TargetStyle::Dot && a.seconds == 0 && near(a.progress, 1.0));
     CHECK(near(a.yawDeg, 0.0) && near(a.pitchDeg, 0.0));
+    // The step count ("1/6"), below the ring all through the step
+    CHECK(a.countStep == 1 && a.countOf == 6);
     // The first dot waits kFirstSettleExtraSec longer (the eyes are still on the button just pressed)
     const double firstSettle = kSettleSec + kFirstSettleExtraSec;
     CHECK(near(firstSettle, 1.5));
     a = s.tick(now + kSettleSec, kOpen, runningWith(0, false, {}));
     CHECK(!a.writeCapture && s.view().phase == Phase::Settling && a.seconds == 0);
+    CHECK(a.countStep == 1 && a.countOf == 6);
     CHECK(near(a.progress, (firstSettle - kSettleSec + kCaptureSec) / (firstSettle + kCaptureSec)));
     a = s.tick(now + firstSettle - 0.01, kOpen, runningWith(0, false, {}));
     CHECK(!a.writeCapture);
@@ -379,19 +382,26 @@ void testFullSession() {
     a = s.tick(now, kOpen, runningWith(0, false, {}));
     CHECK(a.writeCapture && std::string(a.target) == "center" && near(a.captureSec, 2.0) && near(a.skipSec, 0.3));
     CHECK(near(kSettleSec + kCaptureSec, 2.5));
+    // Still there, unchanged, while it is measured
+    CHECK(a.countStep == 1 && a.countOf == 6);
     s.captureSent(++id, now);
     // An old capture's result is not ours; the measured seconds count down 2, 1 and the ring runs down evenly
     a = s.tick(now + 0.5, kOpen, runningWith(id - 1 + 100, true, steady(0.3, 0.3)));
     CHECK(s.view().phase == Phase::Capturing && a.seconds == 2 && near(a.progress, 1.5 / 3.5));
+    CHECK(a.countStep == 1 && a.countOf == 6);
     a = s.tick(now + 1.0, kOpen, runningWith(id, false, {}));
     a = s.tick(now + 1.5, kOpen, runningWith(id, false, {}));
     CHECK(a.seconds == 1 && near(a.progress, 0.5 / 3.5));
+    CHECK(a.countStep == 1 && a.countOf == 6);
     now += 2.2;
     a = s.tick(now, kOpen, runningWith(id, true, points[0]));
     CHECK(s.view().point == Point::Up && s.view().phase == Phase::Settling);
+    // The next step's count from the moment it starts gliding over
+    CHECK(a.countStep == 2 && a.countOf == 6);
     // Later dots settle as before
     a = s.tick(now + kSettleSec - 0.01, kOpen, runningWith(0, false, {}));
     CHECK(!a.writeCapture && near(a.progress, (0.01 + kCaptureSec) / 2.5));
+    CHECK(a.countStep == 2);
 
     // The dot glides up from the center over kMoveSec
     a = s.tick(now + kMoveSec / 2, kOpen, runningWith(0, false, {}));
@@ -408,6 +418,8 @@ void testFullSession() {
     CHECK(s.view().point == Point::Up && s.view().attempt == 2 && s.view().phase == Phase::Settling);
     a = s.tick(now + 0.01, kClosed, runningWith(0, false, {}));
     CHECK(near(a.pitchDeg, kUpDownDeg));
+    // A retry shows the same count (the same dot again, not a new step)
+    CHECK(a.countStep == 2 && a.countOf == 6);
     for (int i = 1; i < 5; ++i) runStep(s, now, id, points[i]);
     CHECK(s.view().point == Point::Closed);
 
@@ -415,6 +427,8 @@ void testFullSession() {
     // The ring runs the full circle over the countdown: full at 3.0 s left, half at 1.5 s, nearly empty at 0.1 s
     a = s.tick(now, kClosed, runningWith(0, false, {}));
     CHECK(a.style == TargetStyle::CloseEyes && a.seconds == 3 && near(a.progress, 1.0));
+    // ...the last step's count, all through it (the 3, 2, 1, the eyes shut and "open your eyes")
+    CHECK(a.countStep == 6 && a.countOf == 6);
     a = s.tick(now + 1.5, kClosed, runningWith(0, false, {}));
     CHECK(a.seconds == 2 && near(a.progress, 0.5));
     a = s.tick(now + 2.9, kClosed, runningWith(0, false, {}));
@@ -428,13 +442,16 @@ void testFullSession() {
     s.captureSent(++id, now);
     // ...and again the whole way round while the eyes are shut
     a = s.tick(now + 1.5, kClosed, runningWith(id, false, {}));
-    CHECK(a.style == TargetStyle::KeepClosed && near(a.progress, 0.5));
+    CHECK(a.style == TargetStyle::KeepClosed && near(a.progress, 0.5) && a.countStep == 6);
     now += kClosedSec + 0.2;
     a = s.tick(now, kClosed, runningWith(id, true, points[5], false));
     CHECK(s.view().phase == Phase::Reopen && a.style == TargetStyle::OpenEyes && !a.writeValues);
+    CHECK(a.countStep == 6 && a.countOf == 6);
     now += kReopenSec;
     a = s.tick(now, kClosed, runningWith(0, false, {}));
     CHECK(a.writeValues && !a.showTarget && s.view().phase == Phase::Done && !s.active());
+    // (the count goes with the target)
+    CHECK(a.countStep == 0 && a.countOf == 0);
     CHECK(near(a.values.gainX, 1.0) && near(a.values.gainUp, 0.9) && near(a.values.gainDown, 1.0));
     CHECK(near(a.values.rollDeg, 0.0) && a.values.hasLids && near(a.values.lidClosed[1], 0.26));
     CHECK(id == 7);
@@ -515,10 +532,13 @@ void testCornerSession() {
     for (int i = 0; i < 5; ++i) runStep(s, now, id, points[i]);
     for (int i = 0; i < 4; ++i) {
         CHECK(s.view().point == order[5 + i] && s.view().index == 5 + i);
-        s.tick(now, kClosed, runningWith(0, false, {}));
+        const Actions shown = s.tick(now, kClosed, runningWith(0, false, {}));
+        // The count goes on over the corners ("6/10" .. "9/10")
+        CHECK(shown.countStep == 6 + i && shown.countOf == 10);
         now += kSettleSec;
         const Actions ask = s.tick(now, kClosed, runningWith(0, false, {}));
         CHECK(ask.writeCapture && std::string(ask.target) == names[i] && near(ask.captureSec, kCaptureSec));
+        CHECK(ask.countStep == 6 + i && ask.countOf == 10);
         CHECK(near(ask.yawDeg, target(order[5 + i]).yawDeg) && near(ask.pitchDeg, target(order[5 + i]).pitchDeg));
         s.captureSent(++id, now);
         now += kCaptureSec + 0.2;
@@ -527,6 +547,8 @@ void testCornerSession() {
         Actions a = s.tick(now, kClosed, runningWith(id, true, answer));
         for (int retry = 0; i == 1 && retry < 2; ++retry) {
             CHECK(s.view().point == Point::UpRight && s.view().phase == Phase::Settling);
+            // (each try again the same count)
+            CHECK(a.countStep == 7 && a.countOf == 10);
             now += kSettleSec;
             s.tick(now, kClosed, runningWith(0, false, {}));
             s.captureSent(++id, now);
@@ -537,6 +559,7 @@ void testCornerSession() {
         CHECK(s.active() && s.view().phase != Phase::Failed);
     }
     CHECK(s.view().point == Point::Closed);
+    CHECK(s.tick(now, kClosed, runningWith(0, false, {})).countStep == 10);
     runStep(s, now, id, points[static_cast<int>(Point::Closed)], kCloseSettleSec, false);
     now += kReopenSec;
     const Actions with = s.tick(now, kClosed, runningWith(0, false, {}));
@@ -565,6 +588,9 @@ void testCornerSession() {
     Session center;
     center.start(Mode::Center, Values(), 0.0, {}, kDefaultIpdM, true);
     CHECK(center.view().count == 1);
+    // ...with no count ("1/1" says nothing)
+    const Actions one = center.tick(0.0, kClosed, runningWith(0, false, {}));
+    CHECK(one.showTarget && one.countStep == 0 && one.countOf == 0);
 }
 
 void testCenterSession() {

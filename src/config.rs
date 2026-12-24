@@ -59,10 +59,6 @@ const ETVR_PORT: u64 = 8889;
 // which 0.10 removed. The key is still read, and ignored, so the files and command lines from before keep working.
 pub const V1_REMOVED: &str = "eye_behavior 1 (the eyes as up to 0.7.5) was removed in 0.10; the eyes move as with \
     eye_behavior 2, the only behaviour now";
-// What is logged, once, when config.json still asks for gaze_source "pupil": the panel no longer offers it, and it runs
-// as "eyeball" (GazeSource::Pupil and its pupil map stay: gaze_guard and the panel's checks still use the map).
-pub const PUPIL_AS_EYEBALL: &str = "gaze_source \"pupil\" is no longer offered; it runs as \"eyeball\" (the pupil map \
-    is kept for gaze_guard and the panel's checks)";
 /// The most extra outputs (extra_outputs entries, or --extra options) used; entries after these send nothing.
 pub const MAX_EXTRAS: usize = 3;
 // An extra output's name is only shown, so it is short printable ASCII.
@@ -137,8 +133,10 @@ pub enum GazeSource {
     /// the eye server's gaze, as always
     #[default]
     Valve,
-    /// the pupil map (pupil_*_left/right); without a whole map for both eyes, the same as valve. Not read from
-    /// config.json any more: "pupil" there runs as Eyeball (parse, PUPIL_AS_EYEBALL)
+    /// the pupil map (pupil_*_left/right) of the eye server's pupil pairs; without a whole map for both eyes, the same
+    /// as valve. Not read from config.json any more: "pupil" there is the eye camera's pupil position, run as Eyeball
+    /// with eyeball_input Pupil and the glint-pair correction (parse, Settings::pupil_source); this one is still there
+    /// for gaze_guard's witness and the compare dot
     Pupil,
     /// the eyeball filter (eyeball.rs) and its own maps (eyeball_map.rs); without the factory eye-camera calibration,
     /// eyecam-rec's shape part or the maps, the same as valve
@@ -520,8 +518,15 @@ pub struct Settings {
     pub lid_fit_down_left: Option<f32>,
     pub lid_fit_down_right: Option<f32>,
     /// Where the sent gaze comes from: "valve" (the default) or "eyeball" (a test; see GazeSource and eyeball.rs).
-    /// "pupil" in config.json runs as "eyeball" (parse; PUPIL_AS_EYEBALL); Pupil itself is still there for the code.
+    /// "pupil" in config.json (a test) is each pupil's position in its eye camera's picture, mapped by its own map from
+    /// the whole eye fit, with the headset's slip taken out by the two glints over the pupil (glint_pair.rs): it runs as
+    /// "eyeball" with eyeball_input "pupil" and `pupil_source` (parse); GazeSource::Pupil itself is still there for the
+    /// code.
     pub gaze_source: GazeSource,
+    /// config.json asks for gaze_source "pupil": run as Eyeball with eyeball_input Pupil and the glint-pair correction.
+    /// Not a setting of its own.
+    #[serde(skip)]
+    pub pupil_source: bool,
     /// With gaze_source "eyeball": what each eye's map takes, "filter" (the default: the eyeball filter's angles) or
     /// "pupil" (a trial: the pupil centre's place in the eye camera's picture, frame by frame; see EyeballInput). Each has
     /// its own map in a file of its own (eyeball_map.rs path_for), fitted by a whole eye fit with it chosen.
@@ -642,6 +647,7 @@ impl Default for Settings {
             lid_fit_down_left: None,
             lid_fit_down_right: None,
             gaze_source: GazeSource::Valve,
+            pupil_source: false,
             eyeball_input: EyeballInput::Filter,
             pupil_yaw_left: None,
             pupil_yaw_u_left: None,
@@ -987,11 +993,12 @@ fn parse(text: &str) -> Result<(Settings, Asked), String> {
     if written.get("eye_behavior").and_then(serde_json::Value::as_u64) == Some(1) {
         removed.push(V1_REMOVED);
     }
-    // gaze_source "pupil" (the pupil position, no longer offered by the panel) runs as "eyeball"; the pupil map is
-    // read as before
+    // gaze_source "pupil" (each pupil's position in its eye camera's picture) runs as "eyeball" with eyeball_input
+    // "pupil" and the glint-pair correction; the eye server's pupil map is read as before
     if settings.gaze_source == GazeSource::Pupil {
         settings.gaze_source = GazeSource::Eyeball;
-        removed.push(PUPIL_AS_EYEBALL);
+        settings.eyeball_input = EyeballInput::Pupil;
+        settings.pupil_source = true;
     }
     let scaled = ["lid_scale_left", "lid_scale_right"]
         .iter()
@@ -1408,6 +1415,20 @@ mod tests {
     }
 
     #[test]
+    fn the_valve_raw_dot_switch_is_the_panels_own() {
+        // gaze_debug_dots_valve_raw (the panel's Valve raw dot) is only read by the panel, like gaze_debug_rings: the
+        // core takes config.json with it, on or off, exactly as without it (the dot comes from the sample's own
+        // datagram, dots.rs, so nothing more is sent for it)
+        let (plain, _) = merged(r#"{"gaze_debug_dots": true}"#, &[]).unwrap();
+        for file in [
+            r#"{"gaze_debug_dots": true, "gaze_debug_dots_valve_raw": true}"#,
+            r#"{"gaze_debug_dots": true, "gaze_debug_dots_valve_raw": false, "gaze_debug_rings": false}"#,
+        ] {
+            assert_eq!(merged(file, &[]).unwrap().0, plain, "{file}");
+        }
+    }
+
+    #[test]
     fn the_panels_pupil_limits_are_the_cores() {
         // The panel writes the pupil map and centres only within these (panel/src/gaze_fit.h); one value outside and
         // validate refuses the whole config.json, so the two must not drift apart
@@ -1437,10 +1458,17 @@ mod tests {
             "pupil_pitch_u_left": 0, "pupil_pitch_v_left": -200"#;
         let file = format!(r#"{{"gaze_source": "pupil", {map}, "pupil_center_yaw_left": 1.5}}"#);
         let (settings, locked) = merged(&file, &[]).unwrap();
-        // ("pupil" runs as "eyeball" now, logged once; the map is read all the same)
+        // ("pupil" is the eye camera's pupil position: eyeball with the pupil as its input and the glint-pair correction,
+        // whatever eyeball_input says; the eye server's pupil map is read all the same)
         assert!(settings.gaze_source == GazeSource::Eyeball && locked.is_empty());
-        assert_eq!(parse(&file).unwrap().1.removed, [PUPIL_AS_EYEBALL]);
+        assert!(settings.pupil_source && settings.eyeball_input == EyeballInput::Pupil);
+        assert!(parse(&file).unwrap().1.removed.is_empty());
+        let filter = merged(r#"{"gaze_source": "pupil", "eyeball_input": "filter"}"#, &[]).unwrap().0;
+        assert!(filter.pupil_source && filter.eyeball_input == EyeballInput::Pupil);
         assert!(parse(r#"{"gaze_source": "eyeball"}"#).unwrap().1.removed.is_empty());
+        let eyeball = merged(r#"{"gaze_source": "eyeball"}"#, &[]).unwrap().0;
+        assert!(!eyeball.pupil_source && eyeball.eyeball_input == EyeballInput::Filter);
+        assert!(!merged("{}", &[]).unwrap().0.pupil_source);
         let left = [Some(-40.0), Some(200.0), Some(0.0), Some(20.0), Some(0.0), Some(-200.0)];
         assert_eq!(settings.pupil_map_values(), [left, [None; 6]]);
         assert_eq!(settings.pupil_centers(), [[Some(1.5), None], [None, None]]);

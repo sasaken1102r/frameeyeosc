@@ -4,7 +4,8 @@
 //! "eyeball", each gaze capture also keeps the median of each eye's filter angles over the samples it averaged
 //! (capture.rs), and
 //!   - a "center" capture (the first dot of a whole fit, or a re-center by hand or when the headset is put on) sets
-//!     each eye's centre with the map it has, and starts a new set of dots;
+//!     each eye's centre with the map it has, and starts a new set of dots (the pupil map's centre, eyeball_input
+//!     "pupil", on its input: input_center_of);
 //!   - the whole fit's dots follow (center, up, down, left, right, and with this source also the four corners; the
 //!     latest try of each), and at its eyes-shut step ("closed") each eye's map is fitted to where it looked at each dot
 //!     (as the panel's eye fit places them: TARGET_DISTANCE_M away, the eyes IPD_M apart), and the centre is set from the
@@ -106,7 +107,7 @@ pub fn eye_direction(yaw_deg: f64, pitch_deg: f64, eye: usize) -> [f64; 2] {
 }
 
 /// Solve a 3x3 system (partial pivoting); None when it is (nearly) singular.
-fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+pub(crate) fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     for col in 0..3 {
         let pivot = (col..3).max_by(|&p, &q| a[p][col].abs().total_cmp(&a[q][col].abs()))?;
         if a[pivot][col].abs() < 1e-12 {
@@ -196,6 +197,7 @@ fn fit_eye_misses(medians: &[[f32; 2]; 5], eye: usize) -> Result<(EyeMap, f64), 
         *out = [c[0] - c[1] * mu - c[2] * mv, c[1], c[2]];
     }
     let map = EyeMap {
+        input_center: [0.0; 2],
         yaw: coefficients[0].map(|c| c as f32),
         pitch: coefficients[1].map(|c| c as f32),
         center: [0.0; 2],
@@ -269,6 +271,7 @@ fn q9_solve(dots: &[([f32; 2], [f64; 2])]) -> Option<EyeMap> {
     // Back to the filter's own degrees: linear terms / scale, quadratic ones / scale²
     let (s, s2) = (Q9_SCALE, Q9_SCALE * Q9_SCALE);
     let map = EyeMap {
+        input_center: [0.0; 2],
         yaw: [c[0][0] as f32, (c[0][1] / s) as f32, (c[0][2] / s) as f32],
         pitch: [c[1][0] as f32, (c[1][1] / s) as f32, (c[1][2] / s) as f32],
         center: [0.0; 2],
@@ -445,6 +448,60 @@ pub fn center_of(map: &EyeMap, median: [f32; 2], eye: usize) -> Result<[f32; 2],
     Ok(center)
 }
 
+/// Both eyes' input centres for a re-center of the pupil map (input_center_of): both or neither.
+pub fn input_centers(maps: &[EyeMap; 2], medians: [[f32; 2]; 2]) -> Result<[[f32; 2]; 2], String> {
+    Ok([input_center_of(&maps[0], medians[0], 0)?, input_center_of(&maps[1], medians[1], 1)?])
+}
+
+/// A re-center of the eyeball's pupil map (eyeball_input "pupil", as gaze_source "pupil" runs): where the input
+/// (the pupil place, degrees) is to be taken from, so the map puts this re-center's median where the eye should look at
+/// the centre dot. The headset sitting otherwise moves the pupil's place in the picture, which is the map's input: put
+/// back there, it is right across the map, where a centre added to its output (center_of) is right only at the centre
+/// dot (the quadratic map's slopes differ further out). On the 11-14 re-seat recordings with a re-center at the first
+/// look at the dot and the glint-pair shift, held-out dots 1.93 / 3.3 / 4.4 and 1.36 / 2.3 / 3.0 deg (median / p90 /
+/// worst) against 2.88 / 5.5 / 6.9 and 1.96 / 5.0 / 6.7 with the centre on the output. Err when it is further than MAX_CENTER_DEG from the
+/// median, or the map can't reach the centre dot there.
+pub fn input_center_of(map: &EyeMap, median: [f32; 2], eye: usize) -> Result<[f32; 2], String> {
+    let base = EyeMap { input_center: [0.0; 2], ..*map };
+    let wanted = eye_direction(0.0, 0.0, eye);
+    // Newton from where the input is taken now: the map's slopes at the point (at the nearest point of its box when
+    // outside it, where it goes on by those slopes)
+    let mut x = [f64::from(median[0] - map.input_center[0]), f64::from(median[1] - map.input_center[1])];
+    let mut miss = f64::INFINITY;
+    for _ in 0..30 {
+        let got = base.apply([x[0] as f32, x[1] as f32]);
+        let r = [f64::from(got[0]) - wanted[0], f64::from(got[1]) - wanted[1]];
+        miss = r[0].hypot(r[1]);
+        if miss < 1e-4 {
+            break;
+        }
+        let at = match base.bounds.filter(|_| base.quad != crate::pupil::NO_QUAD) {
+            Some([[u0, u1], [v0, v1]]) if u0 <= u1 && v0 <= v1 => {
+                [(x[0] as f32).clamp(u0, u1), (x[1] as f32).clamp(v0, v1)]
+            }
+            _ => [x[0] as f32, x[1] as f32],
+        };
+        let [[a, b], [c, d]] = base.slopes(at[0], at[1]).map(|row| row.map(f64::from));
+        let det = a * d - b * c;
+        if !det.is_finite() || det.abs() < 1e-9 {
+            break;
+        }
+        x = [x[0] - (d * r[0] - b * r[1]) / det, x[1] - (a * r[1] - c * r[0]) / det];
+    }
+    let centre = [(f64::from(median[0]) - x[0]) as f32, (f64::from(median[1]) - x[1]) as f32];
+    let side = ["left", "right"][eye];
+    if miss > 0.01 || !centre.iter().all(|c| c.is_finite()) {
+        return Err(format!("the {side} eye's map doesn't reach the centre dot from its pupil's place there"));
+    }
+    if centre.iter().any(|c| f64::from(c.abs()) > MAX_CENTER_DEG) {
+        return Err(format!(
+            "the {side} eye's pupil centre {:+.1} {:+.1} deg is further than {MAX_CENTER_DEG:.0} deg",
+            centre[0], centre[1]
+        ));
+    }
+    Ok(centre)
+}
+
 /// The file's text for both maps, fitted on `input` (an "input" line for "pupil"; none for "filter", as in a file
 /// from before).
 fn format_maps(maps: &[EyeMap; 2], input: EyeballInput) -> String {
@@ -457,6 +514,10 @@ fn format_maps(maps: &[EyeMap; 2], input: EyeballInput) -> String {
         text += &format!("yaw_{name}={} {} {}\n", m.yaw[0], m.yaw[1], m.yaw[2]);
         text += &format!("pitch_{name}={} {} {}\n", m.pitch[0], m.pitch[1], m.pitch[2]);
         text += &format!("center_{name}={} {}\n", m.center[0], m.center[1]);
+        // (only after a re-center of the pupil map: a build from before reads the map without it, as fitted)
+        if m.input_center != [0.0; 2] {
+            text += &format!("input_center_{name}={} {}\n", m.input_center[0], m.input_center[1]);
+        }
         // The form: "q9" with its quadratic terms, "affine" without (a file from before has neither line: affine)
         if m.quad == crate::pupil::NO_QUAD {
             text += &format!("form_{name}=affine\n");
@@ -494,6 +555,7 @@ pub fn parse_maps(text: &str) -> Option<[EyeMap; 2]> {
         let yaw = value(&format!("yaw_{name}")).filter(|v| v.len() == 3)?;
         let pitch = value(&format!("pitch_{name}")).filter(|v| v.len() == 3)?;
         let center = value(&format!("center_{name}")).filter(|v| v.len() == 2).unwrap_or(vec![0.0, 0.0]);
+        let input_center = value(&format!("input_center_{name}")).filter(|v| v.len() == 2).unwrap_or(vec![0.0, 0.0]);
         let form = text.lines().find_map(|line| line.trim().strip_prefix(&format!("form_{name}="))).map(str::trim);
         let quad = match form {
             None | Some("affine") => crate::pupil::NO_QUAD,
@@ -514,6 +576,7 @@ pub fn parse_maps(text: &str) -> Option<[EyeMap; 2]> {
             center: [center[0], center[1]],
             quad,
             bounds,
+            input_center: [input_center[0], input_center[1]],
         })
     };
     Some([eye("left")?, eye("right")?])
@@ -527,7 +590,8 @@ pub struct FitOutcome {
     pub fitted: bool,
     /// Not taken (or for one eye, with `fitted`): whether an older map stays (false: there is none).
     pub kept: bool,
-    /// Why not: "misses" (an eye's map missed its dots by more than MAX_RMS_DEG, Q9_MAX_RMS_DEG for Q9), "not_settled" (an eye's filter had
+    /// Why not: "misses" (an eye's map missed its dots by more than MAX_RMS_DEG, Q9_MAX_RMS_DEG for Q9), "no_pupil" (the
+    /// eye camera saw too little of an eye's pupil at the dots it didn't count at), "not_settled" (an eye's filter had
     /// not settled at some dot) or "other" (the eyes hardly moved, no map, a centre too far); None when fitted.
     pub reason: Option<&'static str>,
     /// The eye that reason is about: [left, right] (both true: both eyes; neither: not one eye's).
@@ -548,6 +612,12 @@ pub fn path_for(base: &Path, input: EyeballInput) -> PathBuf {
             base.with_file_name(format!("{name}_pupil"))
         }
     }
+}
+
+/// The lines a map file keeps after its maps (`slip_*`: the pupil map's glint-pair calibration, glint_pair.rs
+/// GlintPair::file_text), as read.
+fn extra_of(text: &str) -> String {
+    text.lines().filter(|line| line.trim().starts_with("slip_")).map(|line| format!("{}\n", line.trim())).collect()
 }
 
 /// The maps, the files they are kept in, and the dots of the fit in progress.
@@ -575,22 +645,36 @@ pub struct MapStore {
     /// and the eye's map is not made from the set).
     centre_epochs: [Option<u32>; 2],
     restarted: [bool; 2],
+    /// Whether the last centre capture set each eye's centre (centre_taken).
+    centre_set: [bool; 2],
+    /// Each eye's samples with its pupil seen by the eye camera at the next capture (pupils_seen; the pupil map's own
+    /// medians are those), and per dot of the set whether an eye had fewer than MIN_SAMPLES of them: an eye not counted
+    /// there for want of its pupil, not for a filter still settling (the eye camera saw no pupil; said so, and the
+    /// outcome's reason is "no_pupil").
+    seen_next: Option<[u32; 2]>,
+    no_pupil: [[bool; 2]; 9],
     /// What the last whole fit did (set at its eyes-shut step; taken by the caller).
     pub outcome: Option<FitOutcome>,
+    /// Lines kept in the file after the maps of the input asked for now (the pupil map's glint-pair calibration,
+    /// glint_pair.rs): read with them, written with them (set_extra).
+    extra: String,
 }
 
 impl MapStore {
-    /// One input's maps from its file, and the line to log (said as before for the filter's).
-    fn read(path: Option<&Path>, input: EyeballInput) -> (Option<[EyeMap; 2]>, String) {
+    /// One input's maps from its file, the line to log (said as before for the filter's), and the lines after the
+    /// maps (extra_of).
+    fn read(path: Option<&Path>, input: EyeballInput) -> (Option<[EyeMap; 2]>, String, String) {
         let kind = if input == EyeballInput::Filter { String::new() } else { format!(" ({})", input.name()) };
         let Some(path) = path else {
-            return (None, format!("Eyeball map{kind}: no file"));
+            return (None, format!("Eyeball map{kind}: no file"), String::new());
         };
         match std::fs::read_to_string(path) {
             // (a file must be for its input: a pupil map in the filter's file, as 4bb0d84 wrote one, is not read as a
             // filter map)
             Ok(text) => match (parse_maps(&text), parse_input(&text)) {
-                (Some(maps), Some(read)) if read == input => (Some(maps), format!("Eyeball map{kind} read from {}", path.display())),
+                (Some(maps), Some(read)) if read == input => {
+                    (Some(maps), format!("Eyeball map{kind} read from {}", path.display()), extra_of(&text))
+                }
                 (Some(_), Some(read)) => (
                     None,
                     format!(
@@ -598,24 +682,62 @@ impl MapStore {
                         path.display(),
                         read.name()
                     ),
+                    String::new(),
                 ),
-                _ => (None, format!("Eyeball map{kind}: {} has none; the next whole eye fit makes one", path.display())),
+                _ => (
+                    None,
+                    format!("Eyeball map{kind}: {} has none; the next whole eye fit makes one", path.display()),
+                    String::new(),
+                ),
             },
-            Err(_) => (None, format!("Eyeball map{kind}: none yet ({}); the next whole eye fit makes one", path.display())),
+            Err(_) => (
+                None,
+                format!("Eyeball map{kind}: none yet ({}); the next whole eye fit makes one", path.display()),
+                String::new(),
+            ),
         }
     }
 
     /// The filter's maps from `path` (the filter's file; the pupil's next to it, path_for) if it has them, as for
-    /// eyeball_input "filter" until set_input says otherwise; the line to log.
+    /// eyeball_input "filter" until set_input says otherwise; the line to log. (frameeyeosc keeps a store per input
+    /// now, load_input; this one, switching between them, is left for the tests of the files' rules.)
+    #[cfg(test)]
     pub fn load(path: Option<PathBuf>) -> (Self, String) {
         let paths = [EyeballInput::Filter, EyeballInput::Pupil].map(|input| path.as_deref().map(|p| path_for(p, input)));
-        let (maps, line) = Self::read(paths[0].as_deref(), EyeballInput::Filter);
-        (Self { paths, write: true, on_disk: [maps.is_some(), false], maps, ..Self::default() }, line)
+        let (maps, line, extra) = Self::read(paths[0].as_deref(), EyeballInput::Filter);
+        (Self { paths, write: true, on_disk: [maps.is_some(), false], maps, extra, ..Self::default() }, line)
+    }
+
+    /// The same for `input` alone: its maps from its file (next to `path`, the filter's, as path_for has it), for a
+    /// store that keeps to that input (the whole fit makes both inputs' maps, each in a store of its own).
+    pub fn load_input(path: Option<PathBuf>, input: EyeballInput) -> (Self, String) {
+        let paths = [EyeballInput::Filter, EyeballInput::Pupil].map(|input| path.as_deref().map(|p| path_for(p, input)));
+        let index = if input == EyeballInput::Filter { 0 } else { 1 };
+        let (maps, line, extra) = Self::read(paths[index].as_deref(), input);
+        let mut on_disk = [false; 2];
+        on_disk[index] = maps.is_some();
+        (Self { paths, write: true, on_disk, maps, now: input, extra, ..Self::default() }, line)
+    }
+
+    /// The lines kept after the maps (the pupil map's glint-pair calibration), as read or last set.
+    pub fn extra(&self) -> &str {
+        &self.extra
+    }
+
+    /// New lines to keep after the maps: the file written again with them, when there are maps (the line to log).
+    pub fn set_extra(&mut self, text: String) -> Option<String> {
+        if text == self.extra {
+            return None;
+        }
+        self.extra = text;
+        let maps = self.maps?;
+        self.save(&maps)
     }
 
     /// eyeball_input is (now) `input`: its own maps (read from its file the first time) are used, the other's kept for
     /// later. The line to log when it changed: which file is used, or that there is no map for it yet (the eye
     /// tracker's gaze until the next whole eye fit).
+    #[cfg(test)]
     pub fn set_input(&mut self, input: EyeballInput) -> Option<String> {
         if input == self.now {
             return None;
@@ -631,12 +753,20 @@ impl MapStore {
         let line = if self.maps.is_some() {
             format!("Eyeball map ({}) used again", input.name())
         } else {
-            let (maps, line) = Self::read(path.as_deref(), input);
+            let (maps, line, extra) = Self::read(path.as_deref(), input);
             self.on_disk[index(input)] = maps.is_some();
             self.maps = maps;
+            self.extra = extra;
             line
         };
         Some(format!("eyeball_input \"{}\": {line}", input.name()))
+    }
+
+    /// Whether the last centre capture (capture_done_in) set each eye's centre: a re-center that took (both eyes or
+    /// neither), or the start of a whole fit with no map yet (its eyes-shut step sets the centre); not one refused
+    /// (too far, or an eye that didn't count), which keeps the centre as it was.
+    pub fn centre_taken(&self) -> [bool; 2] {
+        self.centre_set
     }
 
     /// Never write the files (a replay).
@@ -649,7 +779,7 @@ impl MapStore {
     fn save(&mut self, maps: &[EyeMap; 2]) -> Option<String> {
         let index = if self.now == EyeballInput::Filter { 0 } else { 1 };
         let path = self.paths[index].as_deref().filter(|_| self.write)?;
-        Some(match write_atomically(path, &format_maps(maps, self.now)) {
+        Some(match write_atomically(path, &(format_maps(maps, self.now) + &self.extra)) {
             Ok(()) => {
                 self.on_disk[index] = true;
                 format!("Eyeball map saved to {}", path.display())
@@ -702,6 +832,13 @@ impl MapStore {
         self.capture_done_in(target, medians, [Some(0); 2])
     }
 
+    /// How many samples of the capture about to be handed to capture_done_in had each eye's pupil seen by the eye
+    /// camera (the pupil map's medians' counts): an eye with fewer than MIN_SAMPLES that isn't counted is said to be
+    /// without its pupil, not unsettled. Only for the next capture_done_in; the pupil map's store counts its own.
+    pub fn pupils_seen(&mut self, counts: [u32; 2]) {
+        self.seen_next = Some(counts);
+    }
+
     /// A gaze capture is done: its target, each eye's median filter angles with how many samples they are of (None
     /// without any), and each eye's filter's epoch through it (EyeballGaze::epochs; None: it changed during the
     /// capture). Returns the lines to log (none for a capture that changes nothing).
@@ -711,16 +848,24 @@ impl MapStore {
         medians: [Option<([f32; 2], u32)>; 2],
         epochs: [Option<u32>; 2],
     ) -> Vec<String> {
+        // (the pupil map's samples are its pupils seen; the filter's store is told them by pupils_seen)
+        let seen = match self.now {
+            EyeballInput::Pupil => Some(medians.map(|m| m.map_or(0, |(_, n)| n))),
+            EyeballInput::Filter => self.seen_next.take(),
+        };
         if target == END_TARGET {
             return self.end_of_fit(epochs);
         }
         let Some(dot) = DOTS.iter().position(|(name, ..)| *name == target) else {
             return Vec::new();
         };
+        let no_pupil = seen.map_or([false; 2], |seen| seen.map(|n| n < MIN_SAMPLES));
         let mut lines = Vec::new();
         // A centre dot starts a new set
         if dot == 0 {
+            self.centre_set = [false; 2];
             self.dots = [[None; 2]; 9];
+            self.no_pupil = [[false; 2]; 9];
             self.started = true;
             self.centre_epochs = epochs;
             self.restarted = [false; 2];
@@ -749,6 +894,9 @@ impl MapStore {
         // (a corner the panel passed over, its gaze unsteady three times, still counts here with each try's settled
         // eyeball medians: passed over is not left out; only an eye without enough settled samples is)
         self.dots[dot] = usable;
+        // (an eye not counted that had too few samples with its pupil seen: for want of the pupil)
+        let pupil_gone = [0, 1].map(|eye| usable[eye].is_none() && !moved[eye] && no_pupil[eye]);
+        self.no_pupil[dot] = pupil_gone;
         let [Some(left), Some(right)] = usable else {
             // (an eye left out at a later dot for a restart is said above, once a set)
             if dot > 0 && (0..2).all(|eye| usable[eye].is_some() || moved[eye]) {
@@ -762,7 +910,14 @@ impl MapStore {
                 [None, Some(_)] => "the left eye not counted",
                 _ => "the right eye not counted",
             };
-            let why = if moved.contains(&true) {
+            // (the pupil map's samples are those with the pupil seen: nothing of a filter to settle)
+            let kind = match self.now {
+                EyeballInput::Pupil => "samples with the pupil seen",
+                EyeballInput::Filter => "samples of a settled filter",
+            };
+            let why = if self.now == EyeballInput::Pupil {
+                format!("{} and {} {kind} (L, R; needs {MIN_SAMPLES})", counts[0], counts[1])
+            } else if moved.contains(&true) {
                 let each = |eye: usize| {
                     if moved[eye] {
                         "its filter started over or re-took its angles during it".to_owned()
@@ -785,17 +940,44 @@ impl MapStore {
             } else {
                 format!("this fit makes no eyeball map ({})", if self.maps.is_some() { "the old one stays" } else { "there is none yet" })
             };
+            // (an eye without its pupil: the eye camera's doing, not a filter still settling, nor the wearer's eyes)
+            let pupil_note = match (self.now, seen) {
+                (EyeballInput::Filter, Some(seen)) if pupil_gone.contains(&true) => {
+                    format!(" (the eye camera saw the pupil in {} and {} samples)", seen[0], seen[1])
+                }
+                _ => String::new(),
+            };
             let again = if moved.contains(&true) && dot == 0 && self.maps.is_some() {
                 "Re-center again (or fit again)"
+            } else if pupil_gone.contains(&true) {
+                "The eye camera saw no pupil: fit again once the journal's \"Eyeball source\" lines show the pupils \
+                 (not \"no pupil\" nearly all the time); re-seating the headset may help"
             } else {
                 "Fit again once the journal's centre line says both eyes have settled"
             };
-            lines.push(format!("Eyeball map: {eyes} at the {target} dot: {why}; {outcome}. {again}"));
+            lines.push(format!("Eyeball map: {eyes} at the {target} dot: {why}{pupil_note}; {outcome}. {again}"));
             return lines;
         };
         if dot == 0 {
             // A re-center: the centre with the map there is
-            if let Some(maps) = self.maps {
+            // (the pupil map's on its input: input_center_of)
+            if let Some(maps) = self.maps.filter(|_| self.now == EyeballInput::Pupil) {
+                match input_centers(&maps, [left, right]) {
+                    Ok(c) => {
+                        let mut new = maps;
+                        new[0].input_center = c[0];
+                        new[1].input_center = c[1];
+                        lines.push(format!(
+                            "Eyeball map (pupil): centre on its input L {:+.2} {:+.2}, R {:+.2} {:+.2} deg",
+                            c[0][0], c[0][1], c[1][0], c[1][1]
+                        ));
+                        self.maps = Some(new);
+                        lines.extend(self.save(&new));
+                        self.centre_set = [true; 2];
+                    }
+                    Err(why) => lines.push(format!("Eyeball map (pupil): centre kept: {why}")),
+                }
+            } else if let Some(maps) = self.maps {
                 match centers(&maps, [left, right]) {
                     Ok(c) => {
                         let mut new = maps;
@@ -807,9 +989,13 @@ impl MapStore {
                         ));
                         self.maps = Some(new);
                         lines.extend(self.save(&new));
+                        self.centre_set = [true; 2];
                     }
                     Err(why) => lines.push(format!("Eyeball map: centre kept: {why}")),
                 }
+            } else {
+                // (no map yet: a whole fit starts here, and its eyes-shut step sets the centre with the map)
+                self.centre_set = [true; 2];
             }
         }
         lines
@@ -843,6 +1029,7 @@ impl MapStore {
     fn fit_the_set(&mut self) -> Vec<String> {
         let restarted = std::mem::take(&mut self.restarted);
         let dots = std::mem::replace(&mut self.dots, [[None; 2]; 9]);
+        let no_pupil = std::mem::take(&mut self.no_pupil);
         let state = if self.maps.is_some() { "kept as it was" } else { "not made" };
         // Each eye on its own: its map (Q9 or affine), or why not ("not_settled": one of the five without a settled
         // median; "misses"; "other"), with its misses
@@ -859,6 +1046,10 @@ impl MapStore {
                 ));
             }
             let gone = missing(eye);
+            // (each of them for want of its pupil: "no_pupil", the eye camera's doing; else "not_settled")
+            if !gone.is_empty() && (0..FIVE).all(|i| dots[i][eye].is_some() || no_pupil[i][eye]) {
+                return Err(("no_pupil", String::new(), None));
+            }
             if !gone.is_empty() {
                 return Err(("not_settled", String::new(), None));
             }
@@ -872,7 +1063,7 @@ impl MapStore {
         let failed = tries.each_ref().map(Result::is_err);
         // The reason the outcome gives, and its eyes: an eye without a settled filter at one of the five first, then a
         // map that missed its dots, then anything else
-        let reason = ["not_settled", "misses", "other"]
+        let reason = ["no_pupil", "not_settled", "misses", "other"]
             .into_iter()
             .find(|r| tries.iter().any(|t| matches!(t, Err((why, ..)) if why == r)))
             .unwrap_or("other");
@@ -881,6 +1072,15 @@ impl MapStore {
         let whys: Vec<String> = (0..2)
             .filter_map(|eye| match &tries[eye] {
                 Err(("not_settled", why, _)) if !why.is_empty() => Some(why.clone()),
+                Err(("no_pupil", ..)) => {
+                    let gone = missing(eye);
+                    Some(format!(
+                        "the eye camera saw no {} pupil at the {} dot{} of this fit",
+                        ["left", "right"][eye],
+                        gone.join(", "),
+                        if gone.len() == 1 { "" } else { "s" }
+                    ))
+                }
                 Err(("not_settled", ..)) => {
                     let gone = missing(eye);
                     Some(format!(
@@ -918,6 +1118,14 @@ impl MapStore {
         for eye in 0..2 {
             // (an eye whose filter started over keeps its old centre too: this fit's centre dot is in the other run)
             let Some(median) = dots[0][eye].filter(|_| !restarted[eye]) else { continue };
+            // (a kept pupil map is re-centred on its input, as its re-center is; a new map from this fit's dots, its
+            // centre dot among them, keeps the small centre on its output)
+            if failed[eye] && self.now == EyeballInput::Pupil {
+                if let Ok(c) = input_center_of(&new[eye], median, eye) {
+                    new[eye].input_center = c;
+                }
+                continue;
+            }
             match center_of(&new[eye], median, eye) {
                 Ok(c) => centre[eye] = c,
                 Err(why) if !failed[eye] => {
@@ -1319,6 +1527,87 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn an_eye_the_camera_saw_no_pupil_of_is_said_so_not_unsettled() {
+        // The filter's store, told how many samples had each pupil seen: the right eye's pupil in none at the up dot
+        // (the headset 2026-12-15 23:09-23:12: eyecam-rec found no pupil, and the fit said the eyes hadn't settled)
+        let mut store = MapStore::default();
+        for dot in 0..5 {
+            let mut m = medians(reading, dot, 120);
+            let mut seen = [120, 120];
+            if dot == 1 {
+                m[1] = None;
+                seen[1] = 0;
+            }
+            store.pupils_seen(seen);
+            let lines = store.capture_done(DOTS[dot].0, m);
+            if dot == 1 {
+                assert_eq!(lines.len(), 1, "{lines:?}");
+                assert!(lines[0].starts_with("Eyeball map: the right eye not counted at the up dot: 120 and 0 samples of a \
+                                              settled filter (L, R; needs 30) (the eye camera saw the pupil in 120 and 0 \
+                                              samples);"), "{lines:?}");
+                assert!(lines[0].ends_with("The eye camera saw no pupil: fit again once the journal's \"Eyeball source\" \
+                                            lines show the pupils (not \"no pupil\" nearly all the time); re-seating the \
+                                            headset may help"), "{lines:?}");
+            } else {
+                assert!(lines.is_empty(), "{lines:?}");
+            }
+        }
+        let lines = store.capture_done(END_TARGET, [None; 2]);
+        assert_eq!(lines, vec!["Eyeball map not made: the eye camera saw no right pupil at the up dot of this fit".to_owned()]);
+        let outcome = store.outcome.take().unwrap();
+        assert!(outcome.reason == Some("no_pupil") && outcome.eyes == [false, true] && !outcome.kept, "{outcome:?}");
+        // The pupil seen but the filter not settled: as before
+        let mut store = MapStore::default();
+        for dot in 0..5 {
+            let mut m = medians(reading, dot, 120);
+            if dot == 1 {
+                m[1] = Some((m[1].unwrap().0, 10));
+            }
+            store.pupils_seen([120, 120]);
+            store.capture_done(DOTS[dot].0, m);
+        }
+        let lines = store.capture_done(END_TARGET, [None; 2]);
+        assert_eq!(lines, vec!["Eyeball map not made: no settled right eye at the up dot of this fit".to_owned()]);
+        assert_eq!(store.outcome.unwrap().reason, Some("not_settled"));
+        // One eye without its pupil, the other unsettled: the missing pupil is the reason given (the thing to fix)
+        let mut store = MapStore::default();
+        for dot in 0..5 {
+            let mut m = medians(reading, dot, 120);
+            let mut seen = [120, 120];
+            if dot == 2 {
+                m = [None, Some((m[1].unwrap().0, 10))];
+                seen[0] = 3;
+            }
+            store.pupils_seen(seen);
+            store.capture_done(DOTS[dot].0, m);
+        }
+        store.capture_done(END_TARGET, [None; 2]);
+        let outcome = store.outcome.unwrap();
+        assert!(outcome.reason == Some("no_pupil") && outcome.eyes == [true, false], "{outcome:?}");
+        // The pupil map's store: its samples are the pupils seen, said so, and too few is "no_pupil"
+        let mut pupil = MapStore { now: EyeballInput::Pupil, ..MapStore::default() };
+        for dot in 0..5 {
+            let mut m = medians(reading, dot, 120);
+            if dot == 1 {
+                m[1] = Some((m[1].unwrap().0, 10));
+            }
+            let lines = pupil.capture_done(DOTS[dot].0, m);
+            if dot == 1 {
+                assert!(lines[0].starts_with("Eyeball map: the right eye not counted at the up dot: 120 and 10 samples \
+                                              with the pupil seen (L, R; needs 30);"), "{lines:?}");
+                assert!(lines[0].contains("The eye camera saw no pupil"), "{lines:?}");
+            }
+        }
+        let lines = pupil.capture_done(END_TARGET, [None; 2]);
+        assert_eq!(lines, vec!["Eyeball map not made: the eye camera saw no right pupil at the up dot of this fit".to_owned()]);
+        assert_eq!(pupil.outcome.unwrap().reason, Some("no_pupil"));
+        // A whole fit with every pupil seen (the pupil map's store, or the filter's told so): fitted, no reason
+        let mut pupil = MapStore { now: EyeballInput::Pupil, ..MapStore::default() };
+        whole_fit(&mut pupil, reading, 9);
+        assert!(pupil.outcome.is_some_and(|o| o.fitted && o.reason.is_none()), "{:?}", pupil.outcome);
+    }
+
     /// A made-up eye whose angles bend: pitch with yaw² and yaw with yaw·pitch (as the right eye's on the headset), which
     /// an affine map can't follow.
     fn bent(eye: usize, yaw: f64, pitch: f64) -> [f32; 2] {
@@ -1356,6 +1645,120 @@ mod tests {
         let text = format_maps(&maps, EyeballInput::Filter);
         assert!(text.contains("form_left=q9") && text.contains("quad_pitch_right="), "{text}");
         assert_eq!(parse_maps(&text), Some(maps));
+    }
+
+    #[test]
+    fn the_pupil_maps_re_center_moves_its_input_and_the_file_keeps_it_readable_from_before() {
+        // A pupil map from nine bent dots; re-centred with every reading 3 deg right and 2 down of the fit's
+        let (mut store, _) = MapStore::load_input(None, EyeballInput::Pupil);
+        whole_fit(&mut store, bent, 9);
+        let fitted = store.maps.unwrap();
+        let moved = |eye: usize, yaw: f64, pitch: f64| {
+            let [y, p] = bent(eye, yaw, pitch);
+            [y + 3.0, p - 2.0]
+        };
+        let lines = store.capture_done("center", medians(moved, 0, 120));
+        assert!(lines[0].starts_with("Eyeball map (pupil): centre on its input L +3.00 -2.00, R +3.00 -2.00"), "{lines:?}");
+        let maps = store.maps.unwrap();
+        for eye in 0..2 {
+            // Only the input centre moved; every dot maps as the fit did
+            assert_eq!(EyeMap { input_center: [0.0; 2], ..maps[eye] }, fitted[eye]);
+            for (_, yaw, pitch) in DOTS {
+                let (a, b) = (maps[eye].apply(moved(eye, yaw, pitch)), fitted[eye].apply(bent(eye, yaw, pitch)));
+                assert!((a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3, "{eye}: {a:?} {b:?}");
+            }
+        }
+        // A second re-center starts from the map, not from the last centre
+        store.capture_done("center", medians(bent, 0, 120));
+        let back = store.maps.unwrap();
+        assert!(back.iter().all(|m| m.input_center.iter().all(|c| c.abs() < 1e-3)), "{back:?}");
+        store.capture_done("center", medians(moved, 0, 120));
+        // The file: the input centre on lines of its own, read back; without them (as a build from before reads it)
+        // the map as fitted
+        let text = format_maps(&maps, EyeballInput::Pupil);
+        assert!(text.contains("\ninput_center_left=") && text.contains("\ninput_center_right="), "{text}");
+        assert_eq!(parse_maps(&text), Some(maps));
+        let before: String = text.lines().filter(|l| !l.starts_with("input_center_")).map(|l| format!("{l}\n")).collect();
+        assert_eq!(parse_maps(&before), Some(fitted));
+        // The filter's maps never write the line, and their re-center stays on the output
+        let mut filter = MapStore::default();
+        whole_fit(&mut filter, bent, 9);
+        filter.capture_done("center", medians(moved, 0, 120));
+        let f = filter.maps.unwrap();
+        assert!(f.iter().all(|m| m.input_center == [0.0; 2] && m.center != [0.0; 2]));
+        assert!(!format_maps(&f, EyeballInput::Filter).contains("input_center"));
+        // Too far: the centre kept
+        let far = |eye: usize, yaw: f64, pitch: f64| {
+            let [y, p] = bent(eye, yaw, pitch);
+            [y + 30.0, p]
+        };
+        let last = store.maps;
+        let kept = store.capture_done("center", medians(far, 0, 120));
+        assert!(kept[0].starts_with("Eyeball map (pupil): centre kept: the left eye's"), "{kept:?}");
+        assert_eq!(store.maps, last);
+    }
+
+    /// A recording's pupil map and re-centers through this file's own code (for a replay of the study's recordings):
+    /// RECENTRE_CASE names a JSON file with "fit" ([yaw, pitch, u, v] per dot, per eye), "centres" ([t, [u, v] left,
+    /// [u, v] right] in time order) and "samples" ([t, u, v] per eye); "out" gets each sample's mapped gaze (eye, t,
+    /// yaw, pitch) with the re-centers before it taken. cargo test --release recentre_harness -- --ignored
+    #[test]
+    #[ignore]
+    fn recentre_harness() {
+        let Ok(path) = std::env::var("RECENTRE_CASE") else { return };
+        let case: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let nums = |v: &serde_json::Value| -> Vec<f64> {
+            v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap_or(f64::NAN)).collect()
+        };
+        let (mut store, _) = MapStore::load_input(None, EyeballInput::Pupil);
+        let mut dots = [[None; 2]; 9];
+        for eye in 0..2 {
+            for d in case["fit"][eye].as_array().unwrap() {
+                let d = nums(d);
+                if let Some(i) = DOTS.iter().position(|(_, y, p)| *y == d[0] && *p == d[1]) {
+                    dots[i][eye] = Some(([d[2] as f32, d[3] as f32], 120));
+                }
+            }
+        }
+        for (i, (name, ..)) in DOTS.iter().enumerate() {
+            store.capture_done(name, dots[i]);
+        }
+        for line in store.capture_done(END_TARGET, [None; 2]) {
+            eprintln!("{line}");
+        }
+        let centres: Vec<(f64, [Option<([f32; 2], u32)>; 2])> = case["centres"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let eye = |k: usize| {
+                    let v = nums(&c[k]);
+                    v.iter().all(|x| x.is_finite()).then(|| ([v[0] as f32, v[1] as f32], 120))
+                };
+                (c[0].as_f64().unwrap(), [eye(1), eye(2)])
+            })
+            .collect();
+        let samples: [Vec<Vec<f64>>; 2] = [0, 1].map(|eye| case["samples"][eye].as_array().unwrap().iter().map(nums).collect());
+        // Both eyes' samples in time order, the re-centers taken as their time comes
+        let mut all: Vec<(f64, usize, [f64; 2])> =
+            (0..2).flat_map(|eye| samples[eye].iter().map(move |s| (s[0], eye, [s[1], s[2]]))).collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut next = 0;
+        let mut out = String::from("eye,t,yaw,pitch\n");
+        for (t, eye, [u, v]) in all {
+            while next < centres.len() && centres[next].0 <= t {
+                for line in store.capture_done("center", centres[next].1) {
+                    eprintln!("t {:.3}: {line}", centres[next].0);
+                }
+                next += 1;
+            }
+            let Some(maps) = store.maps else { continue };
+            if u.is_finite() && v.is_finite() {
+                let [y, p] = maps[eye].apply([u as f32, v as f32]);
+                out += &format!("{},{t:.6},{y},{p}\n", ["L", "R"][eye]);
+            }
+        }
+        std::fs::write(case["out"].as_str().unwrap(), out).unwrap();
     }
 
     #[test]
@@ -1798,6 +2201,7 @@ mod tests {
             out.copy_from_slice(&solve_n(a, b)?);
         }
         Some(EyeMap {
+            input_center: [0.0; 2],
             yaw: c[0].map(|x| x as f32),
             pitch: c[1].map(|x| x as f32),
             center: [0.0; 2],

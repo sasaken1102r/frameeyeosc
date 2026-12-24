@@ -33,6 +33,11 @@ constexpr uint32_t kRawPresent = 1;
 constexpr uint32_t kRawPupil = 2;
 constexpr uint32_t kRawTracked = 4;
 constexpr uint32_t kRawTemplate = 8;
+constexpr uint8_t kSourcesMagic[4] = {'F', 'E', 'O', 'S'};
+constexpr uint8_t kSourcesVersion = 1;
+// (bit 0 / 1: that source present; bit 2 / 3: that source easing)
+constexpr uint8_t kSourcePresent[kCameraSourceCount] = {1, 2};
+constexpr uint8_t kSourceEasing[kCameraSourceCount] = {4, 8};
 constexpr double kDeg = M_PI / 180.0;
 
 /**
@@ -78,16 +83,17 @@ SourceScore scoreOf(std::vector<double>& dx, std::vector<double>& dy, std::vecto
 /**
  * One source over the run.
  * @param result the places
- * @param which the source's score in each place
+ * @param pick the source's score in a place (const SourceScore& pick(const PositionScore&))
  * @return the overall numbers
  */
-Overall overallOf(const Result& result, SourceScore PositionScore::*which) {
+template <class Pick>
+Overall overallOf(const Result& result, Pick pick) {
     Overall o;
     std::vector<double> errors;
     double dx = 0.0;
     double dy = 0.0;
     for (int i = 0; i < kPositionCount; ++i) {
-        const SourceScore& s = result.positions[i].*which;
+        const SourceScore& s = pick(result.positions[i]);
         if (!s.counts()) continue;
         errors.push_back(s.error);
         dx += s.dx;
@@ -106,6 +112,16 @@ Overall overallOf(const Result& result, SourceScore PositionScore::*which) {
     o.dy = dy / o.positions;
     o.error = median(errors);
     return o;
+}
+
+/**
+ * One source over the run.
+ * @param result the places
+ * @param which the source's score in each place
+ * @return the overall numbers
+ */
+Overall overallOf(const Result& result, SourceScore PositionScore::*which) {
+    return overallOf(result, [which](const PositionScore& p) -> const SourceScore& { return p.*which; });
 }
 
 /**
@@ -231,6 +247,44 @@ bool attachGuard(const Guard& guard, Sample& sample) {
     sample.guardTrusted = guard.trusted;
     std::memcpy(sample.guard, guard.gaze, sizeof(sample.guard));
     std::memcpy(sample.guardOffset, guard.offset, sizeof(sample.guardOffset));
+    return true;
+}
+
+bool decodeSources(const uint8_t* data, size_t size, SourceGazes& out) {
+    if (size != kSourcesSize || std::memcmp(data, kSourcesMagic, 4) != 0 || data[4] != kSourcesVersion) return false;
+    SourceGazes g;
+    std::memcpy(&g.time, data + 8, 8);
+    for (int k = 0; k < kCameraSourceCount; ++k) {
+        SourceGaze& s = g.source[k];
+        s.present = (data[5] & kSourcePresent[k]) != 0;
+        s.easing = (data[5] & kSourceEasing[k]) != 0;
+        s.state = data[6 + k] < kStateCount ? static_cast<PupilState>(data[6 + k]) : PupilState::None;
+        std::memcpy(s.gaze, data + 16 + 8 * k, 8);
+        if (s.present && !(std::isfinite(s.gaze[0]) && std::isfinite(s.gaze[1]))) return false;
+    }
+    out = g;
+    return true;
+}
+
+std::vector<uint8_t> encodeSources(const SourceGazes& gazes) {
+    std::vector<uint8_t> data(kSourcesSize, 0);
+    std::memcpy(data.data(), kSourcesMagic, 4);
+    data[4] = kSourcesVersion;
+    for (int k = 0; k < kCameraSourceCount; ++k) {
+        const SourceGaze& s = gazes.source[k];
+        if (!s.present) continue;
+        data[5] |= kSourcePresent[k] | (s.easing ? kSourceEasing[k] : 0);
+        data[6 + k] = static_cast<uint8_t>(s.state);
+        std::memcpy(data.data() + 16 + 8 * k, s.gaze, 8);
+    }
+    std::memcpy(data.data() + 8, &gazes.time, 8);
+    return data;
+}
+
+bool attachSources(const SourceGazes& gazes, Sample& sample) {
+    if (gazes.time != sample.time) return false;
+    sample.ownCame = true;
+    for (int k = 0; k < kCameraSourceCount; ++k) sample.own[k] = gazes.source[k];
     return true;
 }
 
@@ -366,12 +420,111 @@ const Overall& valveMain(const Result& result) {
     return valveSameMain(result) ? result.valveSame : result.valve;
 }
 
+const char* sourceName(GazeSource source) {
+    switch (source) {
+        case GazeSource::Eyeball: return "eyeball";
+        case GazeSource::Pupil: return "pupil";
+        case GazeSource::Valve: break;
+    }
+    return "valve";
+}
+
+SourceErrors sourceErrors(const Result& result, double unixTime) {
+    SourceErrors e;
+    e.unixTime = unixTime;
+    e.valvePlaces = result.valve.positions;
+    const Overall& valve = valveMain(result);
+    SourceError& v = e.source[static_cast<int>(GazeSource::Valve)];
+    v.measured = valve.positions > 0;
+    v.error = v.measured ? valve.error : NAN;
+    v.positions = valve.positions;
+    v.shared = valve.positions;
+    for (int k = 0; k < kCameraSourceCount; ++k) {
+        SourceError& s = e.source[k == static_cast<int>(CameraSource::Eyeball) ? static_cast<int>(GazeSource::Eyeball)
+                                                                                : static_cast<int>(GazeSource::Pupil)];
+        s.measured = result.ownPresent[k] && result.own[k].positions > 0;
+        if (!s.measured) continue;
+        s.error = result.own[k].error;
+        s.positions = result.own[k].positions;
+        for (const PositionScore& p : result.positions) s.shared += p.valve.counts() && p.own[k].counts() ? 1 : 0;
+    }
+    return e;
+}
+
+int recommendedSource(const SourceErrors& errors) {
+    const SourceError& valve = errors.source[static_cast<int>(GazeSource::Valve)];
+    if (errors.stale || !valve.measured || !std::isfinite(valve.error)) return -1;
+    int best = static_cast<int>(GazeSource::Valve);
+    double bestError = valve.error;
+    for (const GazeSource test : {GazeSource::Eyeball, GazeSource::Pupil}) {
+        const SourceError& s = errors.source[static_cast<int>(test)];
+        if (!s.measured || !std::isfinite(s.error)) continue;
+        // (a test source: clearly better than Valve, on nearly all of the places Valve was measured at)
+        const bool beats = valve.error - s.error >= kRecommendMarginDeg;
+        const bool covers = errors.valvePlaces > 0 && s.shared >= kRecommendShare * errors.valvePlaces - 1e-9;
+        if (beats && covers && s.error < bestError) {
+            best = static_cast<int>(test);
+            bestError = s.error;
+        }
+    }
+    return best;
+}
+
+JsonValue sourceErrorsJson(const SourceErrors& errors) {
+    JsonValue root;
+    root.type = JsonValue::Type::Object;
+    // (whole seconds: the JSON writer keeps 6 digits of other numbers)
+    root.set("time", JsonValue::makeNumber(static_cast<double>(std::llround(errors.unixTime)), true));
+    root.set("valve_places", JsonValue::makeNumber(errors.valvePlaces, true));
+    if (errors.stale) root.set("stale", JsonValue::makeBool(true));
+    for (int i = 0; i < kGazeSourceCount; ++i) {
+        const SourceError& s = errors.source[i];
+        JsonValue v;
+        v.type = JsonValue::Type::Object;
+        v.set("error_deg", s.measured ? number(s.error) : JsonValue::makeNull());
+        v.set("positions", JsonValue::makeNumber(s.measured ? s.positions : 0, true));
+        v.set("shared", JsonValue::makeNumber(s.measured ? s.shared : 0, true));
+        root.set(sourceName(static_cast<GazeSource>(i)), v);
+    }
+    return root;
+}
+
+SourceErrors sourceErrorsFromJson(const JsonValue& value) {
+    SourceErrors e;
+    const JsonValue* time = value.isObject() ? value.get("time") : nullptr;
+    if (time == nullptr || !time->isNumber() || !(time->number > 0)) return e;
+    // A count read back: a whole number of places, at most kPositionCount (else 0)
+    const auto count = [](const JsonValue* v) {
+        if (v == nullptr || !v->isNumber() || !(v->number >= 0) || v->number > kPositionCount) return 0;
+        return static_cast<int>(std::lround(v->number));
+    };
+    e.unixTime = time->number;
+    const JsonValue* stale = value.get("stale");
+    e.stale = stale != nullptr && stale->isBool() && stale->boolean;
+    e.valvePlaces = count(value.get("valve_places"));
+    for (int i = 0; i < kGazeSourceCount; ++i) {
+        const JsonValue* v = value.get(sourceName(static_cast<GazeSource>(i)));
+        if (v == nullptr || !v->isObject()) continue;
+        const JsonValue* error = v->get("error_deg");
+        SourceError& s = e.source[i];
+        s.positions = count(v->get("positions"));
+        s.shared = std::min(count(v->get("shared")), s.positions);
+        s.measured = error != nullptr && error->isNumber() && std::isfinite(error->number) && error->number >= 0 &&
+                     s.positions > 0;
+        s.error = s.measured ? error->number : NAN;
+        if (!s.measured) s.positions = s.shared = 0;
+    }
+    return e;
+}
+
 Result score(const std::vector<Row>& rows) {
     Result result;
     std::vector<double> vdx[kPositionCount], vdy[kPositionCount], verr[kPositionCount];
     std::vector<double> pdx[kPositionCount], pdy[kPositionCount], perr[kPositionCount];
     std::vector<double> sdx[kPositionCount], sdy[kPositionCount], serr[kPositionCount];
     std::vector<double> gdx[kPositionCount], gdy[kPositionCount], gerr[kPositionCount];
+    std::vector<double> odx[kCameraSourceCount][kPositionCount], ody[kCameraSourceCount][kPositionCount],
+        oerr[kCameraSourceCount][kPositionCount];
     for (int i = 0; i < kPositionCount; ++i) {
         result.positions[i].target = kPositions[i];
         targetGaze(kPositions[i], result.positions[i].gaze);
@@ -379,6 +532,10 @@ Result score(const std::vector<Row>& rows) {
     for (const Row& row : rows) {
         if (row.sample.mapped) result.mapped = true;
         if (row.sample.guarded) result.guardSeen = true;
+        if (row.sample.ownCame) {
+            result.ownSeen = true;
+            for (int k = 0; k < kCameraSourceCount; ++k) result.ownPresent[k] |= row.sample.own[k].present;
+        }
         if (!row.scored || row.position < 0 || row.position >= kPositionCount) continue;
         PositionScore& p = result.positions[row.position];
         const int state = static_cast<int>(row.sample.pupilState);
@@ -409,17 +566,35 @@ Result score(const std::vector<Row>& rows) {
             sdy[row.position].push_back(vdy[row.position].back());
             serr[row.position].push_back(verr[row.position].back());
         }
+        // Each eye-camera source's own gaze by the pupils' rules: with its maps, from both eyes, not easing (the one
+        // not in use starts cold when the check is first seen: its first samples are Valve's standing in or easing)
+        if (row.sample.ownCame) {
+            for (int k = 0; k < kCameraSourceCount; ++k) {
+                const SourceGaze& own = row.sample.own[k];
+                if (!own.present || own.state != PupilState::Pupil || own.easing) continue;
+                const double gaze[2] = {own.gaze[0] * 45.0, own.gaze[1] * 45.0};
+                odx[k][row.position].push_back(gaze[0] - p.gaze[0]);
+                ody[k][row.position].push_back(gaze[1] - p.gaze[1]);
+                oerr[k][row.position].push_back(angleBetween(gaze, p.gaze));
+            }
+        }
     }
     for (int i = 0; i < kPositionCount; ++i) {
         result.positions[i].valve = scoreOf(vdx[i], vdy[i], verr[i]);
         result.positions[i].valveSame = scoreOf(sdx[i], sdy[i], serr[i]);
         result.positions[i].pupil = scoreOf(pdx[i], pdy[i], perr[i]);
         result.positions[i].guarded = scoreOf(gdx[i], gdy[i], gerr[i]);
+        for (int k = 0; k < kCameraSourceCount; ++k) {
+            result.positions[i].own[k] = scoreOf(odx[k][i], ody[k][i], oerr[k][i]);
+        }
     }
     result.valve = overallOf(result, &PositionScore::valve);
     result.valveSame = overallOf(result, &PositionScore::valveSame);
     result.pupil = overallOf(result, &PositionScore::pupil);
     result.guarded = overallOf(result, &PositionScore::guarded);
+    for (int k = 0; k < kCameraSourceCount; ++k) {
+        result.own[k] = overallOf(result, [k](const PositionScore& p) -> const SourceScore& { return p.own[k]; });
+    }
     result.missing = missingOf(rows);
     return result;
 }
@@ -505,6 +680,9 @@ Tick Session::tick(double now, double unixNow) {
     tick.yawDeg = kPositions[index].yawDeg;
     tick.pitchDeg = kPositions[index].pitchDeg;
     tick.progress = std::clamp(1.0 - (now - shownAt_[index]) / kHoldSec, 0.0, 1.0);
+    // Which place of the run this is, all the while it is shown (below the ring: TargetCount)
+    tick.countStep = step + 1;
+    tick.countOf = kPositionCount;
     return tick;
 }
 
@@ -572,6 +750,19 @@ std::string recordJson(const View& view, const double* shownAt, double startedAt
                                                   "offset), before smoothing and the gaze scale, on Valve's samples; "
                                                   "valve is then Valve's own, without the guard"));
     }
+    if (result.ownSeen) {
+        plan.set("eyeball_source", JsonValue::makeString("combined gaze as gaze_source eyeball works it out (its own "
+                                                         "maps), before smoothing and the gaze scale, only while both "
+                                                         "eyes give it and it is not easing from another source"));
+        plan.set("pupil_source", JsonValue::makeString("combined gaze as gaze_source pupil works it out (its own maps), "
+                                                       "before smoothing and the gaze scale, only while both eyes give "
+                                                       "it and it is not easing from another source"));
+    }
+    plan.set("sources", JsonValue::makeString("the Eye fit tab's cards: valve is valve_main, eyeball and pupil the "
+                                              "sources' own (null without their maps); shared = places Valve also "
+                                              "counted at (on every counted sample); recommended = the lowest error, "
+                                              "a test source only if it beats valve by 0.5 deg or more and shared "
+                                              ">= 80% of valve_places"));
     root.set("plan", plan);
     const auto source = [](const SourceScore& s) {
         JsonValue v;
@@ -607,6 +798,10 @@ std::string recordJson(const View& view, const double* shownAt, double startedAt
         v.set("valve_same", source(p.valveSame));
         v.set("pupil", source(p.pupil));
         if (result.guardSeen) v.set("guarded", source(p.guarded));
+        if (result.ownSeen) {
+            v.set("eyeball_source", source(p.own[static_cast<int>(CameraSource::Eyeball)]));
+            v.set("pupil_source", source(p.own[static_cast<int>(CameraSource::Pupil)]));
+        }
         positions.items.push_back(v);
     }
     root.set("positions", positions);
@@ -627,6 +822,20 @@ std::string recordJson(const View& view, const double* shownAt, double startedAt
     root.set("valve_main", JsonValue::makeString(valveSameMain(result) ? "valve_same" : "valve"));
     root.set("pupil", overall(result.pupil));
     if (result.guardSeen) root.set("guarded", overall(result.guarded));
+    if (result.ownSeen) {
+        root.set("eyeball_source", overall(result.own[static_cast<int>(CameraSource::Eyeball)]));
+        root.set("pupil_source", overall(result.own[static_cast<int>(CameraSource::Pupil)]));
+    }
+    // The three sources as the Eye fit tab's cards show them, and the one recommended (null: none)
+    {
+        const SourceErrors errors = sourceErrors(result, view.endUnix);
+        JsonValue sources = sourceErrorsJson(errors);
+        const int recommended = recommendedSource(errors);
+        sources.set("recommended", recommended >= 0
+                                       ? JsonValue::makeString(sourceName(static_cast<GazeSource>(recommended)))
+                                       : JsonValue::makeNull());
+        root.set("sources", sources);
+    }
     JsonValue states;
     states.type = JsonValue::Type::Object;
     for (int s = 0; s < kStateCount; ++s) states.set(stateNames[s], JsonValue::makeNumber(result.states[s], true));
@@ -765,6 +974,7 @@ bool Receiver::open(const std::string& path, std::string& error) {
 void Receiver::close() {
     rawWaiting_ = false;
     hasPending_ = false;
+    sourcesWaiting_ = false;
     if (fd_ < 0) return;
     ::close(fd_);
     ::unlink(path_.c_str());
@@ -775,16 +985,20 @@ size_t Receiver::poll(std::vector<Sample>& out) {
     if (fd_ < 0) return 0;
     size_t added = 0;
     // (a datagram bigger than the biggest known is cut to the buffer's size, so its size is never a known one)
-    uint8_t buffer[std::max({kSampleSize, kGuardSize, kRawSize}) + 8];
+    uint8_t buffer[std::max({kSampleSize, kGuardSize, kRawSize, kSourcesSize}) + 8];
     for (;;) {
         const ssize_t n = ::recv(fd_, buffer, sizeof(buffer), 0);
         if (n < 0) break;  // EAGAIN: nothing more waiting
-        // The raw values (FEOR) and the gaze guard's (FEOG) come just before their sample's datagram, in either
-        // order: each kept for it, and put on it only when its time is the same
+        // The raw values (FEOR), the gaze guard's (FEOG) and the eye-camera sources' gazes (FEOS) come just before
+        // their sample's datagram, in any order: each kept for it, and put on it only when its time is the same
         Guard guard;
         if (decodeGuard(buffer, static_cast<size_t>(n), guard)) {
             pending_ = guard;
             hasPending_ = true;
+            continue;
+        }
+        if (decodeSources(buffer, static_cast<size_t>(n), sources_)) {
+            sourcesWaiting_ = true;
             continue;
         }
         double time = 0.0;
@@ -799,6 +1013,8 @@ size_t Receiver::poll(std::vector<Sample>& out) {
             hasPending_ = false;
             if (rawWaiting_ && rawTime_ == sample.time) sample.raw = raw_;
             rawWaiting_ = false;
+            if (sourcesWaiting_) attachSources(sources_, sample);
+            sourcesWaiting_ = false;
             out.push_back(sample);
             ++added;
         }

@@ -52,6 +52,7 @@ const EXACT: &[(&str, &str)] = &[
     ("保存してるデータを消しているところ（終わるまで待ってね）", "Deleting saved data (wait until it's done)"),
     ("delete は rec か calib_images で", "delete takes rec or calib_images"),
     ("source は auto か dsp か grab で", "source must be auto, dsp or grab"),
+    ("glints on の秒数は 1 から 60 で", "glints on takes a whole number of seconds from 1 to 60"),
     ("映像のもらい方を変えた", "Changed how the eye video is taken"),
 ];
 
@@ -355,6 +356,7 @@ mod tests {
             crate::stored::START_DELETING,
             crate::stored::DELETE_BAD_KIND,
             crate::status::SOURCE_BAD_VALUE,
+            crate::status::GLINTS_ON_BAD_VALUE,
             "映像のもらい方を変えた",
             "映像のもらい方を変えた。dsp_service から目のカメラのバッファをもらうところ",
             "映像のもらい方を変えた。パネルの「目のカメラ」タブで、目のカメラの道具を入れてね",

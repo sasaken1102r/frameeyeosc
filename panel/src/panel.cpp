@@ -54,10 +54,6 @@ constexpr double kRowH = 64;
 constexpr double kRowGap = 2;
 constexpr double kCaptionRowH = 84;
 constexpr double kControlH = 52;
-/** The Eye fit tab's status card at its tallest (the title and six lines of a failure's text). */
-constexpr double kFitCardMaxH = 184;
-/** ...and folded to one line while "Fine-tune" is open. */
-constexpr double kFitCardCompactH = 50;
 /** The raw openness range drawn in the lid mark bars. */
 constexpr double kLidScaleMax = 1.2;
 // The version history (in place of the Advanced tab): a title row, then the rows, scrolled within the card
@@ -237,6 +233,20 @@ LineMark splitMark(const std::string& text, std::string& rest) {
     }
     rest = text;
     return LineMark::None;
+}
+
+/**
+ * The Valve raw dot's plus sign (gaze_debug_dots_valve_raw), 12 px across, for its switch and legend.
+ * @param cr the cairo context
+ * @param cx its middle, x
+ * @param cy its middle, y
+ * @param c its colour
+ */
+void drawValveRawMark(cairo_t* cr, double cx, double cy, Color c) {
+    cairo_set_source_rgb(cr, c.r, c.g, c.b);
+    cairo_rectangle(cr, cx - 6, cy - 2, 12, 4);
+    cairo_rectangle(cr, cx - 2, cy - 6, 4, 12);
+    cairo_fill(cr);
 }
 
 /**
@@ -1104,6 +1114,10 @@ PanelHit EyePanel::pointerDown(double x, double y, double now) {
         hit.action == PanelAction::FitReset) {
         centerCleared_ = false;
     }
+    // The Eye fit tab's "..." menu closes with any press but its sound switch (which says its state)
+    const bool soundSwitch = hit.action == PanelAction::SetBool && hit.key != nullptr &&
+                             std::string(hit.key) == key::kFitSounds;
+    if (fitMenu_ && hit.action != PanelAction::None && !soundSwitch) fitMenu_ = false;
     switch (hit.action) {
         case PanelAction::PreviewOpen:
             // (pressed again while it is open: it closes)
@@ -1149,6 +1163,8 @@ PanelHit EyePanel::pointerDown(double x, double y, double now) {
         case PanelAction::Tab:
             setTab(static_cast<PanelTab>(hit.arg));
             fitHelp_ = false;
+            fitMenu_ = false;
+            gazeRow_ = -1;
             closeExtrasFlow();
             closeAppsList();
             closeContrib();
@@ -1358,6 +1374,15 @@ PanelHit EyePanel::pointerDown(double x, double y, double now) {
         case PanelAction::FitHelp:
             fitHelp_ = hit.arg != 0;
             return {};
+        case PanelAction::FitMenu:
+            fitMenu_ = hit.arg != 0;
+            return {};
+        case PanelAction::GazeSourcePick:
+            // Only shown in the detail panel: its button there switches to it
+            if (hit.arg < 0 || hit.arg >= gaze_measure::kGazeSourceCount) return {};
+            gazeRow_ = hit.arg;
+            gazeRowChosen_ = -1;
+            return {};
         case PanelAction::PortEnter:
             // The main output's port: the keypad, starting with the port now (not drawn while it is locked)
             openPortEntry(KeypadFor::Port, hit.arg);
@@ -1525,6 +1550,7 @@ PanelHit EyePanel::pointerDown(double x, double y, double now) {
             if (shown->tab == PanelTab::EyeFit) {
                 fitHelp_ = false;
                 fitDetails_ = false;
+                fitMenu_ = false;
             }
             rowFlash_ = shown->row;
             rowFlashUntil_ = now + kRowFlashSec;
@@ -2263,13 +2289,13 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
         pen.text(x1 - pen.measure(oneEye, size, false), 430 + g, oneEye, size, kText);
     }
     /**
-     * A gaze pad: crosshair, a circle at half range, the raw gaze as a ring and the sent gaze as a dot, seen the way
-     * the user looks (+x right, +y up).
+     * A gaze pad: crosshair, a circle at half range, the gaze before smoothing as a ring (the gaze source in use's own,
+     * gazeBeforeSmoothing) and the sent gaze as a dot, seen the way the user looks (+x right, +y up).
      */
     const auto gazePad = [&](double bx, double by, double box, const Pair& raw, const Pair& sent, Color dot) {
         const double cx = bx + box / 2;
         const double cy = by + box / 2;
-        const bool hasRaw = live && s.hasRaw && raw.valid();
+        const bool hasRaw = live && (s.hasRaw || s.hasSourceRaw) && raw.valid();
         const bool hasSent = live && s.hasSent && sent.valid();
         const double scale = box / 164;
         fillRounded(pen, bx, by, box, box, 12, kBg);
@@ -2321,23 +2347,32 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
                           ((setup != eyecam::SetupScreen::Camera && setup != eyecam::SetupScreen::Done) ||
                            eyecam::toolNotice(m.eyecam.status, m.eyecam.password) != eyecam::ToolNotice::None);
     const bool readyCard = m.eyecam.visible && m.eyecam.readyNotice;
-    const bool setupCard = !failure && (nextCard || readyCard);
+    // (the guest eye test's hold waiting for the headset to come off: its card there instead, before everything)
+    const bool releaseCard = guestReleaseCardShown(m);
+    const bool setupCard = releaseCard || (!failure && (nextCard || readyCard));
     // Each eye's own pad while the eyes move separately; one pad for the shared gaze otherwise
     const bool perEye = SettingsView(m).flag(key::kIndependentEyes);
     const StatusLayout gazeRows = statusLayout(more, slowRow, perEye, setupCard);
     if (perEye) {
-        // The legend on the title line: ring = raw, the two eye colors = sent
+        // The legend on the title line: ring = before smoothing, the two eye colors = sent (smaller if it would
+        // reach the title)
         if (oneEye == nullptr) {
-            const double sentW = pen.measure(t.legendSent, 14, false);
-            const double rawW = pen.measure(t.legendRaw, 14, false);
+            const double room = x1 - x0 - pen.measure(t.gazeTitle, 15, true) - 14 - 14 - 12 - 18 - 14 - 8;
+            double size = 14;
+            while (size > 10 && pen.measure(t.legendSent, size, false) + pen.measure(t.legendBeforeSmoothing, size,
+                                                                                      false) > room) {
+                size -= 1;
+            }
+            const double sentW = pen.measure(t.legendSent, size, false);
+            const double rawW = pen.measure(t.legendBeforeSmoothing, size, false);
             double lx = x1 - sentW;
-            pen.text(lx, 430 + g, t.legendSent, 14, kText);
+            pen.text(lx, 430 + g, t.legendSent, size, kText);
             lx -= 14;
             drawDot(cr, lx, 425 + g, 5, kDotRight);
             lx -= 12;
             drawDot(cr, lx, 425 + g, 5, kDotLeft);
             lx -= 18 + rawW;
-            pen.text(lx, 430 + g, t.legendRaw, 14, kText);
+            pen.text(lx, 430 + g, t.legendBeforeSmoothing, size, kText);
             lx -= 14;
             drawRing(cr, lx, 425 + g, 6, 2, kText);
         }
@@ -2348,7 +2383,8 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
             // The left eye on the left, as the user sees it (not mirrored)
             const double bx = eye == 0 ? x0 : x1 - box;
             pen.text(bx + 2, 456 + g, labels[eye], 15, kText, true);
-            const bool hasSent = gazePad(bx, 464 + g, box, s.rawGazeEye[eye], s.sentGazeEye[eye], colors[eye]);
+            const bool hasSent =
+                gazePad(bx, 464 + g, box, gazeBeforeSmoothing(s, eye), s.sentGazeEye[eye], colors[eye]);
             const std::string xy = hasSent ? xyText(s.sentGazeEye[eye]) : "—";
             // (the right eye's against the column's right edge: the boxes get small with many destinations)
             const double xySize = fitSize(pen, xy, 14, 10, box, false);
@@ -2362,8 +2398,9 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
         const double box = gazeRows.box;
         const double bx = x0;
         const double by = 444 + g;
-        gazePad(bx, by, box, s.gaze, s.sentGaze, kAccent);
-        const bool hasRaw = live && s.hasRaw && s.gaze.valid();
+        const Pair& before = gazeBeforeSmoothing(s, -1);
+        gazePad(bx, by, box, before, s.sentGaze, kAccent);
+        const bool hasRaw = live && (s.hasRaw || s.hasSourceRaw) && before.valid();
         const bool hasSent = live && s.hasSent && s.sentGaze.valid();
         const double lx = bx + box + 18;
         // The legend beside the box, its four lines closer together when moved down (above the bottom row, or the
@@ -2371,9 +2408,10 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
         const double first = gazeRows.legendFirst;
         const double k = gazeRows.legendK;
         drawRing(cr, lx + 9, first - 6, 8, 2.5, kText);
-        pen.text(lx + 26, first, t.legendRaw, 15, kText);
-        pen.text(lx, first + 26 * k, hasRaw ? xyText(s.gaze) : "—",
-                 fitSize(pen, xyText(s.gaze), 15, 11, x1 - lx, false), kTextMuted);
+        pen.text(lx + 26, first, t.legendBeforeSmoothing,
+                 fitSize(pen, t.legendBeforeSmoothing, 15, 11, x1 - lx - 26, false), kText);
+        pen.text(lx, first + 26 * k, hasRaw ? xyText(before) : "—",
+                 fitSize(pen, xyText(before), 15, 11, x1 - lx, false), kTextMuted);
         drawDot(cr, lx + 9, first + 64 * k, 7, kAccent);
         pen.text(lx + 26, first + 70 * k, t.legendSent, 15, kText);
         pen.text(lx, first + 96 * k, hasSent ? xyText(s.sentGaze) : "—",
@@ -2381,9 +2419,19 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
     }
 
     // One red message at the bottom: the panel's own failure first, then why frameeyeosc can't read the eye tracker,
-    // then its config error
+    // then its config error; the guest eye test's hold before them, in orange (a press refused meanwhile: in red)
+    // (after the test, until the headset is off: the card instead, with the owner's release)
     std::string message;
-    if (m.panelErrorBroken) {
+    Color messageColor = kDanger;
+    const bool held = m.guestHeldHere || (s.running ? s.guestHold : m.guestMarker);
+    if (releaseCard) {
+        // (the card)
+    } else if (held && m.guestRefusedShown) {
+        message = t.guestHeldRefusedRunning;
+    } else if (held) {
+        message = t.guestHeldLine;
+        messageColor = kWarning;
+    } else if (m.panelErrorBroken) {
         message = t.errConfigBroken;
     } else if (!m.panelError.empty()) {
         message = std::string(t.errWrite) + m.panelError;
@@ -2402,9 +2450,11 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
     const bool shared = !message.empty() || setupCard || notice;
     const double square = 44;
     const double right = shared ? x1 - square - 8 : x1;
-    if (!message.empty()) {
+    if (releaseCard) {
+        drawGuestReleaseCard(pen, t, m, x0, right);
+    } else if (!message.empty()) {
         const std::vector<std::string> lines = wrapText(pen, message, 15, true, right - x0, 2);
-        for (size_t i = 0; i < lines.size(); ++i) pen.text(x0, 636 + i * 22, lines[i], 15, kDanger, true);
+        for (size_t i = 0; i < lines.size(); ++i) pen.text(x0, 636 + i * 22, lines[i], 15, messageColor, true);
     } else if (setupCard) {
         drawSetupNotice(pen, t, m, setup, x0, right);
     } else {
@@ -2414,6 +2464,45 @@ void EyePanel::drawStatus(const Pen& pen, const UiText& t, const PanelModel& m) 
         drawPreviewButton(pen, t, x1 - square, 670 - square, square, square, false);
     } else {
         drawPreviewButton(pen, t, x0, 626, x1 - x0, 44, true);
+    }
+}
+
+void EyePanel::drawGuestReleaseCard(const Pen& pen, const UiText& t, const PanelModel& m, double x0, double x1) {
+    const double h = 80;
+    const double y = 670 - h;
+    const double w = x1 - x0;
+    const double textW = w - 36;
+    // Confirming (owner only): the question and two buttons
+    if (m.guestReleaseAsk && !m.guestReleasing) {
+        fillRounded(pen, x0, y, w, h, 16, kWarningTint);
+        strokeRounded(pen, x0, y, w, h, 16, kWarning, 2);
+        pen.text(x0 + 14, y + 24, t.guestReleaseConfirmTitle,
+                 fitSize(pen, t.guestReleaseConfirmTitle, 14, 10, w - 28, true), kWarning, true);
+        const double gap = 8;
+        const double bw = (w - 28 - gap) / 2;
+        drawButton(pen, x0 + 14, y + 34, bw, 36, t.guestReleaseCancel, {PanelAction::GuestReleaseCancel, nullptr, 0},
+                   true, false, 15);
+        drawButton(pen, x0 + 14 + bw + gap, y + 34, bw, 36, t.guestReleaseConfirm,
+                   {PanelAction::GuestReleaseConfirm, nullptr, 0}, true, true, 15);
+        return;
+    }
+    // What is held until when, and the press for the owner (a press refused meanwhile: said in red instead); once
+    // confirmed, that it is being ended
+    const PanelHit hit {PanelAction::GuestReleaseAsk, nullptr, 0};
+    const bool usable = !m.guestReleasing;
+    const int pointer = usable ? pointerState(hit) : 0;
+    fillRounded(pen, x0, y, w, h, 16, pointer > 0 ? kControlHover : kWarningTint);
+    strokeRounded(pen, x0, y, w, h, 16, kWarning, 1.5);
+    pen.text(x0 + 14, y + 22, t.guestReleaseTitle, fitSize(pen, t.guestReleaseTitle, 14, 10, textW, true), kWarning,
+             true);
+    const char* wait = m.guestRefusedShown ? t.guestHeldRefused : t.guestReleaseWait;
+    pen.text(x0 + 14, y + 45, wait, fitSize(pen, wait, 15, 10, textW, true), m.guestRefusedShown ? kDanger : kText,
+             true);
+    const char* ask = m.guestReleasing ? t.guestReleasing : t.guestReleaseAsk;
+    pen.text(x0 + 14, y + 67, ask, fitSize(pen, ask, 13, 9, textW, false), kTextMuted);
+    if (usable) {
+        drawChevron(pen, x1 - 18, y + h / 2, 12, 2.5, kWarning);
+        addButton(hit, x0, y, w, h, true);
     }
 }
 
@@ -3114,6 +3203,11 @@ std::string extraReasonText(const UiText& t, const std::string& reason) {
         return t.reasonOverLimit;
     }
     return reason;
+}
+
+bool guestReleaseCardShown(const PanelModel& m) {
+    if (m.guestHeldHere) return false;
+    return m.status.running ? m.status.guestHold && m.status.guestHoldUntilOff : m.guestMarker;
 }
 
 StatusLayout statusLayout(int more, bool slow, bool perEye, bool setupCard) {
@@ -3960,290 +4054,696 @@ void EyePanel::drawButton(const Pen& pen, double x, double y, double w, double h
     addButton(hit, x, y, w, h, usable);
 }
 
+namespace {
+
+/**
+ * A Unix time as the local clock shows it, "12/13 21:10" (no leading zero on the month: "1/05").
+ * @param unixTime seconds
+ * @return the stamp
+ */
+std::string shortStamp(double unixTime) {
+    const std::time_t when = static_cast<std::time_t>(std::floor(unixTime));
+    std::tm local {};
+    localtime_r(&when, &local);
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%m/%d %H:%M", &local);
+    return stamp[0] == '0' ? stamp + 1 : stamp;
+}
+
+// The Eye fit tab: the fit box at the top, "Gaze source" (or "Fine-tune") under it, the footer at the card's bottom
+constexpr double kFitBoxPad = 12;      ///< the fit box's margin above and below its row
+constexpr double kFitBoxButtonH = 48;  ///< its buttons' height
+constexpr double kFitFooterH = 44;     ///< the footer's buttons' height
+constexpr double kFitFooterY = kContentY + kContentH - 16 - kFitFooterH;  ///< ...their top
+constexpr double kGazeHeaderH = 34;    ///< "Gaze source"'s header row
+constexpr double kGazeRowGap = 8;      ///< between its rows
+constexpr double kGazeBarMaxDeg = 6;   ///< a bar's full length
+
+/**
+ * A + (good point) or a - (weak point) drawn before a line: blue and orange, but the marks say it, not the colour; drawn,
+ * not a glyph, so every font has them.
+ */
+void drawPointMark(cairo_t* cr, double cx, double cy, bool good) {
+    const Color markColor = good ? kSnap : kWarning;
+    cairo_set_source_rgb(cr, markColor.r, markColor.g, markColor.b);
+    cairo_set_line_width(cr, 2);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_move_to(cr, cx - 4.5, cy);
+    cairo_line_to(cr, cx + 4.5, cy);
+    if (good) {
+        cairo_move_to(cr, cx, cy - 4.5);
+        cairo_line_to(cr, cx, cy + 4.5);
+    }
+    cairo_stroke(cr);
+}
+
+}  // namespace
+
 void EyePanel::drawEyeFit(const Pen& pen, const UiText& t, const PanelModel& m, const SettingsView& v) {
+    const gaze_fit::View& fit = m.fit;
+    // While it runs, only "look at the dot" and "Stop": the dots show in front of this panel (and the help page and the
+    // "..." menu, if they were open, are closed: a re-wear fit can start by itself)
+    if (fitRunning(fit)) {
+        centerCleared_ = false;
+        fitHelp_ = false;
+        fitMenu_ = false;
+        drawEyeFitRunning(pen, t, fit);
+        return;
+    }
+    // The gaze error check started from "Gaze source": its run screen in the tab's place (another tab stops it); once
+    // it ends the rows show its numbers (no result screen here: the Advanced tab keeps that one)
+    if (m.measure.phase == gaze_measure::Phase::Countdown || m.measure.phase == gaze_measure::Phase::Running) {
+        fitMenu_ = false;
+        drawMeasureRun(pen, t);
+        return;
+    }
+    // "Measure IPD": its page while it is open (it closes when a fit starts)
+    if (m.ipd.phase != ipd_screen::Phase::Closed) {
+        fitMenu_ = false;
+        drawIpd(pen, t, m.ipd);
+        return;
+    }
+    // "What each button does": its page in place of the tab's content, until "Back" (or another tab)
+    if (fitHelp_) {
+        fitMenu_ = false;
+        drawEyeFitHelp(pen, t);
+        return;
+    }
+    const size_t firstButton = buttons_.size();
+    // The fit first (one box), then where the gaze comes from, then the footer; "Fine-tune" (from the "..." menu) takes
+    // "Gaze source"'s place while it is open, with "Back" at its top
+    double y = kContentY + 14;
+    y += drawFitBox(pen, t, m, v, y) + 14;
+    const double footerY = kFitFooterY;
+    pen.color(kDivider);
+    cairo_rectangle(pen.cr, kInnerX, footerY - 12, kInnerRight - kInnerX, 1);
+    cairo_fill(pen.cr);
+    if (fitDetails_) {
+        const double h = 40;
+        const double backW = pen.measure(t.fitHelpBack, 16, true) + 40;
+        drawButton(pen, kInnerX, y, backW, h, t.fitHelpBack, {PanelAction::FitDetails, nullptr, 0}, true, false, 16);
+        const double pagesW = 190;
+        const double titleX = kInnerX + backW + 16;
+        pen.text(titleX, centerBaseline(y, h, 18), t.fitDetails,
+                 fitSize(pen, t.fitDetails, 18, 13, kInnerRight - pagesW - 16 - titleX, true), kText, true);
+        drawSegmented(pen, kInnerRight - pagesW, y, pagesW, h,
+                      {{t.detailsGaze, {PanelAction::FitDetailsPage, nullptr, 0}},
+                       {t.detailsLids, {PanelAction::FitDetailsPage, nullptr, 1}}},
+                      fitDetailsPage_, 18);
+        y += h + 10;
+        if (fitDetailsPage_ == 0) {
+            drawEyeFitGaze(pen, t, v, eyeballNow(v, m.status) == EyeballNow::InUse, false, y);
+        } else {
+            drawEyeFitLids(pen, t, v, fitInConfig(v), false, y);
+        }
+    } else {
+        drawGazeSources(pen, t, m, v, y, footerY - 22);
+    }
+    drawFitFooter(pen, t, m, footerY);
+    if (fitMenu_) drawFitMenu(pen, t, m, v, footerY, firstButton);
+}
+
+double EyePanel::drawFitBox(const Pen& pen, const UiText& t, const PanelModel& m, const SettingsView& v, double y) {
     using gaze_fit::Mode;
     using gaze_fit::Phase;
     const gaze_fit::View& fit = m.fit;
     const FitInConfig saved = fitInConfig(v);
     const bool anyFitted = saved.gazeFitted || saved.lidsFitted[0] || saved.lidsFitted[1];
-    double y = kRowTop;
-    const double cy = (kRowH - kControlH) / 2;
     const bool anyLocked = fitKeysLocked(v);
-    const bool busy = fitRunning(fit);
-    // While it runs, only "look at the dot" and "Stop": the dots show in front of this panel (and the help page, if it
-    // was open, is closed: a re-wear fit can start by itself)
-    if (busy) {
-        centerCleared_ = false;
-        fitHelp_ = false;
-        drawEyeFitRunning(pen, t, fit);
-        return;
-    }
-    // "What each button does": its page in place of the tab's content, until "Back" (or another tab)
-    if (fitHelp_) {
-        drawEyeFitHelp(pen, t);
-        return;
-    }
     // (not while the eye cameras calibrate: the user looks where its steps say, up and down too)
     const bool camerasCalibrating = eyecam::calibrationUnderWay(m.eyecam);
     const bool canRun = m.status.running && !anyLocked && !camerasCalibrating;
     const AutoRecenter rewear = autoRecenter(m.config);
-
-    // The one button to press: fit (again); and the re-wear fit (the middle dot), the one auto_recenter runs by itself
-    // when the headset is put on (see auto_recenter.h)
-    // Under "Re-center only", as wide, its counterpart: what the re-center wrote taken out again (the headset's own
-    // gaze centre passed on as it is), only while there is one
-    const std::vector<std::string> centerKeys = centerCorrection(v);
-    {
-        drawRowLabel(pen, t, y, kRowH, t.rowFit, eyeballGazeInConfig(v) ? t.hintFitEyeball : t.hintFit, false);
-        const double gap = 12;
-        const double smallW = std::max({190.0, pen.measure(t.fitCenterOnly, 19, true) + 32,
-                                        pen.measure(t.fitCenterClear, 17, true) + 32});
-        const double bigW = kControlW - smallW - gap;
-        drawButton(pen, kControlX, y + cy, bigW, kControlH, anyFitted ? t.fitAgain : t.fitStart,
-                   {PanelAction::FitStart, nullptr, 0}, canRun, true);
-        drawButton(pen, kControlX + bigW + gap, y + cy, smallW, kControlH, t.fitCenterOnly,
-                   {PanelAction::FitCenter, nullptr, 0}, canRun, false);
-        y += kRowH + kRowGap;
-        const double clearH = 42;
-        drawButton(pen, kControlX + bigW + gap, y, smallW, clearH, t.fitCenterClear,
-                   {PanelAction::FitCenterClear, nullptr, 0}, !centerKeys.empty(), false, 17);
-        y += clearH + 8;
-    }
-    // What is going on, right under the buttons: how it works, the result (with "Reset"), or why it stopped. As tall as
-    // its lines need (up to kFitCardMaxH, for a failure's longer text). After a fit, one line under "Fitted": what is
-    // fitted (the values themselves are under "Fine-tune")
-    {
-        const bool compact = fitDetails_;
-        const double x0 = kInnerX;
-        const double x1 = kInnerRight;
-        std::string title;
-        std::vector<std::string> paragraphs;
-        bool error = false;
-        bool check = false;
-        bool reset = false;
-        bool failed = false;  // it failed (not stopped): its record's bar under the box
-        switch (fit.phase) {
-            case Phase::Settling:
-            case Phase::Capturing:
-            case Phase::Reopen: break;  // drawn by drawEyeFitRunning
-            case Phase::Failed:
-                if (fitStopped(fit)) {
-                    // Stopped by the user: why, not an error
-                    title = failureText(t, fit);
-                    paragraphs.push_back(t.fitUnchanged);
-                    // Re-centering by itself, stopped by the dashboard SteamVR opened (or the user did): it tries again
-                    if (fit.failure == gaze_fit::Failure::DashboardOpened && m.fitRetry) {
-                        paragraphs.push_back(t.fitRetryAfterDashboard);
-                    }
-                    break;
+    const double x0 = kInnerX;
+    const double x1 = kInnerRight;
+    const double padX = 14;
+    // How it stands, in short beside the title; what more there is to say, in lines under the row (the box grows)
+    std::string status;
+    Color statusColor = kTextMuted;
+    bool check = false;
+    std::vector<std::string> more;
+    bool failed = false;  // it failed (not stopped): its record's button and "Reset" beside the lines
+    switch (fit.phase) {
+        case Phase::Settling:
+        case Phase::Capturing:
+        case Phase::Reopen: break;  // drawn by drawEyeFitRunning
+        case Phase::Failed:
+            if (fitStopped(fit)) {
+                // Stopped by the user: why, not an error
+                status = failureText(t, fit);
+                more.push_back(t.fitUnchanged);
+                // Re-centering by itself, stopped by the dashboard SteamVR opened (or the user did): it tries again
+                if (fit.failure == gaze_fit::Failure::DashboardOpened && m.fitRetry) {
+                    more.push_back(t.fitRetryAfterDashboard);
                 }
-                error = true;
-                failed = true;
-                title = t.fitFailed;
-                paragraphs.push_back(failureText(t, fit));
-                // The numbers behind it (what was measured against what was needed), for asking for help
-                if (const std::string detail = failureDetailText(t, fit); !detail.empty()) paragraphs.push_back(detail);
                 break;
-            case Phase::Idle:
-            case Phase::Done:
-                if (centerCleared_ && std::fabs(saved.values.offsetX) < 1e-9 && std::fabs(saved.values.offsetY) < 1e-9) {
-                    // "Clear center correction" was the last thing done: what it did, and (re-centering when put on,
-                    // which needs a gaze fit to go on) that it comes back then
-                    check = true;
-                    reset = anyFitted;
-                    title = t.fitCenterCleared;
-                    if (rewear == AutoRecenter::Center && saved.gazeFitted) paragraphs.push_back(t.fitCenterClearedRewear);
-                } else if (anyFitted) {
-                    check = true;
-                    reset = true;
-                    // Right after re-centering, that; otherwise "Fitted", with when the last whole fit was (from the
-                    // records) once that is known. An eye the eye camera stood in for is told in the fit's log and
-                    // record (fillFitResult), not here
-                    if (fit.phase == Phase::Done && fit.mode == Mode::Center) {
-                        title = t.fitDoneCenter;
-                    } else if (m.records.lastWholeFit > 0) {
-                        const std::time_t when = static_cast<std::time_t>(std::floor(m.records.lastWholeFit));
-                        std::tm local {};
-                        localtime_r(&when, &local);
-                        char stamp[32];
-                        std::strftime(stamp, sizeof(stamp), "%m/%d %H:%M", &local);
-                        // (no leading zero on the month: "11/15", "1/05")
-                        title = formatText(t.fitDoneAtFormat, stamp[0] == '0' ? stamp + 1 : stamp);
-                    } else {
-                        title = t.fitDone;
-                    }
-                    // What is fitted, in one line (the eyelids per eye: a first whole fit with an eye the eye camera
-                    // stood in for fits only the other one)
-                    // With the eyeball source chosen, a last whole fit that kept its old map (or made none) says so
-                    // instead: the eyeball's gaze is not fitted to this fit (frameeyeosc's journal has the numbers)
-                    const std::string kept = eyeballGazeInConfig(v) && m.status.running
-                                                 ? eyeballMapLine(t, m.status.eyeballMap)
-                                                 : std::string();
-                    if (!kept.empty()) {
-                        for (size_t start = 0; start < kept.size();) {
-                            const size_t end = std::min(kept.find('\n', start), kept.size());
-                            paragraphs.push_back(kept.substr(start, end - start));
-                            start = end + 1;
-                        }
-                    } else if (const char* line = fitCardLine(t, saved.gazeFitted, saved.lidsFitted)) {
-                        paragraphs.push_back(line);
-                    }
+            }
+            failed = true;
+            status = t.fitFailed;
+            statusColor = kDanger;
+            more.push_back(failureText(t, fit));
+            // The numbers behind it (what was measured against what was needed), for asking for help
+            if (const std::string detail = failureDetailText(t, fit); !detail.empty()) more.push_back(detail);
+            break;
+        case Phase::Idle:
+        case Phase::Done:
+            if (centerCleared_ && std::fabs(saved.values.offsetX) < 1e-9 && std::fabs(saved.values.offsetY) < 1e-9) {
+                // "Clear center correction" was the last thing done: what it did, and (re-centering when put on, which
+                // needs a gaze fit to go on) that it comes back then
+                check = true;
+                statusColor = kSuccess;
+                status = t.fitCenterCleared;
+                if (rewear == AutoRecenter::Center && saved.gazeFitted) more.push_back(t.fitCenterClearedRewear);
+            } else if (anyFitted) {
+                check = true;
+                statusColor = kSuccess;
+                // Right after re-centering, that; otherwise fitted, with when the last whole fit was (from the
+                // records) once that is known. An eye the eye camera stood in for is told in the fit's log and record
+                // (fillFitResult), not here
+                if (fit.phase == Phase::Done && fit.mode == Mode::Center) {
+                    status = t.fitDoneCenter;
+                } else if (m.records.lastWholeFit > 0) {
+                    status = formatText(t.fitStatusFittedFormat, shortStamp(m.records.lastWholeFit));
                 } else {
-                    title = !m.status.running ? t.fitNeedsRunning : (anyLocked ? t.fitLocked : "");
-                    error = !title.empty();
-                    // How it goes, a sentence a line
-                    paragraphs.push_back(t.fitIntro);
-                    for (const std::string& sentence : sentences(t.fitHowTo)) paragraphs.push_back(sentence);
+                    status = t.fitStatusFitted;
                 }
-                break;
-        }
-        // The eye cameras calibrating: why the buttons are grey comes first (the rest follows it)
-        if (camerasCalibrating) {
-            if (!title.empty()) paragraphs.insert(paragraphs.begin(), title);
-            title = t.fitCamerasCalibrating;
-            error = false;
-            check = false;
-        }
-        // Folded down to one line while "Fine-tune" is open
-        if (compact) {
-            if (title.empty()) title = t.fitNotYet;
-            paragraphs.clear();
-        }
-        const double buttonW = 150;
-        const bool button = reset;
-        double textX = x0 + 20;
-        if (check) {
-            drawCheck(pen.cr, x0 + 32, compact ? y + kFitCardCompactH / 2 : y + 32, 24, kSuccess);
-            textX = x0 + 56;
-        }
-        const double textW = (button ? x1 - 20 - buttonW - 16 : x1 - 20) - textX;
-        const std::vector<std::string> titleLines =
-            title.empty() ? std::vector<std::string>() : wrapText(pen, title, 18, true, textW, 1);
-        std::vector<std::string> detailLines;
-        const size_t maxDetail = titleLines.empty() ? 7 : 6;
-        for (const std::string& paragraph : paragraphs) {
-            if (detailLines.size() >= maxDetail) break;
-            for (const std::string& line : wrapText(pen, paragraph, 15, false, textW, maxDetail - detailLines.size())) {
-                detailLines.push_back(line);
+                // With a camera source chosen, a last whole fit that kept its old map (or made none) says so: the
+                // camera's gaze is not fitted to this fit (frameeyeosc's journal has the numbers)
+                const std::string kept = eyeballGazeInConfig(v) && m.status.running
+                                             ? eyeballMapLine(t, m.status.eyeballMap,
+                                                              chosenGazeSource(v) == gaze_measure::GazeSource::Pupil)
+                                             : std::string();
+                for (size_t start = 0; start < kept.size();) {
+                    const size_t end = std::min(kept.find('\n', start), kept.size());
+                    more.push_back(kept.substr(start, end - start));
+                    start = end + 1;
+                }
+                // With the pupil position, an eye whose glint pair the last whole fit saw too little: its slip
+                // correction is off until a whole fit calibrates it (re-seating may help)
+                const bool pupilSource = chosenGazeSource(v) == gaze_measure::GazeSource::Pupil;
+                const std::string slipShort =
+                    pupilSource && m.status.running ? pupilSlipShortLine(t, m.status.pupilSlipShort) : "";
+                if (!slipShort.empty()) more.push_back(slipShort);
+                // ...otherwise what is fitted, when it isn't all of it (an eye the eye camera stood in for at a first
+                // whole fit has no lid fit of its own)
+                const char* fitted = fitCardLine(t, saved.gazeFitted, saved.lidsFitted);
+                if (kept.empty() && fitted != nullptr && std::string(fitted) != t.fitCardBoth) more.push_back(fitted);
+            } else if (!m.status.running || anyLocked) {
+                status = t.fitStatusUnusable;
+                statusColor = kDanger;
+                more.push_back(!m.status.running ? t.fitNeedsRunning : t.fitLocked);
+            } else {
+                status = t.fitStatusNotYet;
+            }
+            break;
+    }
+    // The eye cameras calibrating: why the buttons are grey comes first
+    if (camerasCalibrating) more.insert(more.begin(), t.fitCamerasCalibrating);
+    // Only the row while "Fine-tune" is open (its pages need the room)
+    if (fitDetails_) {
+        more.clear();
+        failed = false;
+    }
+    const bool reset = failed && anyFitted;
+
+    // The row: the buttons from the right ("?", "Center only", the whole fit), the title and the status in what is left
+    const double rowTop = y + kFitBoxPad;
+    const double rowH = kFitBoxButtonH;
+    const double helpS = 44;
+    const std::string whole = formatText(anyFitted ? t.fitWholeAgainFormat : t.fitWholeFormat,
+                                         fitCorners(v, m.status) ? "32" : "20");
+    const double wholeW = pen.measure(whole, 17, true) + 40;
+    const double centerW = std::max(110.0, pen.measure(t.fitCenterShort, 17, true) + 36);
+    const double helpX = x1 - padX - helpS;
+    const double centerX = helpX - 10 - centerW;
+    const double wholeX = centerX - 10 - wholeW;
+    const double textX = x0 + padX;
+    const double textW = wholeX - 12 - textX;
+    // (a status too long for its place: ellipsized there, whole in the lines under the row)
+    const double statusX = textX + (check ? 20 : 0);
+    const double statusSize = fitSize(pen, status, 14, 12, textX + textW - statusX, false);
+    const std::string statusShown = ellipsize(pen, status, statusSize, false, textX + textW - statusX, false);
+    if (statusShown != status) more.insert(more.begin(), status);
+
+    // What grows under the row: the lines, and at their right a failure's buttons, "View record" (its log was saved)
+    // and "Reset", in one row: "Gaze source" under the box needs the room
+    const bool record = failed && !m.records.lastFit.empty();
+    const double recordW = record ? pen.measure(t.recordShow, 16, true) + 36 : 0;
+    const double resetW = reset ? pen.measure(t.fitReset, 16, true) + 36 : 0;
+    const double buttonsH = record || reset ? 40 : 0;
+    const double buttonsW = recordW + resetW + (record && reset ? 10 : 0);
+    const double linesW = x1 - padX - (buttonsW > 0 ? buttonsW + 14 : 0) - textX;
+    const auto wrapLines = [&](double size) {
+        constexpr size_t kMaxLines = 6;
+        std::vector<std::string> wrapped;
+        for (const std::string& paragraph : more) {
+            if (wrapped.size() >= kMaxLines) break;
+            for (const std::string& line : wrapText(pen, paragraph, size, false, linesW, kMaxLines - wrapped.size())) {
+                wrapped.push_back(line);
             }
         }
-        const double lineCount = titleLines.size() * 26.0 + detailLines.size() * 22.0;
-        // Folded to one line while "Fine-tune" is open; otherwise its lines with 16 px above and below, at least as
-        // tall as "Reset" with the same room around it
-        const double h = compact ? kFitCardCompactH : std::min(kFitCardMaxH, std::max(lineCount, kControlH) + 32);
-        strokeRounded(pen, x0, y, x1 - x0, h, 14, kDivider, 1.5);
-        double baseline = y + (h - lineCount) / 2;
-        for (const std::string& line : titleLines) {
-            baseline += 26;
-            pen.text(textX, baseline - 6, line, 18, error ? kDanger : kText, true);
-        }
-        for (const std::string& line : detailLines) {
-            baseline += 22;
-            pen.text(textX, baseline - 5, line, 15, kTextMuted);
-        }
-        const double buttonH = compact ? 40 : kControlH;
-        if (reset) {
-            drawButton(pen, x1 - 20 - buttonW, y + (h - buttonH) / 2, buttonW, buttonH, t.fitReset,
-                       {PanelAction::FitReset, nullptr, 0}, !anyLocked && !busy, false);
-        }
-        y += h + (compact ? 8 : 12);
-        // Its log was saved: where to find it
-        if (failed && !compact && !m.records.lastFit.empty()) {
-            y += drawRecordBar(pen, t, m.records.lastFit, false, kInnerX, kInnerRight, y) + 12;
-        }
+        return wrapped;
+    };
+    // (many lines: a little smaller and closer)
+    double lineSize = 14;
+    std::vector<std::string> lines = wrapLines(lineSize);
+    if (lines.size() > 2) lines = wrapLines(lineSize = 13);
+    const double lineH = lineSize + (lineSize < 14 ? 5 : 6);
+    const double linesH = std::max(lines.size() * lineH, buttonsH);
+    const double gap = buttonsH > 0 ? 10 : 4;  // (the buttons apart from the row's)
+    const double h = kFitBoxPad + rowH + (linesH > 0 ? gap + linesH : 0) + kFitBoxPad;
+    fillRounded(pen, x0, y, x1 - x0, h, 16, kControl);
+
+    const double titleSize = fitSize(pen, t.rowFit, 18, 14, textW, true);
+    pen.text(textX, rowTop + 20, t.rowFit, titleSize, kText, true);
+    if (check) drawCheck(pen.cr, textX + 7, rowTop + 36, 14, kSuccess);
+    pen.text(statusX, rowTop + 41, statusShown, statusSize, statusColor, check || failed);
+    drawButton(pen, wholeX, rowTop, wholeW, rowH, whole, {PanelAction::FitStart, nullptr, 0}, canRun, true, 17);
+    drawButton(pen, centerX, rowTop, centerW, rowH, t.fitCenterShort, {PanelAction::FitCenter, nullptr, 0}, canRun,
+               false, 17);
+    drawFitHelpButton(pen, helpX, rowTop + (rowH - helpS) / 2, helpS);
+    const double below = rowTop + rowH + gap;
+    double baseline = below + (linesH - lines.size() * lineH) / 2;
+    for (const std::string& line : lines) {
+        baseline += lineH;
+        pen.text(textX, baseline - 5, line, lineSize, failed ? kText : kTextMuted);
     }
-    // What runs by itself when the headset is put on again (auto_recenter): a setting, so a row of its own
+    const double buttonY = below + (linesH - buttonsH) / 2;
+    if (record) {
+        const int index = static_cast<int>(recordNames_.size());
+        recordNames_.push_back(m.records.lastFit);
+        drawButton(pen, x1 - padX - buttonsW, buttonY, recordW, buttonsH, t.recordShow,
+                   {PanelAction::RecordOpen, nullptr, index}, true, false, 16);
+    }
+    if (reset) {
+        drawButton(pen, x1 - padX - resetW, buttonY, resetW, buttonsH, t.fitReset, {PanelAction::FitReset, nullptr, 0},
+                   !anyLocked, false, 16);
+    }
+    return h;
+}
+
+void EyePanel::drawGazeSources(const Pen& pen, const UiText& t, const PanelModel& m, const SettingsView& v, double y,
+                               double bottom) {
+    using gaze_measure::GazeSource;
+    cairo_t* cr = pen.cr;
+    const gaze_measure::SourceErrors& errors = m.gazeSources;
+    const GazeSource chosen = chosenGazeSource(v);
+    // (nothing recommended from numbers measured before the last whole fit or Reset)
+    const int recommended = gaze_measure::recommendedSource(errors);
+    const bool stale = errors.stale;
+    const char* names[gaze_measure::kGazeSourceCount] = {t.gazeSourceStandard, t.gazeCardEyeball, t.gazeCardPupil};
+    // Outlined for a moment after an intro's "Try it" pointed here
+    if (rowFlash_ == intro::Row::GazeSource) {
+        strokeRounded(pen, kInnerX - 10, y - 6, kInnerRight - kInnerX + 20, bottom - y + 12, 14, kAccent, 3);
+    }
+
+    // The header: the title, when the numbers were measured (or what measuring tells, or that they are from before),
+    // and the gaze error check's button at the right (only while frameeyeosc runs and nothing else measures or fits)
     {
-        const double h = 50;
-        const double controlH = 42;
-        drawRowLabel(pen, t, y, h, t.rowAutoRecenter, t.hintAutoRecenter, false);
-        drawSegmented(pen, kControlX, y + (h - controlH) / 2, kControlW, controlH,
-                      {{t.autoRecenterOff, {PanelAction::SetAutoRecenter, key::kAutoRecenter, 0}},
-                       {t.autoRecenterCenter, {PanelAction::SetAutoRecenter, key::kAutoRecenter, 1}}},
-                      static_cast<int>(rewear), 18);
-        y += h + 6;
-    }
-    // Where the gaze comes from (a test): Valve's (the eye server's) or frameeyeosc's eyeball filter (always there: its
-    // map is frameeyeosc's own, made at the next whole fit). "pupil" (no longer offered) runs as "eyeball", so it shows
-    // as that. A setting too, so a row of its own
-    {
-        const double h = 50;
-        const double controlH = 42;
-        const int selected = eyeballGazeInConfig(v) ? 1 : 0;
-        // Outlined for a moment after an intro's "Try it" pointed here
-        if (rowFlash_ == intro::Row::GazeSource) {
-            strokeRounded(pen, kInnerX - 10, y - 4, kInnerRight - kInnerX + 20, h + 8, 14, kAccent, 3);
-        }
-        drawRowLabel(pen, t, y, h, t.rowGazeSource, t.hintGazeSource, false);
-        drawSegmented(pen, kControlX, y + (h - controlH) / 2, kControlW, controlH,
-                      {{t.gazeSourceStandard, {PanelAction::SetGazeSource, key::kGazeSource, 0}},
-                       {t.gazeSourceEyeball, {PanelAction::SetGazeSource, key::kGazeSource, 2}}},
-                      selected, 18);
-        y += h + 6;
-        // "Eyeball" chosen while frameeyeosc still sends Valve's gaze: why, in one muted line under the choices
-        const EyeballNow now = eyeballNow(v, m.status);
-        if (now == EyeballNow::NoMap || now == EyeballNow::NoCamera) {
-            const char* why = now == EyeballNow::NoMap ? t.gazeSourceWaitFit : t.gazeSourceNoCamera;
-            pen.text(kControlX + 4, y + 12, why, fitSize(pen, why, 15, 12, kControlW - 8, false), kTextMuted);
-            y += 22;
-        }
-    }
-    // "Fine-tune": the values by hand, folded away by default. Next to it the sounds switch, as wide as its longer
-    // wording, and once it is open the page switch on the right
-    const double rowY = y;
-    double rowEnd = 0;  // where the row's buttons end (the help button can go after them when there is no room below)
-    {
-        const double gap = 10;
-        const double detailsW = 150;
-        const double pagesW = 190;
-        const auto switchW = [&](std::initializer_list<const char*> labels) {
-            double widest = 0;
-            for (const char* label : labels) widest = std::max(widest, pen.measure(label, 19, true));
-            return widest + 32;
-        };
-        const double room = kInnerRight - kInnerX - detailsW - gap - (fitDetails_ ? pagesW + gap : 0);
-        const double soundsW = std::min(room, switchW({t.fitSoundsOn, t.fitSoundsOff}));
-        const std::string label =
-            std::string(t.fitDetails) + (fitDetails_ ? "  " ICON_CHEVRON_UP : "  " ICON_CHEVRON_DOWN);
-        drawButton(pen, kInnerX, y, detailsW, 38, label, {PanelAction::FitDetails, nullptr, 0}, true, false);
-        // Sound cues on / off: one button that says the state and flips it
-        const double x = kInnerX + detailsW + gap;
-        {
-            const bool on = v.flag(key::kFitSounds);
-            const bool locked = v.locked(key::kFitSounds);
-            drawButton(pen, x, y, soundsW, 38, on ? t.fitSoundsOn : t.fitSoundsOff,
-                       {PanelAction::SetBool, key::kFitSounds, on ? 0 : 1}, !locked, false);
-        }
-        rowEnd = x + soundsW;
-        // Once open: the gaze values, or the eyelid values
-        if (fitDetails_) {
-            drawSegmented(pen, kInnerRight - pagesW, y, pagesW, 38,
-                          {{t.detailsGaze, {PanelAction::FitDetailsPage, nullptr, 0}},
-                           {t.detailsLids, {PanelAction::FitDetailsPage, nullptr, 1}}},
-                          fitDetailsPage_, 18);
-        }
-        y += 38 + 8;
-    }
-    if (!fitDetails_) {
-        // Under it: why fit (where it fits), then "What each button does" at the bottom; with no room under the row
-        // (a failure's tall card and its record bar), the button at the row's end
-        const double helpH = 40;
-        const double bottom = kContentY + kContentH - 20;
-        if (bottom - (y + 4) >= helpH) {
-            const double helpY = bottom - helpH;
-            drawEyeFitInfo(pen, t, y + 4, helpY - 10);
-            drawFitHelpButton(pen, t, kInnerX, helpY, helpH);
+        const bool measuredBefore = errors.unixTime > 0;
+        const char* label = measuredBefore ? t.gazeMeasureAgainLong : t.gazeMeasureFirstShort;
+        const double buttonW = pen.measure(label, 15, true) + 32;
+        const bool busy = fitRunning(m.fit) || m.measure.phase == gaze_measure::Phase::Countdown ||
+                          m.measure.phase == gaze_measure::Phase::Running ||
+                          m.slip.phase == slip_check::Phase::Running || m.reseat.phase == reseat_check::Phase::Running;
+        drawButton(pen, kInnerRight - buttonW, y, buttonW, kGazeHeaderH, label, {PanelAction::MeasureStart, nullptr, 0},
+                   m.status.running && !busy, false, 15);
+        const double baseline = centerBaseline(y, kGazeHeaderH, 16);
+        const double titleW = pen.text(kInnerX, baseline, t.rowGazeSource, 16, kText, true);
+        std::string note;
+        Color noteColor = kTextMuted;
+        if (stale) {
+            note = t.gazeMeasureStale;
+            noteColor = kWarningText;
+        } else if (errors.unixTime > 0) {
+            note = formatText(t.gazeHeaderMeasuredFormat, shortStamp(errors.unixTime));
         } else {
-            const double w = fitHelpButtonW(pen, t);
-            if (rowEnd + 10 + w <= kInnerRight) drawFitHelpButton(pen, t, kInnerRight - w, rowY, 38);
+            note = t.gazeNotMeasured;
         }
-        return;
+        // (the last check didn't finish: said first; the numbers shown are the ones before it)
+        if (m.measure.phase == gaze_measure::Phase::Stopped || m.measure.phase == gaze_measure::Phase::Failed) {
+            note = std::string(m.measure.phase == gaze_measure::Phase::Stopped ? t.gazeMeasureStopped
+                                                                                : t.gazeMeasureFailed) +
+                   " / " + note;
+            noteColor = kWarningText;
+        }
+        const double noteX = kInnerX + titleW + 12;
+        const double noteW = kInnerRight - buttonW - 12 - noteX;
+        const double noteSize = fitSize(pen, note, 13, 11, noteW, false);
+        pen.text(noteX, baseline, ellipsize(pen, note, noteSize, false, noteW, false), noteSize, noteColor);
+        y += kGazeHeaderH + 10;
     }
-    if (fitDetailsPage_ == 0) {
-        drawEyeFitGaze(pen, t, v, eyeballNow(v, m.status) == EyeballNow::InUse, busy, y);
+
+    // The left column: a row per source, sorted by its error once measured (the ones not measured after them, in the
+    // usual order: Valve, the eyeball, the pupil position); under them the chosen camera source's wait and the guide
+    const double width = kInnerRight - kInnerX;
+    const double leftW = std::round((width - 14) * 1.15 / 2.15);
+    const double rightX = kInnerX + leftW + 14;
+    const double rightW = kInnerRight - rightX;
+    std::vector<GazeSource> order = {GazeSource::Valve, GazeSource::Eyeball, GazeSource::Pupil};
+    std::stable_sort(order.begin(), order.end(), [&](GazeSource a, GazeSource b) {
+        const gaze_measure::SourceError& ea = errors.source[static_cast<int>(a)];
+        const gaze_measure::SourceError& eb = errors.source[static_cast<int>(b)];
+        if (ea.measured != eb.measured) return ea.measured;
+        return ea.measured && ea.error < eb.error;
+    });
+    // The row shown in the detail panel: the one tapped, until another source is in use; otherwise the one in use
+    if (gazeRow_ >= 0) {
+        if (gazeRowChosen_ < 0) gazeRowChosen_ = static_cast<int>(chosen);
+        if (gazeRowChosen_ != static_cast<int>(chosen) || gazeRow_ >= gaze_measure::kGazeSourceCount) gazeRow_ = -1;
+    }
+    const GazeSource shown = gazeRow_ >= 0 ? static_cast<GazeSource>(gazeRow_) : chosen;
+    gazeRowShown_ = static_cast<int>(shown);
+    std::string wait;
+    const EyeballNow now = eyeballNow(v, m.status);
+    if (now == EyeballNow::NoMap) {
+        wait = formatText(t.gazeSourceWaitFitFormat, names[static_cast<int>(chosen)]);
+    } else if (now == EyeballNow::NoCamera) {
+        wait = t.gazeSourceNoCamera;
+    }
+    // Under the rows: before any check, why one might try the camera sources; once measured, what the degrees mean,
+    // with what the recommended test source would gain over Valve above it
+    const bool measuredOnce = errors.unixTime > 0;
+    std::vector<std::string> guide =
+        wrapText(pen, measuredOnce ? t.gazeGuide : t.gazeIntro, 12, false, leftW, measuredOnce ? 2 : 4);
+    std::string gain;
+    if (recommended > 0 && errors.source[0].measured) {
+        char change[64];
+        std::snprintf(change, sizeof(change), "%.1f° → %.1f°", errors.source[0].error, errors.source[recommended].error);
+        gain = formatLong(recommended == static_cast<int>(chosen) ? t.gazeGainInUseFormat : t.gazeGainFormat,
+                          names[recommended], change);
+    }
+    // (a grown fit box above leaves too little for the rows at their smallest: the guide goes first, then the gain)
+    constexpr double kRowMinH = 50;
+    const double waitH = wait.empty() ? 0 : 20;
+    const auto guideHeight = [&] { return guide.size() * 16.0 + (gain.empty() ? 0 : 20); };
+    const auto rowsRoom = [&] { return bottom - guideHeight() - waitH - 6 - y - 2 * kGazeRowGap - 3 * kRowMinH; };
+    if (rowsRoom() < 0) guide.clear();
+    if (rowsRoom() < 0) gain.clear();
+    gazeRoomLeft_ = rowsRoom();
+    const double guideH = guideHeight();
+    const double rowsBottom = bottom - guideH - waitH - 6;
+    const double rowH = std::clamp((rowsBottom - y - 2 * kGazeRowGap) / 3, kRowMinH, 72.0);
+    // A small pill with its words (11 px, bold): outlined, or filled with the accent (the recommendation)
+    const auto pill = [&](double x, double cy, const char* text, bool filled, bool draw) {
+        const double size = 11;
+        const double ph = 18;
+        const double pw = pen.measure(text, size, true) + 14;
+        if (!draw) return pw;
+        if (filled) {
+            fillRounded(pen, x, cy - ph / 2, pw, ph, ph / 2, kAccent);
+        } else {
+            strokeRounded(pen, x, cy - ph / 2, pw, ph, ph / 2, kBorder, 1);
+        }
+        pen.text(x + 7, centerBaseline(cy - ph / 2, ph, size), text, size, filled ? kOnAccent : kText, true);
+        return pw;
+    };
+    // The developer's own error with a source (gaze_measure::kDeveloperErrors), hedged: in each row the wearer has no
+    // number of their own for yet, and always in the detail panel; nothing for a source without one
+    const auto developerLine = [&](int i) {
+        if (!gaze_measure::kDeveloperErrors[i].known) return std::string();
+        char value[32];
+        std::snprintf(value, sizeof(value), "%.1f°", gaze_measure::kDeveloperErrors[i].error);
+        return formatText(t.gazeDevFormat, value);
+    };
+    for (size_t k = 0; k < order.size(); ++k) {
+        const GazeSource source = order[k];
+        const int i = static_cast<int>(source);
+        const gaze_measure::SourceError& e = errors.source[i];
+        const double ry = y + k * (rowH + kGazeRowGap);
+        const PanelHit hit {PanelAction::GazeSourcePick, nullptr, i};
+        const bool selected = source == shown;
+        const int pointer = pointerState(hit);
+        // The row in the detail panel: the accent's tint and edge
+        fillRounded(pen, kInnerX, ry, leftW, rowH, 12,
+                    selected ? kAccentTint : (pointer > 0 ? kControlHover : kControl));
+        if (selected) strokeRounded(pen, kInnerX, ry, leftW, rowH, 12, kAccent, 2);
+        const double pad = rowH >= 60 ? 11 : 8;
+        const double left = kInnerX + 14;
+        const double right = kInnerX + leftW - 14;
+        // (the line at the top over a bar, or over the developer's error before the wearer has one; in the middle of a
+        // row with neither)
+        const bool bar = e.measured && std::isfinite(e.error);
+        const std::string dev = bar ? std::string() : developerLine(i);
+        const double cy = bar || !dev.empty() ? ry + pad + 12 : ry + rowH / 2;
+        // A check before the one in use (the space kept on the others, so the names line up)
+        if (source == chosen) drawCheck(cr, left + 7, cy, 16, kAccent);
+        const double nameX = left + 22;
+        // The error at the right, big ("—" before it is measured); "previous value" before a greyed one
+        char number[32];
+        if (e.measured) {
+            std::snprintf(number, sizeof(number), "%.1f°", e.error);
+        } else {
+            std::snprintf(number, sizeof(number), "—");
+        }
+        const Color numberColor =
+            !e.measured || stale ? kTextDisabled : (i == recommended ? kAccent : kText);
+        const double numberW = pen.measure(number, 22, true);
+        pen.text(right - numberW, cy + 22 * 0.36, number, 22, numberColor, true);
+        double nameRight = right - numberW - 10;
+        if (e.measured && stale) {
+            const double noteW = pen.measure(t.gazeCardBeforeFit, 11, false);
+            pen.text(nameRight - noteW, cy + 11 * 0.36, t.gazeCardBeforeFit, 11, kTextMuted);
+            nameRight -= noteW + 10;
+        }
+        // The name, its tag (the usual one, or a test) and "recommended"
+        const char* tag = source == GazeSource::Valve ? t.gazeBadgeUsual : t.gazeBadgeTest;
+        const double tagW = pill(0, 0, tag, false, false);
+        const double bestW = i == recommended ? pill(0, 0, t.gazeBadgeRecommended, true, false) + 6 : 0;
+        const double nameSize = fitSize(pen, names[i], 15, 12, nameRight - nameX - 8 - tagW - bestW, true);
+        const double nameW = pen.text(nameX, cy + nameSize * 0.36, names[i], nameSize, kText, true);
+        pill(nameX + nameW + 8, cy, tag, false, true);
+        if (i == recommended) pill(nameX + nameW + 8 + tagW + 6, cy, t.gazeBadgeRecommended, true, true);
+        // The bar: the error against kGazeBarMaxDeg (longer ones end there); none before it is measured
+        if (bar) {
+            const double barH = 10;
+            const double barY = ry + rowH - pad - barH;
+            const double barW = right - left;
+            fillRounded(pen, left, barY, barW, barH, barH / 2, kBg);
+            const double share = std::clamp(e.error / kGazeBarMaxDeg, 0.0, 1.0);
+            const Color barColor = stale ? kDivider : (i == recommended ? kAccent : kTextMuted);
+            fillRounded(pen, left, barY, std::max(barH, barW * share), barH, barH / 2, barColor);
+        } else if (!dev.empty()) {
+            // No number of the wearer's yet: the developer's in the bar's place, muted
+            const double devW = right - left;
+            const double devSize = fitSize(pen, dev, 12, 10, devW, false);
+            pen.text(left, ry + rowH - pad - 1, ellipsize(pen, dev, devSize, false, devW, false), devSize, kTextMuted);
+        }
+        addButton(hit, kInnerX, ry, leftW, rowH, true);
+    }
+    // (at the column's bottom, level with the detail panel's)
+    double baseline = bottom - guideH - waitH;
+    if (!wait.empty()) {
+        const double size = fitSize(pen, wait, 13, 11, leftW, false);
+        pen.text(kInnerX, baseline + 14, ellipsize(pen, wait, size, false, leftW, false), size, kWarningText);
+        baseline += waitH;
+    }
+    if (!gain.empty()) {
+        const double size = fitSize(pen, gain, 13, 11, leftW, false);
+        pen.text(kInnerX, baseline + 14, ellipsize(pen, gain, size, false, leftW, false), size, kText);
+        baseline += 20;
+    }
+    for (const std::string& line : guide) {
+        baseline += 16;
+        pen.text(kInnerX, baseline - 4, line, 12, kTextMuted);
+    }
+
+    // The detail panel: the source shown, whether it is the one in use, its two good and two weak points, whether it
+    // needs an eye fit, and the button that switches to it
+    {
+        const int i = static_cast<int>(shown);
+        const double h = bottom - y;
+        fillRounded(pen, rightX, y, rightW, h, 14, kBg);
+        strokeRounded(pen, rightX, y, rightW, h, 14, kDivider, 1.5);
+        const double left = rightX + 16;
+        const double textW = rightW - 32;
+        double top = y + 14;
+        pen.text(left, top + 18, names[i], fitSize(pen, names[i], 18, 13, textW, true), kText, true);
+        top += 26;
+        const bool inUse = shown == chosen;
+        const std::string state = inUse ? std::string(t.gazeDetailInUse)
+                                        : formatText(t.gazeDetailOtherFormat, names[static_cast<int>(chosen)]);
+        const double stateSize = fitSize(pen, state, 13, 11, textW, false);
+        pen.text(left, top + 14, ellipsize(pen, state, stateSize, false, textW, false), stateSize,
+                 inUse ? kAccent : kTextMuted, inUse);
+        top += 22;
+        // The button at the bottom, the eye fit line above it
+        const double buttonH = 44;
+        const double buttonY = y + h - 14 - buttonH;
+        const double needY = buttonY - 10 - 16;
+        // Between: what the source is and the developer's error with it (when there is one), muted; then the four
+        // points. As large as they fit; where a grown fit box above leaves little room, the points take one line each,
+        // then the muted texts too, then only the first good and the first weak point stay, then the points alone
+        struct DetailFit {
+            double size;        // the points' text
+            size_t pointLines;  // ...lines each at most
+            size_t mutedLines;  // the muted texts' lines each at most (0: not drawn)
+            int step;           // the points drawn: every one, or every second one
+        };
+        static constexpr DetailFit kDetailFits[] = {{14, 2, 2, 1}, {13, 2, 2, 1}, {12, 2, 2, 1}, {12, 1, 2, 1},
+                                                    {12, 1, 1, 1}, {12, 1, 1, 2}, {12, 1, 0, 2}};
+        const char* points[4] = {t.gazeCardPros[i][0], t.gazeCardPros[i][1], t.gazeCardCons[i][0],
+                                 t.gazeCardCons[i][1]};
+        const std::string mutedTexts[2] = {t.gazeSourceWhat[i], developerLine(i)};
+        const double markW = 16;
+        double size = 0;
+        size_t maxLines = 0;
+        std::vector<std::string> muted;
+        std::vector<std::string> wrapped[4];
+        for (const DetailFit& fit : kDetailFits) {
+            size = fit.size;
+            maxLines = fit.pointLines;
+            muted.clear();
+            for (const std::string& text : mutedTexts) {
+                if (text.empty() || fit.mutedLines == 0) continue;
+                for (const std::string& line : wrapText(pen, text, 12, false, textW, fit.mutedLines)) {
+                    muted.push_back(line);
+                }
+            }
+            double need = muted.size() * 16.0 + 8;
+            for (int p = 0; p < 4; ++p) {
+                wrapped[p].clear();
+                if (p % fit.step != 0) continue;
+                wrapped[p] = wrapText(pen, points[p], size, false, textW - markW, maxLines);
+                need += wrapped[p].size() * size * 1.4 + 2;
+            }
+            const double room = needY - 4 - top - need;
+            if (room >= 0 || &fit == std::end(kDetailFits) - 1) {
+                gazeRoomLeft_ = std::min(gazeRoomLeft_, room);
+                break;
+            }
+        }
+        for (const std::string& line : muted) {
+            pen.text(left, top + 12, line, 12, kTextMuted);
+            top += 16;
+        }
+        top += 8;
+        for (int p = 0; p < 4; ++p) {
+            if (wrapped[p].empty()) continue;
+            bool first = true;
+            for (const std::string& line : wrapped[p]) {
+                const double lineH = size * 1.4;
+                const double lineBaseline = top + lineH * 0.75;
+                if (first) drawPointMark(cr, left + 5, lineBaseline - size * 0.36, p < 2);
+                first = false;
+                const std::string text =
+                    maxLines == 1 ? ellipsize(pen, line, size, false, textW - markW, false) : line;
+                pen.text(left + markW, lineBaseline, text, size, kText);
+                top += lineH;
+            }
+            top += 2;
+        }
+        const char* need = shown == GazeSource::Valve ? t.gazeCardNeedNone : t.gazeCardNeedFit;
+        const double needSize = fitSize(pen, need, 13, 11, textW, false);
+        pen.text(left, needY + 12, ellipsize(pen, need, needSize, false, textW, false), needSize, kTextMuted);
+        std::string label;
+        if (inUse) {
+            label = t.gazeUsing;
+        } else if (!gazeSourceMapReady(m, v, shown)) {
+            label = formatText(t.gazeUseFitFormat, names[i]);
+        } else {
+            label = formatText(t.gazeUseFormat, names[i]);
+        }
+        drawButton(pen, left, buttonY, textW, buttonH, label,
+                   {PanelAction::SetGazeSource, key::kGazeSource, gazeSourceArg(shown)}, !inUse, true, 16);
+    }
+}
+
+void EyePanel::drawFitFooter(const Pen& pen, const UiText& t, const PanelModel& m, double y) {
+    cairo_t* cr = pen.cr;
+    const double h = kFitFooterH;
+    // "Measure IPD" at the left: its own page and dot, apart from the fit (for every wearer)
+    const double ipdW = std::max(150.0, pen.measure(t.ipdMeasure, 17, true) + 40);
+    drawButton(pen, kInnerX, y, ipdW, h, t.ipdMeasure, {PanelAction::IpdOpen, nullptr, 1},
+               !eyecam::calibrationUnderWay(m.eyecam), false, 17);
+    // "..." at the right: the menu with the rest
+    const double menuX = kInnerRight - h;
+    {
+        const PanelHit hit {PanelAction::FitMenu, nullptr, fitMenu_ ? 0 : 1};
+        const int pointer = pointerState(hit);
+        fillRounded(pen, menuX, y, h, h, h / 2,
+                    fitMenu_ ? kAccentTint : (pointer > 0 ? kControlHover : kControl));
+        strokeRounded(pen, menuX, y, h, h, h / 2, fitMenu_ ? kAccent : kBorder, 2);
+        pen.color(kText);
+        for (int d = -1; d <= 1; ++d) {
+            cairo_arc(cr, menuX + h / 2 + d * 8, y + h / 2, 2.5, 0, 2 * M_PI);
+            cairo_fill(cr);
+        }
+        addButton(hit, menuX, y, h, h, true);
+    }
+    // Before it, re-centering when the headset is put on (auto_recenter "center" or "off"): the switch and its words,
+    // pressed together
+    const bool on = autoRecenter(m.config) == AutoRecenter::Center;
+    const PanelHit hit {PanelAction::SetAutoRecenter, key::kAutoRecenter, on ? 0 : 1};
+    const int pointer = pointerState(hit);
+    const double sw = 52;
+    const double sh = 30;
+    const double sx = menuX - 18 - sw;
+    const double sy = y + (h - sh) / 2;
+    const double labelRight = sx - 12;
+    const double labelLeft = kInnerX + ipdW + 16;
+    const double size = fitSize(pen, t.rewearSwitch, 15, 12, labelRight - labelLeft, false);
+    const std::string label = ellipsize(pen, t.rewearSwitch, size, false, labelRight - labelLeft, false);
+    const double labelW = pen.measure(label, size, false);
+    pen.text(labelRight - labelW, centerBaseline(y, h, size), label, size, kText);
+    if (on) {
+        fillRounded(pen, sx, sy, sw, sh, sh / 2, pointer > 0 ? kAccentPressed : kAccent);
     } else {
-        drawEyeFitLids(pen, t, v, saved, busy, y);
+        fillRounded(pen, sx, sy, sw, sh, sh / 2, pointer > 0 ? kControlHover : kControl);
+        strokeRounded(pen, sx, sy, sw, sh, sh / 2, kBorder, 2);
     }
+    // The knob at the right while on (with a check: not by colour alone), at the left while off
+    const double knobR = 11;
+    const double knobX = on ? sx + sw - 4 - knobR : sx + 4 + knobR;
+    pen.color(on ? kOnAccent : kText);
+    cairo_arc(cr, knobX, sy + sh / 2, knobR, 0, 2 * M_PI);
+    cairo_fill(cr);
+    if (on) drawCheck(cr, knobX, sy + sh / 2, 12, kAccent);
+    addButton(hit, labelRight - labelW, y, sx + sw - (labelRight - labelW), h, true);
+}
+
+void EyePanel::drawFitMenu(const Pen& pen, const UiText& t, const PanelModel& m, const SettingsView& v,
+                           double footerY, size_t firstButton) {
+    // Nothing else on the tab while it is open (a press beside it closes it: the area under all of it, last)
+    for (size_t i = firstButton; i < buttons_.size(); ++i) buttons_[i].usable = false;
+    const FitInConfig saved = fitInConfig(v);
+    const bool anyFitted = saved.gazeFitted || saved.lidsFitted[0] || saved.lidsFitted[1];
+    const bool anyLocked = fitKeysLocked(v);
+    const bool soundsOn = v.flag(key::kFitSounds);
+    struct Item {
+        const char* label;
+        PanelHit hit;
+        bool usable;
+    };
+    const Item items[] = {
+        // ("Reset" writes the config only: usable without the core running too, as before the tab's redesign; not while
+        // a fit runs)
+        {t.fitReset, {PanelAction::FitReset, nullptr, 0}, anyFitted && !anyLocked && !fitRunning(m.fit)},
+        {t.fitCenterClear, {PanelAction::FitCenterClear, nullptr, 0}, !centerCorrection(v).empty()},
+        {t.fitDetails, {PanelAction::FitDetails, nullptr, 0}, true},
+        {soundsOn ? t.fitMenuSoundsOn : t.fitMenuSoundsOff, {PanelAction::SetBool, key::kFitSounds, soundsOn ? 0 : 1},
+         !v.locked(key::kFitSounds)},
+    };
+    const double itemH = 46;
+    const double pad = 6;
+    double widest = 0;
+    for (const Item& item : items) widest = std::max(widest, pen.measure(item.label, 17, true));
+    const double w = std::max(260.0, widest + 48);
+    const double h = pad * 2 + itemH * std::size(items);
+    const double x = kInnerRight - w;
+    const double y = footerY - 8 - h;
+    fillRounded(pen, x, y, w, h, 14, kControl);
+    strokeRounded(pen, x, y, w, h, 14, kBorder, 1.5);
+    double iy = y + pad;
+    for (const Item& item : items) {
+        const int pointer = item.usable ? pointerState(item.hit) : 0;
+        if (pointer > 0) fillRounded(pen, x + pad, iy, w - pad * 2, itemH, 10, kControlHover);
+        const double size = fitSize(pen, item.label, 17, 12, w - 40, true);
+        pen.text(x + 20, centerBaseline(iy, itemH, size), item.label, size, item.usable ? kText : kTextDisabled, true);
+        addButton(item.hit, x + pad, iy, w - pad * 2, itemH, item.usable);
+        iy += itemH;
+    }
+    addButton({PanelAction::FitMenu, nullptr, 0}, kRightX, kContentY, kRight - kRightX, kContentH, true);
 }
 
 void EyePanel::drawEyeFitRunning(const Pen& pen, const UiText& t, const gaze_fit::View& fit) {
@@ -4455,8 +4955,21 @@ void EyePanel::drawMeasureResult(const Pen& pen, const UiText& t, const PanelMod
            r.mapped && !sameMain);
     baseline += 10;
     source(cam.name, kMeasurePupil, r.pupil, true, nullptr, false);
-    // Under it all: which way the dot went this time, and that Valve's self-calibration may have used the dot
+    // Under it all: the three sources on the same dots, as the Eye fit tab's "Gaze source" cards show them (with a
+    // frameeyeosc that sends the camera sources' own gazes), which way the dot went this time, and that Valve's
+    // self-calibration may have used the dot
     double noteBaseline = picY + picH + 26;
+    if (r.ownSeen) {
+        const gaze_measure::SourceErrors errors = gaze_measure::sourceErrors(r, view.endUnix);
+        std::string values[gaze_measure::kGazeSourceCount];
+        for (int i = 0; i < gaze_measure::kGazeSourceCount; ++i) {
+            values[i] = errors.source[i].measured ? one(errors.source[i].error) + "°" : std::string("—");
+        }
+        char text[256];
+        std::snprintf(text, sizeof(text), t.measureSourcesFormat, values[0].c_str(), values[1].c_str(),
+                      values[2].c_str());
+        paragraph(noteBaseline, text, 15, kText, false, x0, x1 - x0, 1);
+    }
     paragraph(noteBaseline, view.order == gaze_measure::Order::Reverse ? t.measureOrderReverse : t.measureOrderForward,
               14, kTextMuted, false, x0, x1 - x0, 1);
     paragraph(noteBaseline, t.measureNote, 14, kTextMuted, false, x0, x1 - x0 - closeW - againW - 40, 2);
@@ -4865,44 +5378,86 @@ void EyePanel::drawEyeFitGaze(const Pen& pen, const UiText& t, const SettingsVie
     }
 }
 
-void EyePanel::drawEyeFitInfo(const Pen& pen, const UiText& t, double y, double bottom) {
-    // Why fit, in the room under "Fine-tune" while it is folded: it works without, fitting makes the gaze and eyelids
-    // exact, each wear only the middle dot
-    const double x0 = kInnerX;
-    const double x1 = kInnerRight;
-    const double textX = x0 + 20;
-    const double textW = x1 - 20 - textX;
-    const std::vector<std::string> lines = wrapText(pen, t.fitInfoWhy, 15, false, textW, 3);
-    const double need = 28 + 6 + lines.size() * 21 + 12;
-    // Its title and its lines, or nothing (a failure's tall card above takes the room)
-    if (bottom - y < need) return;
-    const double h = need;
-    strokeRounded(pen, x0, y, x1 - x0, h, 14, kDivider, 1.5);
-    double baseline = y + 28;
-    pen.text(textX, baseline, t.fitInfoTitle, fitSize(pen, t.fitInfoTitle, 18, 14, textW, true), kText, true);
-    baseline += 6;
-    for (const std::string& line : lines) {
-        baseline += 21;
-        pen.text(textX, baseline, line, 15, kTextMuted);
-    }
-}
-
-double EyePanel::fitHelpButtonW(const Pen& pen, const UiText& t) const {
-    return 16 + 20 + 10 + pen.measure(t.fitHelpButton, 17, true) + 20;
-}
-
-void EyePanel::drawFitHelpButton(const Pen& pen, const UiText& t, double x, double y, double h) {
+void EyePanel::drawFitHelpButton(const Pen& pen, double x, double y, double size) {
     const PanelHit hit {PanelAction::FitHelp, nullptr, 1};
     const int pointer = pointerState(hit);
-    const double w = fitHelpButtonW(pen, t);
-    fillRounded(pen, x, y, w, h, h / 2, pointer > 0 ? kControlHover : kControl);
-    strokeRounded(pen, x, y, w, h, h / 2, kBorder, 2);
-    // A "?" in a small ring, then the words
-    const double cx = x + 16 + 10;
-    drawRing(pen.cr, cx, y + h / 2, 10, 1.5, kTextMuted);
-    textCentered(pen, cx, centerBaseline(y, h, 13), "?", 13, kTextMuted, true);
-    pen.text(cx + 10 + 10, centerBaseline(y, h, 17), t.fitHelpButton, 17, kText, true);
-    addButton(hit, x, y, w, h, true);
+    fillRounded(pen, x, y, size, size, size / 2, pointer > 0 ? kControlHover : kControl);
+    strokeRounded(pen, x, y, size, size, size / 2, kBorder, 2);
+    textCentered(pen, x + size / 2, centerBaseline(y, size, 20), "?", 20, kText, true);
+    addButton(hit, x, y, size, size, true);
+}
+
+void EyePanel::drawIpd(const Pen& pen, const UiText& t, const ipd_screen::View& v) {
+    using ipd_screen::Phase;
+    const double x0 = kInnerX;
+    const double x1 = kInnerRight;
+    const double width = x1 - x0;
+    const auto paragraph = [&](double& baseline, const std::string& text, double size, Color color, bool bold,
+                               size_t maxLines) {
+        for (const std::string& line : wrapText(pen, text, size, bold, width, maxLines)) {
+            pen.text(x0, baseline, line, size, color, bold);
+            baseline += size * 1.45;
+        }
+    };
+    const double top = kContentY + 18;
+    pen.text(x0, top + 24, t.ipdTitle, fitSize(pen, t.ipdTitle, 22, 16, width, true), kText, true);
+    double baseline = top + 96;
+    switch (v.phase) {
+        case Phase::Closed: break;
+        case Phase::Measuring: {
+            paragraph(baseline, t.ipdLookDot, 30, kText, true, 2);
+            baseline += 6;
+            paragraph(baseline, v.overtime ? t.ipdStillMeasuring : t.ipdMeasuringHow, 17, kTextMuted, false, 3);
+            // The usual time left, running down (past it, still measuring: the time left until it gives up)
+            const double barY = baseline + 8;
+            const double barW = width - 80;
+            fillRounded(pen, x0, barY, barW, 12, 6, kBorder);
+            if (v.progress > 0.001) fillRounded(pen, x0, barY, std::max(12.0, barW * v.progress), 12, 6, kAccent);
+            if (v.secondsLeft > 0) pen.text(x0 + barW + 16, barY + 12, std::to_string(v.secondsLeft), 20, kTextMuted, true);
+            break;
+        }
+        case Phase::Result: {
+            const std::string title = ipd_screen::resultTitle(t, v);
+            paragraph(baseline, title, fitSize(pen, title, 34, 22, width, true), kText, true, 1);
+            // (how many measurements it averages, or that it is from before)
+            if (const std::string basis = ipd_screen::basisLine(t, v); !basis.empty()) {
+                baseline -= 10;
+                paragraph(baseline, basis, fitSize(pen, basis, 17, 13, width, false), kTextMuted, false, 1);
+                baseline += 6;
+            }
+            baseline += 10;
+            // The setting now, as the dial turns ("That's it" once it is right)
+            const std::string setting = formatText(t.ipdSettingFormat, ipd_screen::settingText(v.settingMm));
+            pen.text(x0, baseline, setting, 26, v.matched ? kSuccess : kText, true);
+            if (v.matched) {
+                pen.text(x0 + pen.measure(setting, 26, true) + 18, baseline, t.ipdSettingOk, 22, kSuccess, true);
+            }
+            baseline += 26 * 1.45 + 6;
+            paragraph(baseline, t.ipdTurnHow, 17, kText, false, 2);
+            baseline += 4;
+            paragraph(baseline, t.ipdNote, 15, kTextMuted, false, 2);
+            break;
+        }
+        case Phase::Failed:
+            paragraph(baseline, t.ipdFailed, 30, kWarning, true, 1);
+            baseline += 6;
+            paragraph(baseline, ipd_screen::failureText(t, v), 17, kText, false, 3);
+            // (the dial near an end: the middle first)
+            if (const std::string hint = ipd_screen::dialHint(t, v); !hint.empty()) {
+                baseline += 4;
+                paragraph(baseline, hint, 17, kWarning, true, 2);
+            }
+            break;
+    }
+    // "Close", and "Measure again" beside it (the main button once there is a result or a failure)
+    const double buttonH = 56;
+    const double buttonY = kContentY + kContentH - 18 - buttonH;
+    const double closeW = std::max(140.0, pen.measure(t.ipdClose, 18, true) + 48);
+    drawButton(pen, x1 - closeW, buttonY, closeW, buttonH, t.ipdClose, {PanelAction::IpdClose, nullptr, 0}, true, false,
+               18);
+    const double againW = std::max(220.0, pen.measure(t.ipdAgain, 19, true) + 56);
+    drawButton(pen, x1 - closeW - 14 - againW, buttonY, againW, buttonH, t.ipdAgain, {PanelAction::IpdOpen, nullptr, 1},
+               true, v.phase != Phase::Measuring, 19);
 }
 
 void EyePanel::drawEyeFitHelp(const Pen& pen, const UiText& t) {
@@ -4928,8 +5483,8 @@ void EyePanel::drawEyeFitHelp(const Pen& pen, const UiText& t) {
         double name, text, use;
     };
     const Sizes choices[] = {{17, 15, 14}, {16, 15, 14}, {16, 14, 13}, {15, 14, 13}, {15, 14, 12}, {15, 13, 13},
-                             {15, 13, 12}, {14, 12, 12}};
-    constexpr int kEntries = 7;
+                             {15, 13, 12}, {14, 12, 12}, {14, 12, 11}, {13, 12, 11}};
+    constexpr int kEntries = 8;
     struct Entry {
         std::vector<std::string> name, text, use;
         double h = 0;
@@ -4951,7 +5506,7 @@ void EyePanel::drawEyeFitHelp(const Pen& pen, const UiText& t) {
                   e.use.size() * s.use * 1.4;
         }
         tallest = 1e9;
-        for (int k = 3; k <= 5; ++k) {
+        for (int k = 3; k <= 6; ++k) {
             double column[2] = {0, 0};
             for (int i = 0; i < kEntries; ++i) column[i < k ? 0 : 1] += entries[i].h + gap;
             const double taller = std::max(column[0], column[1]) - gap;
@@ -5674,6 +6229,11 @@ double EyePanel::drawSectionTitle(const Pen& pen, double y, const std::string& t
 }
 
 void EyePanel::drawAdvanced(const Pen& pen, const UiText& t, const PanelModel& m, const SettingsView& v) {
+    // The guest eye test's sheet over everything else there (a guest may be wearing the headset)
+    if (m.guest.stage != guest_test::Stage::Closed) {
+        drawGuest(pen, t, m);
+        return;
+    }
     if (historyOpen_) {
         drawHistory(pen, t, m);
         return;
@@ -6568,59 +7128,90 @@ double EyePanel::drawToolsPage(const Pen& pen, const UiText& t, const PanelModel
             baseline += 18;
         }
         y += h + 2;
-        // Under them: one more dot for the gaze source not in use (gaze_debug_dots_compare), to compare Valve's gaze
-        // with the pupils' by eye; beside its switch, which dot is which. Only with a pupil map (the whole eye fit
-        // makes it): without one, why it can't be pressed instead. Only while the eyeball is the source (Valve's is
-        // the other dot then), unless the developer's checks are shown (setDevTools)
-        if (devTools_ || eyeballGazeInConfig(v)) {
-            // (with the eyeball, frameeyeosc's other run is Valve's once the eyeball is sent: its map and the eye camera
-            // calibration there)
+        // Under them: "Extra dots", one row of two check chips, each its own dot, on or off on its own. First, always
+        // in the same place, Valve's raw gaze (gaze_debug_dots_valve_raw, the panel's own setting): Valve's gaze as the
+        // eye server gives it, before frameeyeosc's eye fit, gaze guard, smoothing and gaze scale (a lime plus sign),
+        // pressable while the dots are on, whatever the gaze source (every sample carries it). Then the gaze source not
+        // in use (gaze_debug_dots_compare; a violet diamond), to compare Valve's gaze with the pupils' or the eyeball's
+        // by eye: only while the eyeball is the source, unless the developer's checks are shown (setDevTools), as
+        // before; pressable only with a pupil map (the whole eye fit makes it), or with the eyeball once it is sent
+        // (frameeyeosc's other run is Valve's then), grey otherwise with why on the hint line. Otherwise the hint line
+        // says which dot is the gaze being sent (each eye's colours while each eye's own gaze is sent). One row: a row
+        // more made the page scroll with the developer's checks
+        {
+            const bool compareShown = devTools_ || eyeballGazeInConfig(v);
             const bool eyeball = eyeballGazeInConfig(v);
             const bool mapped = eyeball ? eyeballNow(v, m.status) == EyeballNow::InUse : pupilMapInConfig(v);
-            const bool compare = v.flag(key::kGazeDebugDotsCompare);
-            const bool usable = on && mapped;
-            drawRowLabel(pen, t, y, h, t.rowGazeCompare, eyeball ? t.hintGazeCompareEyeball : t.hintGazeCompare, false);
-            drawSegmented(pen, kControlX, y + (h - kControlH) / 2, segW, kControlH,
-                          {{t.on, {PanelAction::SetBool, key::kGazeDebugDotsCompare, 1}, usable},
-                           {t.off, {PanelAction::SetBool, key::kGazeDebugDotsCompare, 0}, usable}},
-                          compare && mapped ? 0 : 1, 20, !usable);
-            const Color legendText = usable ? kTextMuted : kTextDisabled;
-            if (!mapped) {
-                const char* needs = eyeball ? t.gazeCompareNeedsEyeball : t.gazeCompareNeedsMap;
-                const std::vector<std::string> why = wrapText(pen, needs, 14, false, right - noteX, 2);
-                double line = y + h / 2 - (why.size() - 1) * 9 + 5;
-                for (const std::string& text : why) {
-                    pen.text(noteX, line, text, 14, legendText);
-                    line += 18;
-                }
+            const bool compare = v.flag(key::kGazeDebugDotsCompare) && mapped;
+            const bool compareUsable = on && mapped;
+            const bool valveRaw = v.flag(key::kGazeDebugDotsValveRaw);
+            if (compareShown && !mapped) {
+                drawRowLabel(pen, t, y, h, t.rowGazeExtra, eyeball ? t.gazeCompareNeedsEyeball : t.gazeCompareNeedsMap,
+                             false);
             } else {
-                // The dot(s) of the gaze being sent (each eye's colours while each eye's own gaze is sent), then the
-                // extra one: a diamond, Valve's while the pupils' is sent, the pupils' otherwise
-                // (with "eyeball" too the extra dot is Valve's: frameeyeosc's other run is the eye server's then)
-                const bool pupilSent = v.text(key::kGazeSource) != kGazeSources[0];
-                const double size = std::min(fitSize(pen, t.gazeCompareSent, 14, 11, right - noteX - 34, false),
-                                             fitSize(pen, pupilSent ? t.gazeCompareValve : t.gazeComparePupil, 14, 11,
-                                                     right - noteX - 34, false));
-                const double top = y + h / 2 - 9 + 5;
-                double x = noteX + 6;
+                // The title as with a hint, then the hint drawn here after the sent dot's colour(s)
+                drawRowLabel(pen, t, y, h, t.rowGazeExtra, " ", false);
+                const double hintY = y + h / 2 + 19;
+                double x = kInnerX + 5;
                 if (v.flag(key::kIndependentEyes)) {
-                    drawDot(pen.cr, x, top - 5, 5, kDotLeft);
+                    drawDot(pen.cr, x, hintY - 5, 5, kDotLeft);
                     x += 12;
-                    drawDot(pen.cr, x, top - 5, 5, kDotRight);
+                    drawDot(pen.cr, x, hintY - 5, 5, kDotRight);
                 } else {
-                    drawDot(pen.cr, x, top - 5, 5, kDotBoth);
+                    drawDot(pen.cr, x, hintY - 5, 5, kDotBoth);
                 }
-                pen.text(x + 12, top, t.gazeCompareSent, size, legendText);
-                const double cy = top + 18 - 5;
-                const double cx = noteX + 6;
-                cairo_move_to(pen.cr, cx, cy - 6);
-                cairo_line_to(pen.cr, cx + 6, cy);
-                cairo_line_to(pen.cr, cx, cy + 6);
-                cairo_line_to(pen.cr, cx - 6, cy);
-                cairo_close_path(pen.cr);
-                cairo_set_source_rgb(pen.cr, kDotOther.r, kDotOther.g, kDotOther.b);
-                cairo_fill(pen.cr);
-                pen.text(cx + 12, top + 18, pupilSent ? t.gazeCompareValve : t.gazeComparePupil, size, legendText);
+                x += 11;
+                const double room = kInnerX + kLabelW - x;
+                const double size = fitSize(pen, t.hintGazeExtra, 15, 11, room, false);
+                pen.text(x, hintY, ellipsize(pen, t.hintGazeExtra, size, false, room, false), size, kTextMuted);
+            }
+            // A chip: a check box, the dot's mark, its words (as drawToggle, with the mark)
+            const double chipH = 46;
+            const double chipW = (right - kControlX - 10) / 2;
+            const double chipY = y + (h - chipH) / 2;
+            const auto chip = [&](double x, const char* label, const PanelHit& hit, bool checked, bool usable,
+                                  bool diamond) {
+                const int pointer = usable ? pointerState(hit) : 0;
+                const Color edge = checked && usable ? kAccent : (usable ? kBorder : kDivider);
+                fillRounded(pen, x, chipY, chipW, chipH, chipH / 2,
+                            checked && usable ? kAccentTint : (pointer > 0 ? kControlHover : kControl));
+                strokeRounded(pen, x, chipY, chipW, chipH, chipH / 2, edge, 2);
+                const double box = 18;
+                const double bx = x + 16;
+                const double by = chipY + (chipH - box) / 2;
+                if (checked) {
+                    fillRounded(pen, bx, by, box, box, 5, usable ? kAccent : kDivider);
+                    drawCheck(pen.cr, bx + box / 2, by + box / 2, 14, usable ? kOnAccent : kTextDisabled);
+                } else {
+                    strokeRounded(pen, bx, by, box, box, 5, edge, 2);
+                }
+                const double mx = bx + box + 14;
+                const double my = chipY + chipH / 2;
+                if (diamond) {
+                    cairo_move_to(pen.cr, mx, my - 6);
+                    cairo_line_to(pen.cr, mx + 6, my);
+                    cairo_line_to(pen.cr, mx, my + 6);
+                    cairo_line_to(pen.cr, mx - 6, my);
+                    cairo_close_path(pen.cr);
+                    const Color c = usable ? kDotOther : kTextDisabled;
+                    cairo_set_source_rgb(pen.cr, c.r, c.g, c.b);
+                    cairo_fill(pen.cr);
+                } else {
+                    drawValveRawMark(pen.cr, mx, my, usable ? kDotValveRaw : kTextDisabled);
+                }
+                const double textX = mx + 14;
+                const double size = fitSize(pen, label, 16, 11, x + chipW - 14 - textX, checked);
+                pen.text(textX, centerBaseline(chipY, chipH, size), label, size, usable ? kText : kTextDisabled,
+                         checked);
+                addButton(hit, x, chipY, chipW, chipH, usable);
+            };
+            // (with "eyeball" the other dot is Valve's as gaze_source "valve" sends it: after the eye fit)
+            chip(kControlX, t.gazeExtraValveRaw, {PanelAction::SetBool, key::kGazeDebugDotsValveRaw, valveRaw ? 0 : 1},
+                 valveRaw, on, false);
+            if (compareShown) {
+                // (with "eyeball" the other dot is Valve's as gaze_source "valve" sends it: after the eye fit)
+                chip(kControlX + chipW + 10, eyeball ? t.gazeExtraValveFitted : t.gazeExtraPupil,
+                     {PanelAction::SetBool, key::kGazeDebugDotsCompare, compare ? 0 : 1}, compare, compareUsable, true);
             }
             y += h + 10;
         }
@@ -6731,9 +7322,24 @@ double EyePanel::drawToolsPage(const Pen& pen, const UiText& t, const PanelModel
         const double bw = 160;
         drawButton(pen, kControlX, y + (h - bh) / 2, bw, bh, failed ? t.eyecamRetry : t.eyecamStart,
                    {PanelAction::EyecamStart, nullptr, 0}, ready && !m.eyecam.busy, false);
+        // Beside it, the guest eye test (guest_test.h): someone else's eyes and eye video for the developer, so only
+        // with the developer's checks; not while frameeyeosc doesn't run, another check or a fit runs, or its last
+        // eye video is still put away
+        double guestW = 0.0;
+        if (devTools_) {
+            const bool busy = fitRunning(m.fit) || m.measure.phase == gaze_measure::Phase::Countdown ||
+                              m.measure.phase == gaze_measure::Phase::Running ||
+                              m.slip.phase == slip_check::Phase::Running ||
+                              m.reseat.phase == reseat_check::Phase::Running;
+            guestW = std::max(120.0, pen.measure(t.guestStart, 17, true) + 36);
+            drawButton(pen, kControlX + bw + 10, y + (h - bh) / 2, guestW, bh, t.guestStart,
+                       {PanelAction::GuestOpen, nullptr, 0}, m.status.running && !busy && !m.guest.videoPending, false,
+                       17);
+            guestW += 10;
+        }
         if (!failed) {
             // Where the video goes, before anyone starts one
-            const double textX = kControlX + bw + 14;
+            const double textX = kControlX + bw + guestW + 14;
             const std::vector<std::string> lines = wrapText(pen, t.eyecamStorageRow, 13, false, right - textX, 3);
             double baseline = y + h / 2 - (lines.size() - 1) * 8.5 + 5;
             for (const std::string& line : lines) {
@@ -6745,7 +7351,7 @@ double EyePanel::drawToolsPage(const Pen& pen, const UiText& t, const PanelModel
             const double backW = pen.measure(t.eyecamBack, 16, true) + 40;
             drawButton(pen, right - backW, y + (h - bh) / 2, backW, bh, t.eyecamBack,
                        {PanelAction::EyecamBack, nullptr, 0}, true, false, 16);
-            const double textX = kControlX + bw + 14;
+            const double textX = kControlX + bw + guestW + 14;
             const double textRight = right - backW - 12;
             const std::string& message = eyecam::shownMessage(es, m.language);
             const std::string why = message.empty() ? std::string(t.eyecamErrorTitle) : message;
@@ -6799,6 +7405,345 @@ double EyePanel::drawContribRow(const Pen& pen, const UiText& t, const PanelMode
         baseline += 17;
     }
     return h;
+}
+
+void EyePanel::drawGuest(const Pen& pen, const UiText& t, const PanelModel& m) {
+    using guest_test::Stage;
+    const guest_test::Sheet& g = m.guest;
+    const double x0 = kInnerX;
+    const double x1 = kInnerRight;
+    const double width = x1 - x0;
+    const double cx = (kRightX + kRight) / 2;
+    const auto paragraph = [&](double& baseline, const std::string& text, double size, Color color, bool bold,
+                               double left, double w, size_t maxLines) {
+        for (const std::string& line : wrapText(pen, text, size, bold, w, maxLines)) {
+            pen.text(left, baseline, line, size, color, bold);
+            baseline += size * 1.45;
+        }
+    };
+
+    // The run: the step's line large, its time left, which step, the eye video, how it goes, a big "Stop"
+    if (g.stage == Stage::Running) {
+        const guest_test::View& view = g.test;
+        const std::vector<guest_test::Step>& plan = guest_test::steps(view.reseat);
+        const int step = std::clamp(view.step, 0, static_cast<int>(plan.size()) - 1);
+        const guest_test::Step& s = plan[step];
+        const std::string line = guest_test::instruction(t, s, view.waiting);
+        double baseline = kContentY + 92;
+        textCentered(pen, cx, baseline, line, fitSize(pen, line, 34, 20, width - 40, true), kText, true);
+        const double barW = std::min(520.0, width - 100);
+        const double barX = cx - barW / 2 - 24;
+        const double barY = baseline + 26;
+        const double barH = 12;
+        fillRounded(pen, barX, barY, barW, barH, barH / 2, kDivider);
+        const double length = s.kind == guest_test::StepKind::Reseat ? guest_test::kReseatMinSec : s.seconds;
+        const double left = std::clamp(view.stepLeft / length, 0.0, 1.0);
+        if (left > 0.001) fillRounded(pen, barX, barY, std::max(barH, barW * left), barH, barH / 2, kAccent);
+        const int seconds = static_cast<int>(std::ceil(view.stepLeft - 1e-9));
+        if (seconds > 0) pen.text(barX + barW + 14, barY + barH, std::to_string(seconds), 18, kTextMuted, true);
+        baseline = barY + barH + 42;
+        char text[96];
+        std::snprintf(text, sizeof(text), t.guestStepFormat, std::to_string(step + 1).c_str(),
+                      std::to_string(plan.size()).c_str());
+        textCentered(pen, cx, baseline, text, 17, kTextMuted, false);
+        const bool video = view.video == guest_test::VideoState::Asked || view.video == guest_test::VideoState::On;
+        const char* videoText = video                                         ? t.slipRunVideo
+                                : view.video == guest_test::VideoState::Off ? t.slipVideoOff
+                                                                              : t.slipVideoRefused;
+        baseline += 24;
+        textCentered(pen, cx, baseline, videoText, 15, video ? kText : kTextMuted, false);
+        baseline += 8;
+        size_t lines = 0;
+        for (const std::string& sentence : sentences(t.guestRunHow)) {
+            if (lines >= 3) break;
+            for (const std::string& l : wrapText(pen, sentence, 17, false, width - 40, 3 - lines)) {
+                baseline += 26;
+                textCentered(pen, cx, baseline, l, 17, kTextMuted, false);
+                ++lines;
+            }
+        }
+        const double stopW = 360;
+        const double stopH = 84;
+        drawButton(pen, cx - stopW / 2, kContentY + kContentH - 36 - stopH, stopW, stopH, t.measureStop,
+                   {PanelAction::GuestStop, nullptr, 0}, true, false, 32);
+        return;
+    }
+
+    // The title (the list's own), the cross where the sheet can be closed, what it is
+    const bool closable = g.stage == Stage::Setup || g.stage == Stage::List || g.stage == Stage::Finished;
+    const double closeS = 52;
+    const double closeX = x1 - closeS;
+    const double headY = kContentY + 20;
+    if (closable) drawSheetClose(pen, {PanelAction::GuestClose, nullptr, 0}, closeX, headY + 2, closeS);
+    const double titleRight = closeX - 16;
+    const char* title = g.stage == Stage::List ? t.guestListTitle : t.guestRow;
+    pen.text(x0, headY + 26, title, fitSize(pen, title, 22, 16, titleRight - x0, true), kText, true);
+    const char* about = g.stage == Stage::List ? t.guestListNote : t.guestAbout;
+    pen.text(x0, headY + 50, ellipsize(pen, about, 14, false, titleRight - x0, false), 14, kTextMuted);
+    const double buttonH = 52;
+    const double buttonY = kContentY + kContentH - 22 - buttonH;
+
+    if (g.stage == Stage::Setup) {
+        double y = headY + 78;
+        // (the session's label is the next "guest-N" by itself: nothing to type on the headset)
+        // The re-seat round
+        const double toggleW = std::min(width, pen.measure(t.guestReseatToggle, 16, false) + 80);
+        drawToggle(pen, x0, y, toggleW, 46, t.guestReseatToggle, {PanelAction::GuestReseat, nullptr, g.reseat ? 0 : 1},
+                   g.reseat, true);
+        y += 46 + 14;
+        // What happens, and how long
+        char minutes[16];
+        std::snprintf(minutes, sizeof(minutes), "%.0f", std::ceil(guest_test::plannedSec(g.reseat) / 60.0));
+        double baseline = y + 16;
+        paragraph(baseline, formatText(t.guestPlanFormat, minutes), 16, kText, false, x0, width, 3);
+        baseline += 4;
+        paragraph(baseline, t.guestHoldNote, 15, kTextMuted, false, x0, width, 3);
+        baseline += 4;
+        // (the guest's IPD first: "Measure IPD" on the Eye fit tab; no step of the test)
+        paragraph(baseline, t.guestIpdHint, 15, kTextMuted, false, x0, width, 2);
+        baseline += 4;
+        // What could keep it from starting (or keep the eye video out)
+        const bool room = guest_test::fits(g.freeBytes, g.reseat);
+        const std::string need = contrib::sizeText(guest_test::videoBytes(g.reseat) + guest_test::kMarginBytes);
+        if (!room) {
+            paragraph(baseline, formatText(t.guestNoSpaceFormat, need), 15, kDanger, true, x0, width, 2);
+        } else if (g.freeBytes >= 0) {
+            paragraph(baseline,
+                      formatLong(t.guestSpaceFormat, contrib::sizeText(g.freeBytes),
+                                 contrib::sizeText(guest_test::videoBytes(g.reseat))),
+                      14, kTextMuted, false, x0, width, 1);
+        }
+        if (!g.eyeData) paragraph(baseline, t.guestNeedsData, 15, kDanger, true, x0, width, 2);
+        if (!g.videoOk) paragraph(baseline, t.guestNoVideo, 15, kWarning, true, x0, width, 2);
+        if (!g.error.empty()) paragraph(baseline, g.error, 14, kDanger, true, x0, width, 2);
+        const double handW = std::max(260.0, pen.measure(t.guestHandOver, 20, true) + 60);
+        drawButton(pen, x1 - handW, buttonY, handW, buttonH, t.guestHandOver, {PanelAction::GuestHandOver, nullptr, 0},
+                   g.eyeData && room, true, 20);
+        // The sessions kept: "Sessions" and how many (at the bottom left)
+        const double listW = std::max(130.0, pen.measure(t.guestSessions, 17, true) + 40);
+        drawButton(pen, x0, buttonY, listW, buttonH, t.guestSessions, {PanelAction::GuestOpen, nullptr, 1},
+                   !g.sessions.empty(), false, 17);
+        if (!g.sessions.empty()) {
+            char line[256];
+            std::snprintf(line, sizeof(line), t.guestRowCountFormat, static_cast<int>(g.sessions.size()),
+                          contrib::sizeText(g.sessionsBytes).c_str());
+            const double textX = x0 + listW + 14;
+            const std::vector<std::string> lines = wrapText(pen, line, 13, false, x1 - handW - 14 - textX, 3);
+            double lb = buttonY + buttonH / 2 - (lines.size() - 1) * 8.5 + 5;
+            for (const std::string& l : lines) {
+                pen.text(textX, lb, l, 13, kTextMuted);
+                lb += 17;
+            }
+        }
+        return;
+    }
+
+    if (g.stage == Stage::Consent) {
+        // For the guest: the question large, then what, where, how it is used, stopping and minors, a title and its
+        // text each
+        double y = headY + 62;
+        double baseline = y + 26;
+        paragraph(baseline, t.guestConsentLead, 22, kText, true, x0, width, 2);
+        baseline += 4;
+        const char* titles[5] = {t.guestWhatTitle, t.guestWhereTitle, t.guestUseTitle, t.guestStopTitle,
+                                 t.guestMinorTitle};
+        const char* texts[5] = {t.guestWhat, t.guestWhere, t.guestUse, t.guestStopText, t.guestMinor};
+        const double titleW = 150;
+        for (int i = 0; i < 5; ++i) {
+            const double top = baseline;
+            pen.text(x0, top, titles[i], fitSize(pen, titles[i], 16, 12, titleW - 12, true), kTextMuted, true);
+            paragraph(baseline, texts[i], 16, kText, false, x0 + titleW, width - titleW, 3);
+            baseline += 3;
+        }
+        // frameeyeosc holding the owner's learning (said only when it doesn't, or not yet)
+        const bool waiting = g.holdKnown && !g.held;
+        if (waiting) paragraph(baseline, t.guestWaitHold, 14, kTextMuted, false, x0, width, 1);
+        if (!g.holdKnown && m.status.running) paragraph(baseline, t.guestNoHold, 14, kWarning, true, x0, width, 2);
+        if (!g.error.empty()) paragraph(baseline, g.error, 14, kDanger, true, x0, width, 2);
+        const double agreeW = std::max(260.0, pen.measure(t.guestAgree, 20, true) + 60);
+        drawButton(pen, x1 - agreeW, buttonY, agreeW, buttonH, t.guestAgree, {PanelAction::GuestAgree, nullptr, 0},
+                   !waiting && g.eyeData, true, 20);
+        const double declineW = std::max(160.0, pen.measure(t.guestDecline, 18, true) + 48);
+        drawButton(pen, x1 - agreeW - 14 - declineW, buttonY, declineW, buttonH, t.guestDecline,
+                   {PanelAction::GuestDecline, nullptr, 0}, true, false, 18);
+        return;
+    }
+
+    if (g.stage == Stage::Finished) {
+        using guest_test::Phase;
+        const guest_test::View& view = g.test;
+        const guest_test::Result& r = view.result;
+        double baseline = headY + 96;
+        const char* head = view.phase == Phase::Done      ? t.guestDoneTitle
+                           : view.phase == Phase::Stopped ? t.guestStoppedTitle
+                                                          : t.guestFailedTitle;
+        paragraph(baseline, head, 22, view.phase == Phase::Done ? kText : kWarning, true, x0, width, 1);
+        if (view.phase == Phase::Failed) {
+            if (view.noData) paragraph(baseline, t.guestNoData, 15, kTextMuted, false, x0, width, 2);
+            if (view.timedOut) {
+                const std::string waited = std::to_string(static_cast<int>(guest_test::kReseatMaxSec));
+                paragraph(baseline, formatText(t.reseatTimedOutFormat, waited), 15, kTextMuted, false, x0, width, 2);
+            }
+        }
+        paragraph(baseline, t.guestHandBack, 18, kAccent, true, x0, width, 1);
+        if (g.cameras) paragraph(baseline, t.guestRelearnHint, 14, kTextMuted, false, x0, width, 2);
+        baseline += 6;
+        // How often each pupil was found, by what the eyes did: a small table
+        pen.text(x0, baseline, t.guestSeenTitle, 15, kTextMuted, true);
+        baseline += 22;
+        const double labelW = 170;
+        const double colW = std::min(150.0, (width - labelW) / 3);
+        pen.text(x0 + labelW, baseline, t.guestLeft, 15, kTextMuted, true);
+        pen.text(x0 + labelW + colW, baseline, t.guestRight, 15, kTextMuted, true);
+        pen.text(x0 + labelW + colW * 2, baseline, t.guestValveOpen, fitSize(pen, t.guestValveOpen, 15, 11, colW, true),
+                 kTextMuted, true);
+        const char* looks[guest_test::kLookCount] = {t.guestLookOpen, t.guestLookSquint, t.guestLookHalf,
+                                                     t.guestLookBlink};
+        const auto percent = [](double share) -> std::string {
+            if (!std::isfinite(share)) return "—";
+            char text[16];
+            std::snprintf(text, sizeof(text), "%.0f%%", share * 100);
+            return text;
+        };
+        for (int i = 0; i < guest_test::kLookCount; ++i) {
+            baseline += 24;
+            const guest_test::PupilSeen& seen = r.looks[i];
+            pen.text(x0, baseline, looks[i], 16, kText, true);
+            pen.text(x0 + labelW, baseline, percent(seen.share(0)), 16, kText, false);
+            pen.text(x0 + labelW + colW, baseline, percent(seen.share(1)), 16, kText, false);
+            pen.text(x0 + labelW + colW * 2, baseline, percent(seen.usableShare()), 16, kText, false);
+        }
+        baseline += 30;
+        // Off the dots in the held-out rounds: Valve's, and the camera source's with the owner's maps
+        {
+            const gaze_measure::CameraWords cam = gaze_measure::cameraWords(t, r.eyeball);
+            std::string line = std::string(t.guestErrorTitle) + "  " + t.measureValve + " ";
+            char v[32];
+            std::snprintf(v, sizeof(v), "%.1f°", r.valveTest);
+            line += std::isfinite(r.valveTest) ? v : "—";
+            line += std::string("  ") + cam.name + " ";
+            std::snprintf(v, sizeof(v), "%.1f°", r.cameraTest);
+            line += r.mapped && std::isfinite(r.cameraTest) ? std::string(v) + " " + t.guestOwnerMaps
+                                                            : std::string(r.mapped ? "—" : cam.noMap);
+            paragraph(baseline, line, 16, kText, false, x0, width, 2);
+        }
+        // The owner's files, frameeyeosc's hold, where it went, the eye video
+        if (g.ownerOk) {
+            const std::string total = std::to_string(g.info.ownerLines.size());
+            paragraph(baseline, formatText(t.guestOwnerSameFormat, total), 15, kSuccess, true, x0, width, 1);
+        } else {
+            std::string names;
+            for (const std::string& path : g.ownerChanged) {
+                const size_t slash = path.find_last_of('/');
+                names += (names.empty() ? "" : ", ") + (slash == std::string::npos ? path : path.substr(slash + 1));
+            }
+            paragraph(baseline, formatLong(t.guestOwnerChangedFormat, names), 15, kDanger, true, x0, width, 2);
+        }
+        if (g.info.coreHold != "yes") paragraph(baseline, t.guestHoldMissing, 15, kDanger, true, x0, width, 2);
+        if (!g.dir.empty()) {
+            paragraph(baseline, formatLong(t.guestFolderFormat, recorder::shortPath(g.dir) + "/"), 14, kTextMuted,
+                      false, x0, width, 2);
+        }
+        std::string video;
+        if (g.videoPending) {
+            video = t.guestVideoPending;
+        } else if (g.info.video.compare(0, 6, "video/") == 0) {
+            video = t.guestVideoMoved;
+        } else {
+            video = formatLong(t.guestVideoNoneFormat, g.info.video);
+        }
+        paragraph(baseline, video, 14, kTextMuted, false, x0, width, 2);
+        if (!g.error.empty()) {
+            paragraph(baseline, formatLong(t.guestErrorFormat, g.error), 14, kDanger, true, x0, width, 2);
+        }
+        const double closeW = std::max(160.0, pen.measure(t.measureClose, 18, true) + 48);
+        drawButton(pen, x1 - closeW, buttonY, closeW, buttonH, t.measureClose, {PanelAction::GuestClose, nullptr, 0},
+                   true, false, 18);
+        return;
+    }
+
+    // The list: a row a session (newest first), each with "Delete"; its confirmation over it
+    double y = headY + 78;
+    if (g.sessions.empty()) {
+        textCentered(pen, cx, kContentY + kContentH / 2, t.guestListEmpty, 22, kTextMuted, true);
+    }
+    const double rowH = 50;
+    const size_t fit = static_cast<size_t>(std::max(0.0, (buttonY - 40 - y) / rowH));
+    for (size_t i = 0; i < g.sessions.size() && i < fit; ++i) {
+        const guest_test::Entry& e = g.sessions[i];
+        const char* result = e.info.result == "done"      ? t.guestResultDone
+                             : e.info.result == "stopped" ? t.guestResultStopped
+                             : e.info.result == "failed"  ? t.guestResultFailed
+                                                          : t.guestResultRunning;
+        const double deleteW = std::max(100.0, pen.measure(t.guestDelete, 16, true) + 36);
+        drawButton(pen, x1 - deleteW, y + 4, deleteW, rowH - 8, t.guestDelete,
+                   {PanelAction::GuestDelete, nullptr, static_cast<int>(i)}, g.confirm < 0, false, 16);
+        const std::string label = e.info.label.empty() ? e.name : e.info.label;
+        const double labelW = 220;
+        pen.text(x0, y + rowH / 2 + 6, ellipsize(pen, label, 18, true, labelW - 12, false), 18, kText, true);
+        std::string detail = e.info.start.substr(0, 16) + "  " + result + "  " + contrib::sizeText(e.bytes);
+        // (the owner's files changed, at the end or by the time the hold was over: before the rest, in red)
+        const bool changed = e.info.ownerFiles.compare(0, 7, "CHANGED") == 0 ||
+                             e.info.ownerAtRelease.compare(0, 7, "CHANGED") == 0;
+        if (!e.videoLeft.empty()) {
+            detail += std::string("  ") + t.guestVideoLeftShort;
+        } else if (!e.video) {
+            detail += std::string("  ") + t.guestNoVideoShort;
+        }
+        double detailX = x0 + labelW;
+        if (changed) {
+            pen.text(detailX, y + rowH / 2 + 6, t.guestChangedShort, 15, kDanger, true);
+            detailX += pen.measure(t.guestChangedShort, 15, true) + 10;
+        }
+        pen.text(detailX, y + rowH / 2 + 6,
+                 ellipsize(pen, detail, 15, false, std::max(0.0, x1 - deleteW - 14 - detailX), false), 15, kTextMuted);
+        y += rowH;
+        cairo_set_source_rgb(pen.cr, kDivider.r, kDivider.g, kDivider.b);
+        cairo_set_line_width(pen.cr, 1);
+        cairo_move_to(pen.cr, x0, y);
+        cairo_line_to(pen.cr, x1, y);
+        cairo_stroke(pen.cr);
+    }
+    if (g.sessions.size() > fit) {
+        pen.text(x0, y + 22, "+" + std::to_string(g.sessions.size() - fit), 15, kTextMuted, true);
+    }
+    if (!g.message.empty()) {
+        double baseline = buttonY - 14;
+        pen.text(x0, baseline, ellipsize(pen, g.message, 15, true, width, false), 15, kText, true);
+    }
+    const double closeW = std::max(160.0, pen.measure(t.measureClose, 18, true) + 48);
+    drawButton(pen, x1 - closeW, buttonY, closeW, buttonH, t.measureClose, {PanelAction::GuestClose, nullptr, 0},
+               g.confirm < 0, false, 18);
+    // "Delete this one?": a card in the middle, as the other confirmations
+    if (g.confirm >= 0 && g.confirm < static_cast<int>(g.sessions.size())) {
+        // (the list under it dimmed)
+        pen.color(kBg, 0.7);
+        pen.roundedRect(kRightX, kContentY, kRight - kRightX, kContentH, 20);
+        cairo_fill(pen.cr);
+        const guest_test::Entry& e = g.sessions[g.confirm];
+        const double w = kRight - kRightX - 120;
+        const double x = kRightX + 60;
+        const double ix = x + 28;
+        const double innerW = w - 56;
+        const std::string body = formatLong(t.guestDeleteConfirmFormat, e.info.label.empty() ? e.name : e.info.label);
+        const std::vector<std::string> lines = wrapText(pen, body, 18, false, innerW, 4);
+        const double h = 26 + lines.size() * 28.0 + 22 + kControlH + 26;
+        double cy = kContentY + 80 + std::max(0.0, (kContentH - 80 - h) / 2);
+        drawCard(pen, x, cy, w, h, 20, kCard, kDanger, 2);
+        cy += 26;
+        for (const std::string& line : lines) {
+            pen.text(ix, cy + 18, line, 18, kText);
+            cy += 28;
+        }
+        cy += 22;
+        const double yesW = std::max(160.0, pen.measure(t.guestDeleteYes, 18, true) + 56);
+        const double yesX = ix + innerW - yesW;
+        drawButton(pen, yesX, cy, yesW, kControlH, t.guestDeleteYes, {PanelAction::GuestDeleteConfirm, nullptr, 0},
+                   true, false, 18);
+        const double noW = std::max(140.0, pen.measure(t.guestDeleteNo, 18, true) + 48);
+        drawButton(pen, yesX - 12 - noW, cy, noW, kControlH, t.guestDeleteNo,
+                   {PanelAction::GuestDeleteCancel, nullptr, 0}, true, true, 18);
+    }
 }
 
 double EyePanel::drawFilesPage(const Pen& pen, const UiText& t, const PanelModel& m, double top, double right) {
@@ -7168,9 +8113,9 @@ void EyePanel::drawRecordsAll(const Pen& pen, const UiText& t, const PanelModel&
                  });
 }
 
-double EyePanel::drawRecordBar(const Pen& pen, const UiText& t, const std::string& folder, bool calib, double x0,
-                               double x1, double y, bool draw) {
-    const char* text = calib ? t.recordSavedCalib : t.recordSavedFit;
+double EyePanel::drawRecordBar(const Pen& pen, const UiText& t, const std::string& folder, double x0, double x1,
+                               double y, bool draw) {
+    const char* text = t.recordSavedCalib;
     const double padX = 16;
     const double iconW = 30;
     const double bh = 38;
@@ -7654,7 +8599,7 @@ void EyePanel::openIntroDue(const PanelModel& model) {
     }
     if (fitRunning(model.fit) || model.measure.phase == gaze_measure::Phase::Countdown ||
         model.measure.phase == gaze_measure::Phase::Running || model.slip.phase == slip_check::Phase::Running ||
-        model.reseat.phase == reseat_check::Phase::Running) {
+        model.reseat.phase == reseat_check::Phase::Running || model.guest.stage != guest_test::Stage::Closed) {
         return;
     }
     int page = -1;
@@ -8047,7 +8992,7 @@ void EyePanel::drawRun(const Pen& pen, const UiText& t, const PanelModel& m, con
                        false, 28);
             // A calibration's log was saved: where to find it
             if (calibRun && !m.records.lastCalib.empty()) {
-                drawRecordBar(pen, t, m.records.lastCalib, true, kInnerX, kInnerRight, by + bh + 16);
+                drawRecordBar(pen, t, m.records.lastCalib, kInnerX, kInnerRight, by + bh + 16);
             }
             break;
         }
@@ -8710,7 +9655,7 @@ double EyePanel::setupCard(const Pen& pen, const UiText& t, const PanelModel& m,
                 // Its log was saved: where to find it
                 if (!m.records.lastCalib.empty()) {
                     y += 16;
-                    y += drawRecordBar(pen, t, m.records.lastCalib, true, x0, x1, y, draw) - 12;
+                    y += drawRecordBar(pen, t, m.records.lastCalib, x0, x1, y, draw) - 12;
                 }
             } else {
                 para(t.setupFailBody, 17, kText, false, 38, 26, 2);
@@ -10477,10 +11422,11 @@ void EyePanel::render(const PanelModel& model) {
             }
         }
     }
-    // While the gaze error check runs (its screen on the Advanced tab), only the tabs (leaving stops it) and "Stop"
+    // While the gaze error check runs (its screen on the Advanced tab, or the Eye fit tab's when started from its
+    // "Gaze source" strip), only the tabs (leaving stops it) and "Stop"
     const bool measuring =
         model.measure.phase == gaze_measure::Phase::Countdown || model.measure.phase == gaze_measure::Phase::Running;
-    if (!cameraView && tab_ == PanelTab::Advanced && measuring) {
+    if (!cameraView && (tab_ == PanelTab::Advanced || tab_ == PanelTab::EyeFit) && measuring) {
         pen.color(kBg, 0.72);
         cairo_rectangle(pen.cr, kStatusX, kStatusY, kStatusW, kStatusH);
         cairo_fill(pen.cr);

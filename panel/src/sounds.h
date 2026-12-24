@@ -106,6 +106,14 @@ public:
      */
     void play(Cue cue);
 
+    /**
+     * Play a WAV file of someone's own without waiting for it (the guest eye test's spoken cues, guest_test.h). With
+     * kMaxPlayers already playing, the oldest is stopped (a cue that says what to do now goes first).
+     * @param path the file
+     * @return false if there is no player program or it couldn't start
+     */
+    bool playFile(const std::string& path);
+
     /** Reap players that have finished (call every loop). */
     void reap();
 
@@ -116,6 +124,13 @@ private:
     std::string dir_;
     std::string program_;
     std::vector<pid_t> running_;
+
+    /**
+     * Start the player program on a file.
+     * @param file the file
+     * @return false if it couldn't start
+     */
+    bool spawn(const std::string& file);
 };
 
 }  // namespace sounds

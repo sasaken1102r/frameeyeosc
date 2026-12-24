@@ -8,6 +8,8 @@
 #include <limits>
 #include <utility>
 
+#include <sys/stat.h>
+
 namespace {
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
@@ -198,6 +200,26 @@ const char* const kPupilCenterKeys[2][2] = {
 bool eyeballGazeInConfig(const SettingsView& view) {
     const std::string source = view.text(key::kGazeSource);
     return source == kGazeSources[2] || source == kGazeSources[1];
+}
+
+bool fitCorners(const SettingsView& view, const EyeStatus& status) {
+    return eyeballGazeInConfig(view) || (status.running && status.camera.known && status.camera.present);
+}
+
+gaze_measure::GazeSource chosenGazeSource(const SettingsView& view) {
+    const std::string source = view.text(key::kGazeSource);
+    if (source == kGazeSources[2]) return gaze_measure::GazeSource::Eyeball;
+    if (source == kGazeSources[1]) return gaze_measure::GazeSource::Pupil;
+    return gaze_measure::GazeSource::Valve;
+}
+
+int gazeSourceArg(gaze_measure::GazeSource source) {
+    switch (source) {
+        case gaze_measure::GazeSource::Eyeball: return 2;
+        case gaze_measure::GazeSource::Pupil: return 1;
+        case gaze_measure::GazeSource::Valve: break;
+    }
+    return 0;
 }
 
 EyeballNow eyeballNow(const SettingsView& view, const EyeStatus& status) {
@@ -526,6 +548,21 @@ std::vector<std::string> eyeballMapFiles(const std::string& configPath) {
     if (slash == std::string::npos) return {};
     const std::string dir = configPath.substr(0, slash + 1);
     return {dir + "eyeball_map", dir + "eyeball_map_pupil"};
+}
+
+void readCameraMaps(PanelModel& model) {
+    const std::vector<std::string> files = eyeballMapFiles(model.configPath);
+    for (size_t i = 0; i < 2; ++i) {
+        struct stat info {};
+        model.cameraMaps[i] = i < files.size() && ::stat(files[i].c_str(), &info) == 0 && S_ISREG(info.st_mode);
+    }
+}
+
+bool gazeSourceMapReady(const PanelModel& model, const SettingsView& view, gaze_measure::GazeSource source) {
+    using gaze_measure::GazeSource;
+    if (source == GazeSource::Valve) return true;
+    if (source == chosenGazeSource(view) && eyeballNow(view, model.status) == EyeballNow::NoMap) return false;
+    return model.cameraMaps[source == GazeSource::Pupil ? 1 : 0];
 }
 
 std::vector<std::string> centerResetKeys() {

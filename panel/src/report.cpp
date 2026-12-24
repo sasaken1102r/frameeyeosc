@@ -574,16 +574,34 @@ bool keyLine(const LogLine& line) {
     return false;
 }
 
+bool pinnedLine(const LogLine& line) {
+    return line.source == Source::Core && startsWith(line.text, "Pupil slip: no glint-pair calibration");
+}
+
 std::vector<LogLine> flowLines(const std::vector<LogLine>& lines, size_t max) {
     std::vector<LogLine> key;
     for (const LogLine& line : lines) {
         if (keyLine(line)) key.push_back(line);
     }
     if (key.size() <= max || max == 0) return max == 0 ? std::vector<LogLine>() : key;
-    // The first few (what came before), and the last ones (how it ended)
+    // The first few (what came before), the pinned ones between (pinnedLine; a fit's end can have more than the tail
+    // holds after them), and the last ones (how it ended)
+    const size_t n = key.size();
     const size_t head = std::min<size_t>(3, max / 3);
+    size_t tail = max - head;
+    std::vector<size_t> pinned;
+    for (;;) {
+        pinned.clear();
+        for (size_t i = head; i < n - tail; ++i) {
+            if (pinnedLine(key[i])) pinned.push_back(i);
+        }
+        if (head + pinned.size() + tail <= max || tail == 0) break;
+        --tail;
+    }
+    if (head + pinned.size() + tail > max) pinned.erase(pinned.begin(), pinned.end() - (max - head - tail));
     std::vector<LogLine> kept(key.begin(), key.begin() + head);
-    kept.insert(kept.end(), key.end() - (max - head), key.end());
+    for (size_t i : pinned) kept.push_back(key[i]);
+    kept.insert(kept.end(), key.end() - tail, key.end());
     return kept;
 }
 

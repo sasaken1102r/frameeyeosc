@@ -409,6 +409,27 @@ void testKeyLines() {
     }
     CHECK(report::flowLines(lines, 100).size() == 30);
 
+    // An eye with no glint-pair calibration at a fit's end stays in the flow, however many lines come after it
+    std::vector<LogLine> fitEnd;
+    for (int i = 0; i < 5; ++i) fitEnd.push_back({static_cast<double>(i), Source::Panel, "[fit] line " + std::to_string(i)});
+    const std::string noCal =
+        "Pupil slip: no glint-pair calibration for the left eye from this fit (40 of the fit's frames with the glint "
+        "pair (needs 60); too few glint pairs seen); no slip correction until the next whole fit";
+    fitEnd.push_back({5.0, Source::Core, noCal});
+    fitEnd.push_back({5.0, Source::Core, "Pupil slip: the left eye's pupil cells of the fit (12 px, 10 frames with the "
+                                         "pair or more): pupil -> pair midpoint (px), frames"});
+    fitEnd.push_back({5.0, Source::Core, "Pupil slip:   left 224.1 186.3 -> 256.6 182.0, 38"});
+    for (int i = 0; i < 20; ++i) {
+        fitEnd.push_back({6.0 + i, Source::Panel, "[fit] after " + std::to_string(i)});
+    }
+    const std::vector<LogLine> endFlow = report::flowLines(fitEnd, 16);
+    CHECK(endFlow.size() == 16);
+    if (endFlow.size() == 16) {
+        CHECK(endFlow[2].text == "[fit] line 2" && endFlow[3].text == noCal);
+        CHECK(endFlow[4].text == "[fit] after 8" && endFlow[15].text == "[fit] after 19");
+    }
+    CHECK(report::pinnedLine({0.0, Source::Core, noCal}) && !report::pinnedLine({0.0, Source::Panel, noCal}));
+
     // In the panel's words
     const UiText& ja = uiText(Language::Ja);
     const UiText& en = uiText(Language::En);
@@ -1149,6 +1170,23 @@ void testUiState() {
     CHECK(ui_state::readIntrosSeen(path, known).empty() && !known);
     writeText(path, "not json");
     CHECK(ui_state::readIntrosSeen(path, known).empty() && !known && ui_state::exists(path));
+
+    // The last gaze error check's numbers for the "Gaze source" cards: null the first time (and when broken or not an
+    // object), kept as written, the other members too
+    ::unlink(path.c_str());
+    CHECK(ui_state::readGazeSources(path).isNull());
+    JsonValue measured;
+    measured.type = JsonValue::Type::Object;
+    measured.set("time", JsonValue::makeNumber(1797150000, true));
+    measured.set("valve_places", JsonValue::makeNumber(15, true));
+    CHECK(ui_state::writePage(path, AdvPage::Tools, error) && ui_state::writeGazeSources(path, measured, error));
+    const JsonValue read = ui_state::readGazeSources(path);
+    CHECK(read.isObject() && read.get("valve_places") != nullptr && read.get("valve_places")->number == 15);
+    CHECK(ui_state::readPage(path) == AdvPage::Tools && has(readText(path), "\"gaze_sources_measured\": {"));
+    writeText(path, "{\"gaze_sources_measured\": 3}");
+    CHECK(ui_state::readGazeSources(path).isNull());
+    writeText(path, "not json");
+    CHECK(ui_state::readGazeSources(path).isNull());
 
     // The gaze scale's locks: linked the first time (and when broken), each pair kept, the other members too
     ::unlink(path.c_str());

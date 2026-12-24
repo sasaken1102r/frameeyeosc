@@ -128,6 +128,10 @@ struct Args {
     drop_pupil: Option<eyecam::replay::DropPupil>,
     /// --resample: replay as if the cameras had run at this frame rate.
     resample: Option<f64>,
+    /// --gain (development only): replay with every frame's grey levels times this (a darker picture).
+    gain: Option<f64>,
+    /// --hold START,LOOP,SECONDS (development only): replay::Session::hold.
+    hold: Option<(f64, f64, f64)>,
     /// --calib: replay the session as this calibration and write its calib_result.json to --out.
     calib_replay: Option<eyecam::replay::CalibRun>,
     /// --preview: with --replay, also write the panel's eye preview into this folder.
@@ -187,6 +191,11 @@ const USAGE: &str = "usage: eyecam-rec [options]
                      each LABEL step (every step without LABEL; development)
   --lower-lid        with --replay: the lower-lid raise trial (adds lower_y .. lower_line to the CSV)
   --wide-line        with --replay: the widened-lid trial (adds upper_skin_raw .. skin_lift to the CSV)
+  --no-lens-relearn  with --replay: the lens edge never learnt again for want of the pupil (the engine before it)
+  --lens-shut-s S    with --replay: LENS_SHUT_S as S seconds, or off (development)
+  --gain G           with --replay: every frame's grey levels times G (a darker picture; development)
+  --hold S,L,SECS    with --replay: from S s in, the next L s of frames looped for SECS, the rest SECS later (a
+                     longer shut span on a shut step; development)
   --wide-curve S,W   with --replay: EyeWide = (rise - S * step) / (W * step) (evaluation)
   --widen-sensitivity X  with --replay: the curve for widen sensitivity X in 0..1 (default 0.5, as live)
   --preview DIR      with --replay: also write the panel's eye preview (DIR/preview, as `preview on` does live), the
@@ -238,6 +247,8 @@ fn parse_args() -> Result<Args> {
         prewarm: false,
         drop_pupil: None,
         resample: None,
+        gain: None,
+        hold: None,
         calib_replay: None,
         preview: None,
         driftlog: None,
@@ -255,6 +266,8 @@ fn parse_args() -> Result<Args> {
     };
     let mut it = std::env::args().skip(1);
     let mut prox_min_given = false;
+    // Development flags that change the engine or the frames: a replay's only, never the live service's.
+    let mut replay_only: Vec<&str> = Vec::new();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
         let number = |s: String, name: &str| -> Result<f64> {
@@ -307,6 +320,36 @@ fn parse_args() -> Result<Args> {
             }
             "--lower-lid" => args.tune.lower_lid = true,
             "--wide-line" => args.tune.wide_line = true,
+            "--no-lens-relearn" => {
+                args.tune.lens_relearn = false;
+                replay_only.push("--no-lens-relearn");
+            }
+            "--lens-shut-s" => {
+                let v = value("--lens-shut-s")?;
+                args.tune.lens_shut_s = if v == "off" { f64::INFINITY } else { number(v, "--lens-shut-s")? };
+                if args.tune.lens_shut_s <= 0.0 {
+                    return Err("--lens-shut-s needs seconds above 0, or off".into());
+                }
+                replay_only.push("--lens-shut-s");
+            }
+            "--gain" => {
+                let g = number(value("--gain")?, "--gain")?;
+                if !(g > 0.0 && g <= 4.0) {
+                    return Err("--gain needs a factor above 0 and at most 4".into());
+                }
+                args.gain = Some(g);
+                replay_only.push("--gain");
+            }
+            "--hold" => {
+                let v: Vec<f64> = value("--hold")?.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                match v[..] {
+                    [start, looped, secs] if start >= 0.0 && looped > 0.0 && secs > 0.0 => {
+                        args.hold = Some((start, looped, secs));
+                        replay_only.push("--hold");
+                    }
+                    _ => return Err("--hold needs START,LOOP,SECONDS (s, LOOP and SECONDS above 0)".into()),
+                }
+            }
             "--widen-sensitivity" => {
                 let v = number(value("--widen-sensitivity")?, "--widen-sensitivity")?;
                 (args.tune.wide_start, args.tune.wide_width) = eyecam::live::wide_curve(v);
@@ -370,6 +413,9 @@ fn parse_args() -> Result<Args> {
             _ => return Err(format!("unknown argument {arg}\n{USAGE}").into()),
         }
     }
+    if let (Some(flag), None) = (replay_only.first(), &args.replay) {
+        return Err(format!("{flag} is for --replay only").into());
+    }
     if args.serve && args.cues.is_some() {
         return Err("--cues is for one recording; with --serve the protocol comes with `start <name>`".into());
     }
@@ -407,6 +453,14 @@ fn run() -> Result<()> {
         if let Some(fps) = args.resample {
             session.resample(fps);
             eprintln!("resampled to {fps} fps: {} L + {} R frames", session.frames(0), session.frames(1));
+        }
+        if let Some(g) = args.gain {
+            session.set_gain(g);
+            eprintln!("grey levels times {g}");
+        }
+        if let Some((start, looped, secs)) = args.hold {
+            session.hold(start, looped, secs);
+            eprintln!("held: from {start} s the next {looped} s looped for {secs} s");
         }
         if args.compat {
             return Ok(eyecam::replay::write_compat(&session, &args.out, args.limit)?);
@@ -938,6 +992,13 @@ fn ctl_reply(
             }
             "ok".into()
         }
+        // (the live worker looks at it on every frame: livesvc::glints_on; the fake daemon says ok)
+        Ok(Command::GlintsOn(seconds)) => {
+            if let Some(l) = &file.live {
+                l.lease_glints(seconds, eyecam::liveshm::clock_ns(libc::CLOCK_MONOTONIC));
+            }
+            "ok".into()
+        }
         Ok(Command::DriftLogOn(stem)) => set_driftlog(true, stem.as_deref(), file),
         Ok(Command::DriftLogOff) => set_driftlog(false, None, file),
         // (in every state, as the ones above; refused while a recording or a calibration runs)
@@ -1374,6 +1435,7 @@ fn idle(
                 | Command::SetLidVeto(_)
                 | Command::Preview(_)
                 | Command::GlintTemplate
+                | Command::GlintsOn(_)
                 | Command::DriftLogOn(_)
                 | Command::DriftLogOff
                 | Command::Delete(_) => {
@@ -3898,6 +3960,8 @@ mod tests {
             prewarm: false,
             drop_pupil: None,
             resample: None,
+            gain: None,
+            hold: None,
             calib_replay: None,
             preview: None,
             driftlog: None,

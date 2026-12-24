@@ -5,7 +5,11 @@
 //! struct_size is at least that): the glint part (`glint_version`, GLINT_VERSION) since 2026-11, then the pupil shape
 //! part (`shape_version`, SHAPE_VERSION; a reader of the glint part reads 304 bytes and checks only that struct_size is
 //! at least that), then the lower-lid part (`lower_version`, LOWER_VERSION; a reader of the shape part reads 344 bytes
-//! and checks only that struct_size is at least that).
+//! and checks only that struct_size is at least that), then the iris part (`iris_version`, IRIS_VERSION; a reader of
+//! the lower-lid part reads 360 bytes and checks only that struct_size is at least that), then the glint points part
+//! (`points_version`, POINTS_VERSION; a reader of the iris part reads 376 bytes and checks only that struct_size is at
+//! least that), then the limbus part (`limbus_version`, LIMBUS_VERSION; a reader of the glint points part reads 656
+//! bytes and checks only that struct_size is at least that).
 
 use std::fs::{File, OpenOptions};
 use std::mem::{offset_of, size_of};
@@ -25,6 +29,18 @@ pub const GLINT_VERSION: u32 = 1;
 pub const SHAPE_VERSION: u32 = 2;
 /// The lower-lid part's version (`lower_version`; 0 = not written).
 pub const LOWER_VERSION: u32 = 1;
+/// The iris part's version (`iris_version`; 0 = not written). 2 since 2026-12-18: a pupil of the extended search gives
+/// the radius too (live::measured_limbus_r), the layout unchanged; 1 gave it only on a whole pupil of the usual search.
+/// 3 since later that day: the limbus's rays take the first rise out of the iris (feat::IRIS_GROUP_SHARE), the layout
+/// unchanged. 4 since 2026-12-20: or a weaker rise before it nearer the running iris radius (feat::LIMBUS_RISE_FLOOR).
+/// 5 since 2026-12-21: chosen against the running limbus radius (`limbus_ref`) instead, the layout unchanged.
+pub const IRIS_VERSION: u32 = 5;
+/// The glint points part's version (`points_version`; 0 = not written).
+pub const POINTS_VERSION: u32 = 1;
+/// The limbus part's version (`limbus_version`; 0 = not written).
+pub const LIMBUS_VERSION: u32 = 1;
+/// The most glints the glint points part holds per eye (glint::MAX_GLINTS: all a frame keeps).
+pub const POINTS_MAX: usize = 10;
 /// The file is one page; struct_size says how much of it is the struct.
 const FILE_SIZE: usize = 4096;
 
@@ -99,6 +115,27 @@ pub struct LiveShape {
     pub vis: f32,
 }
 
+/// Per eye, the glint points part (index 0 = left, 1 = right): each glint found near the pupil in the same frame as the
+/// eye's values above (written with them; glint::FindGlints::find, brightest first), in the same picture as
+/// `LiveGlint::pupil_x` / `pupil_y`, with what frameeyeosc needs to tell which of them lie on the cornea in front of the
+/// pupil (its gaze_source "pupil" takes the headset's slip from the two of them that the eye's LEDs make there).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LivePoints {
+    /// Bit 0: the glints were looked for on this frame (the glint tracking on, livesvc::glints_on, and a pupil in this
+    /// frame): `count` and `points` are this frame's. Clear: none looked for (count 0).
+    pub flags: u32,
+    /// Glints in `points` (0..=POINTS_MAX).
+    pub count: u32,
+    /// The iris radius in use (px: the engine's running value, live::Out::r; NaN before it has one).
+    pub r_used: f32,
+    /// The share of the pupil's own rays that found its edge on this frame (feat::Features::pupil_vis, 0..1; NaN without
+    /// a pupil).
+    pub pupil_vis: f32,
+    /// Each glint's x and y (px) and area (px), brightest first; NaN past `count`.
+    pub points: [[f32; 3]; POINTS_MAX],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveShm {
@@ -135,6 +172,26 @@ pub struct LiveShm {
     /// Each eye's lower-lid raise trial (`live::Out::lower_lid`), 0 relaxed .. 1 raised; NaN while settings.json
     /// `lower_lid` is off.
     pub lower_lid: [f32; 2],
+    /// IRIS_VERSION once the iris part is written.
+    pub iris_version: u32,
+    pub _pad3: u32,
+    /// Each eye's iris (limbus) radius measured on this frame (px, the same picture as `LiveGlint::pupil_x`;
+    /// live::measured_limbus_r, the iris rays' largest group): NaN on a frame that did not measure it (no whole pupil
+    /// of the usual or the extended search, too few of the iris's edge rays). The panel's IPD estimate takes the eye's
+    /// distance from the camera from it.
+    pub iris_r: [f32; 2],
+    /// POINTS_VERSION once the glint points part is written.
+    pub points_version: u32,
+    pub _pad4: u32,
+    /// Each eye's glints near the pupil on this frame.
+    pub points: [LivePoints; 2],
+    /// LIMBUS_VERSION once the limbus part is written.
+    pub limbus_version: u32,
+    pub _pad5: u32,
+    /// Each eye's running limbus radius (px, live::Out::limbus_ref: from the frames where the iris fit's two limbus
+    /// rules agree, feat::LIMBUS_RISE_FLOOR): NaN before it has one. The panel's IPD measurement keeps the frames whose
+    /// `iris_r` is near it.
+    pub limbus_ref: [f32; 2],
 }
 
 const _: () = {
@@ -163,8 +220,36 @@ const _: () = {
     assert!(offset_of!(LiveShape, angle_deg) == 8);
     assert!(offset_of!(LiveShm, lower_version) == 344);
     assert!(offset_of!(LiveShm, lower_lid) == 352);
-    assert!(size_of::<LiveShm>() == 360);
+    assert!(offset_of!(LiveShm, iris_version) == 360);
+    assert!(offset_of!(LiveShm, iris_r) == 368);
+    assert!(offset_of!(LiveShm, points_version) == 376);
+    assert!(offset_of!(LiveShm, points) == 384);
+    assert!(size_of::<LivePoints>() == 136);
+    assert!(offset_of!(LivePoints, r_used) == 8);
+    assert!(offset_of!(LivePoints, points) == 16);
+    assert!(offset_of!(LiveShm, limbus_version) == 656);
+    assert!(offset_of!(LiveShm, limbus_ref) == 664);
+    assert!(size_of::<LiveShm>() == 672);
 };
+
+/// A frame's glint points part: the glints (all of them, at most POINTS_MAX, brightest first) when `searched` (the
+/// glint tracking on and a pupil in this frame), else none.
+pub fn points_of(searched: bool, glints: &[crate::glint::Glint], r_used: f64, pupil_vis: f64) -> LivePoints {
+    let mut out = LivePoints {
+        flags: u32::from(searched),
+        count: 0,
+        r_used: r_used as f32,
+        pupil_vis: pupil_vis as f32,
+        points: [[f32::NAN; 3]; POINTS_MAX],
+    };
+    if searched {
+        for (slot, g) in out.points.iter_mut().zip(glints) {
+            *slot = [g.x, g.y, g.area as f32];
+            out.count += 1;
+        }
+    }
+    out
+}
 
 pub struct LiveWriter {
     ptr: *mut LiveShm,
@@ -217,10 +302,16 @@ impl LiveWriter {
             s.glint_version = GLINT_VERSION;
             s.shape_version = SHAPE_VERSION;
             s.lower_version = LOWER_VERSION;
+            s.iris_version = IRIS_VERSION;
+            s.points_version = POINTS_VERSION;
+            s.points = [points_of(false, &[], f64::NAN, f64::NAN); 2];
+            s.limbus_version = LIMBUS_VERSION;
+            s.limbus_ref = [f32::NAN; 2];
             s.writer_pid = std::process::id();
             s.writer_start_ns = start;
             s.magic = MAGIC;
             s.lower_lid = [f32::NAN; 2];
+            s.iris_r = [f32::NAN; 2];
         });
         std::fs::rename(&tmp, path).map_err(|e| format!("{} -> {}: {e}", tmp.display(), path.display()))?;
         Ok(w)
@@ -270,11 +361,17 @@ mod tests {
                 s.eyes[1].eye_wide = 0.5;
             });
             let r = w.read();
-            assert_eq!((r.magic, r.version, r.struct_size, r.live), (MAGIC, 1, 360, 1));
+            assert_eq!((r.magic, r.version, r.struct_size, r.live), (MAGIC, 1, 672, 1));
+            assert_eq!(r.limbus_version, LIMBUS_VERSION);
+            assert!(r.limbus_ref.iter().all(|v| v.is_nan()), "{:?}", r.limbus_ref);
+            assert_eq!(r.points_version, POINTS_VERSION);
+            assert!(r.points.iter().all(|p| p.flags == 0 && p.count == 0 && p.r_used.is_nan()), "{:?}", r.points);
             assert_eq!(r.glint_version, GLINT_VERSION);
             assert_eq!(r.shape_version, SHAPE_VERSION);
             assert_eq!(r.lower_version, LOWER_VERSION);
             assert!(r.lower_lid.iter().all(|v| v.is_nan()), "{:?}", r.lower_lid);
+            assert_eq!(r.iris_version, IRIS_VERSION);
+            assert!(r.iris_r.iter().all(|v| v.is_nan()), "{:?}", r.iris_r);
             assert_eq!(r.seq % 2, 0);
             assert_eq!(r.eyes[1].eye_wide, 0.5);
         }
@@ -283,14 +380,21 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[52..56].try_into().unwrap()), 0, "live cleared on drop");
         assert_eq!(f32::from_le_bytes(bytes[128 + 36..128 + 40].try_into().unwrap()), 0.5);
         // The version 1 struct is unchanged in its 200 bytes; the glint part comes after it, then the shape part, then
-        // the lower-lid part (NaN while its switch is off)
+        // the lower-lid part (NaN while its switch is off), then the iris part (NaN before a frame measured it)
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 360);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 672);
+        assert_eq!(u32::from_le_bytes(bytes[376..380].try_into().unwrap()), POINTS_VERSION);
+        assert_eq!(u32::from_le_bytes(bytes[656..660].try_into().unwrap()), LIMBUS_VERSION);
+        assert!(f32::from_le_bytes(bytes[664..668].try_into().unwrap()).is_nan());
+        assert!(f32::from_le_bytes(bytes[668..672].try_into().unwrap()).is_nan());
         assert_eq!(u32::from_le_bytes(bytes[200..204].try_into().unwrap()), GLINT_VERSION);
         assert_eq!(u32::from_le_bytes(bytes[304..308].try_into().unwrap()), SHAPE_VERSION);
         assert_eq!(u32::from_le_bytes(bytes[344..348].try_into().unwrap()), LOWER_VERSION);
         assert!(f32::from_le_bytes(bytes[352..356].try_into().unwrap()).is_nan());
         assert!(f32::from_le_bytes(bytes[356..360].try_into().unwrap()).is_nan());
+        assert_eq!(u32::from_le_bytes(bytes[360..364].try_into().unwrap()), IRIS_VERSION);
+        assert!(f32::from_le_bytes(bytes[368..372].try_into().unwrap()).is_nan());
+        assert!(f32::from_le_bytes(bytes[372..376].try_into().unwrap()).is_nan());
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
         std::fs::remove_file(&path).unwrap();
@@ -394,12 +498,24 @@ mod tests {
             lower_version: LOWER_VERSION,
             _pad2: 0,
             lower_lid: [0.25, 0.5],
+            iris_version: IRIS_VERSION,
+            _pad3: 0,
+            iris_r: [56.5, 47.25],
+            points_version: POINTS_VERSION,
+            _pad4: 0,
+            points: [
+                points_of(true, &[crate::glint::Glint { x: 190.5, y: 140.25, area: 6, peak: 250 }], 55.5, 0.97),
+                points_of(false, &[crate::glint::Glint { x: 1.0, y: 2.0, area: 3, peak: 200 }], 50.0, 0.5),
+            ],
+            limbus_version: LIMBUS_VERSION,
+            _pad5: 0,
+            limbus_ref: [54.25, f32::NAN],
         };
         let (old, new) = (bytes_of(&before), bytes_of(&now));
         // Only struct_size differs in the first 304 bytes
         assert_eq!(old[..8], new[..8]);
         assert_eq!(old[12..304], new[12..304]);
-        assert_eq!(u32::from_le_bytes(new[8..12].try_into().unwrap()), 360);
+        assert_eq!(u32::from_le_bytes(new[8..12].try_into().unwrap()), 672);
         // The shape part: its version, then each eye's a, b, angle and rim share
         assert_eq!(u32::from_le_bytes(new[304..308].try_into().unwrap()), SHAPE_VERSION);
         assert_eq!(u32::from_le_bytes(new[308..312].try_into().unwrap()), 1);
@@ -409,6 +525,23 @@ mod tests {
         assert_eq!(u32::from_le_bytes(new[344..348].try_into().unwrap()), LOWER_VERSION);
         assert_eq!(f32::from_le_bytes(new[352..356].try_into().unwrap()), 0.25);
         assert_eq!(f32::from_le_bytes(new[356..360].try_into().unwrap()), 0.5);
+        // The iris part: its version, then each eye's radius
+        assert_eq!(u32::from_le_bytes(new[360..364].try_into().unwrap()), IRIS_VERSION);
+        assert_eq!(f32::from_le_bytes(new[368..372].try_into().unwrap()), 56.5);
+        assert_eq!(f32::from_le_bytes(new[372..376].try_into().unwrap()), 47.25);
+        // The glint points part: its version, then each eye's flags, count, iris radius, pupil rim share and glints
+        // (x, y, area; NaN past the count; none when not looked for)
+        let f = |at: usize| f32::from_le_bytes(new[at..at + 4].try_into().unwrap());
+        let u = |at: usize| u32::from_le_bytes(new[at..at + 4].try_into().unwrap());
+        assert_eq!(u(376), POINTS_VERSION);
+        assert_eq!((u(384), u(388), f(392), f(396)), (1, 1, 55.5, 0.97));
+        assert_eq!((f(400), f(404), f(408)), (190.5, 140.25, 6.0));
+        assert!(f(412).is_nan());
+        assert_eq!((u(520), u(524), f(528)), (0, 0, 50.0));
+        assert!(f(536).is_nan());
+        // The limbus part: its version, then each eye's running limbus radius (NaN before it has one)
+        assert_eq!((u(656), f(664)), (LIMBUS_VERSION, 54.25));
+        assert!(f(668).is_nan());
     }
 
     #[test]

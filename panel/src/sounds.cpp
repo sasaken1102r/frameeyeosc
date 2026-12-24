@@ -265,7 +265,21 @@ void Player::play(Cue cue) {
         ::waitpid(running_.front(), nullptr, 0);
         running_.erase(running_.begin());
     }
-    const std::string file = dir_ + "/" + name(cue) + ".wav";
+    spawn(dir_ + "/" + name(cue) + ".wav");
+}
+
+bool Player::playFile(const std::string& path) {
+    if (program_.empty()) return false;
+    reap();
+    if (running_.size() >= kMaxPlayers) {
+        ::kill(running_.front(), SIGTERM);
+        ::waitpid(running_.front(), nullptr, 0);
+        running_.erase(running_.begin());
+    }
+    return spawn(path);
+}
+
+bool Player::spawn(const std::string& file) {
     // No shell; stdin, stdout and stderr go to /dev/null so a player never blocks on or clutters the panel's
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
@@ -289,9 +303,10 @@ void Player::play(Cue cue) {
     posix_spawnattr_destroy(&attributes);
     if (error != 0) {
         std::fprintf(stderr, "[sound] can't start %s: %s\n", program_.c_str(), std::strerror(error));
-        return;
+        return false;
     }
     running_.push_back(pid);
+    return true;
 }
 
 }  // namespace sounds

@@ -1,0 +1,5 @@
+# The panel's guest eye test (ゲストの目のテスト): the eye video while someone other than the headset's owner looks at
+# the panel's dots, narrows and half-closes the eyes and blinks on its cues. No prompts of its own (the panel shows
+# them); one long step, longer than the test can take, stopped by the panel when the test ends. One beep at the start
+# and two long at the end.
+900 normal

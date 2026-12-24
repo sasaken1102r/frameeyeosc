@@ -73,7 +73,9 @@ struct PacketEye {
 struct Packet {
     double time = 0.0;
     float gaze[6] = {0, 0, 0, 0, 0, 0};     ///< left x/y, right x/y, combined x/y as sent; 1.0 = 45°
-    float rawGaze[6] = {0, 0, 0, 0, 0, 0};  ///< the same before smoothing
+    /// the same before smoothing: Valve's own gaze as the eye server gives it, before anything of frameeyeosc's (no
+    /// eye fit, gaze guard, other source, smoothing or gaze scale; src/dots.rs); the Valve raw dot shows [4], [5]
+    float rawGaze[6] = {0, 0, 0, 0, 0, 0};
     float unscaledGaze[6] = {0, 0, 0, 0, 0, 0};  ///< the same as sent, but before the user's gaze scale
     bool independent = false;              ///< each eye's own gaze is sent (two dots)
     bool scaled = false;                   ///< the user's gaze scale is in use (not 1 on all sides): rings too
@@ -183,6 +185,22 @@ double dotWidth(double distance);
  * @return false if the sample has no other gaze
  */
 bool otherDotPose(const Packet& packet, double ipd, double distance, Pose& out);
+
+/**
+ * Where the Valve raw dot goes (gaze_debug_dots_valve_raw, the panel's own setting): Valve's combined gaze as the eye
+ * server gives it (the sample's rawGaze[4], [5]: its fixation point, before the eye fit, the gaze guard, smoothing and
+ * the gaze scale), along the ray from between the eyes, as the combined dot, whether or not each eye's own gaze is
+ * sent. It needs no datagram of its own: every sample's carries it (an older frameeyeosc's too). None for a sample
+ * where either value is at the end of the scale (|x| or |y| 1.0 = 45°, farther than eyes turn): the eye server gave
+ * no direction ahead (a fixation point of zero, as it can during a blink, comes out as 1, 1 from frameeyeosc's
+ * angles), so the dot isn't thrown into the corner.
+ * @param packet the sample
+ * @param ipd the distance between the eyes (m)
+ * @param distance how far along the ray (m)
+ * @param out the pose
+ * @return false if the sample's Valve gaze is no direction (the dot is hidden)
+ */
+bool valveRawDotPose(const Packet& packet, double ipd, double distance, Pose& out);
 
 /** The panel's end of the socket: bound while the dots are on or the eye preview is open, non-blocking. */
 class Receiver {

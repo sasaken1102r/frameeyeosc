@@ -257,6 +257,76 @@ void testOtherGeometry() {
     CHECK(near(sent.position.x, pose.position.x) && near(sent.position.y, pose.position.y));
 }
 
+/**
+ * The Valve raw dot (gaze_debug_dots_valve_raw): Valve's combined gaze from the sample's own datagram, the bytes
+ * frameeyeosc writes at 56..63 (its "before smoothing" combined pair: the eye server's fixation point, before anything
+ * of frameeyeosc's), on the ray from between the eyes whatever each eye sends, apart from the gaze as sent; read from
+ * an older frameeyeosc's version 2 datagram the same way. No datagram of its own: an Other changes nothing of it.
+ */
+void testValveRawDot() {
+    Packet sent;
+    sent.time = 3.25;
+    const float gaze[6] = {0.1f, -0.2f, 0.3f, -0.4f, 0.12f, -0.05f};
+    std::memcpy(sent.gaze, gaze, sizeof(gaze));
+    std::memcpy(sent.unscaledGaze, gaze, sizeof(gaze));
+    std::vector<uint8_t> bytes = encode(sent);
+    // Valve's own combined x, y where frameeyeosc puts them
+    const float valve[2] = {-0.25f, 0.375f};
+    std::memcpy(bytes.data() + 56, valve, sizeof(valve));
+    for (const bool v2 : {false, true}) {
+        std::vector<uint8_t> data = bytes;
+        if (v2) {
+            data.resize(kPacketSizeV2);
+            data[4] = 2;
+        }
+        Packet packet;
+        CHECK(decode(data.data(), data.size(), packet));
+        CHECK(packet.rawGaze[4] == valve[0] && packet.rawGaze[5] == valve[1]);
+        for (const bool independent : {false, true}) {
+            packet.independent = independent;
+            Pose pose;
+            CHECK(valveRawDotPose(packet, 0.063, 1.0, pose));
+            const Pose combined = dotPose(valve[0], valve[1], 0, 0.063, 1.0);
+            CHECK(near(pose.position.x, combined.position.x) && near(pose.position.y, combined.position.y) &&
+                  near(pose.position.z, combined.position.z) && near(pose.yawDeg, combined.yawDeg) &&
+                  near(pose.pitchDeg, combined.pitchDeg));
+            // 1 m along that ray: 0.25 (11.25°) left and 0.375 (16.875°) up, not where the sent dot is
+            const double rx = std::tan(-0.25 * M_PI / 4);
+            const double ry = std::tan(0.375 * M_PI / 4);
+            const double length = std::sqrt(rx * rx + ry * ry + 1);
+            CHECK(near(pose.position.x, rx / length, 1e-6) && near(pose.position.y, ry / length, 1e-6));
+            const Pose sentPose = dotPose(packet.gaze[4], packet.gaze[5], 0, 0.063, 1.0);
+            CHECK(std::fabs(sentPose.position.x - pose.position.x) > 0.1);
+        }
+        // The other gaze's datagram (another dot) leaves it as it is
+        Other other;
+        other.time = packet.time;
+        other.has = true;
+        other.gaze[0] = 0.5f;
+        other.gaze[1] = 0.5f;
+        attachOther(packet, &other);
+        CHECK(packet.rawGaze[4] == valve[0] && packet.rawGaze[5] == valve[1]);
+    }
+    // No direction from the eye server (a fixation point of zero during a blink comes out as 1, 1; one not ahead as
+    // the end of the scale on an axis): no dot, rather than one in the corner. Just inside the end it still shows
+    const float ends[][2] = {{1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, -1.0f}, {-1.0f, 0.2f}, {-1.0f, -1.0f}};
+    for (const auto& end : ends) {
+        std::vector<uint8_t> data = bytes;
+        std::memcpy(data.data() + 56, end, sizeof(end));
+        Packet packet;
+        CHECK(decode(data.data(), data.size(), packet));
+        Pose pose;
+        pose.position.x = 7.0;
+        CHECK(!valveRawDotPose(packet, 0.063, 1.0, pose));
+        CHECK(pose.position.x == 7.0);
+    }
+    Packet inside;
+    inside.rawGaze[4] = 0.99f;
+    inside.rawGaze[5] = -0.99f;
+    Pose pose;
+    CHECK(valveRawDotPose(inside, 0.063, 1.0, pose) && pose.position.x > 0.5 && pose.position.y < -0.5);
+}
+
 void testSocket() {
     const std::string path = "/tmp/frameeyeosc-gaze-dots-test-" + std::to_string(::getpid()) + ".sock";
     Receiver receiver;
@@ -404,6 +474,7 @@ int main() {
     testSocket();
     testOther();
     testOtherGeometry();
+    testValveRawDot();
     if (gFailures == 0) std::printf("gaze-dots-test: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

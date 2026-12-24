@@ -207,6 +207,7 @@ struct Simulation {
     std::vector<int> countdown;
     double now = 100.0;
     bool mapped = true;
+    bool own = false;       // the eye-camera sources' gazes too (FEOS): see sampleAt
 
     void run(double until, bool samples = true) {
         const double dt = 1.0 / 90;
@@ -251,6 +252,22 @@ struct Simulation {
                 s.pupilBlending = true;
                 s.pupil[0] = static_cast<float>((g[0] + 9) / 45);
             }
+        }
+        if (own) {
+            // The eyeball off by (+1, 0), with one eye only from place 9 on (6 of the 15 places); the pupil position off
+            // by (+0.2, -0.2), starting cold: Valve standing in at the first two places, easing at the third
+            s.ownCame = true;
+            SourceGaze& eyeball = s.own[static_cast<int>(CameraSource::Eyeball)];
+            eyeball.present = true;
+            eyeball.state = index >= 9 ? PupilState::Right : PupilState::Pupil;
+            eyeball.gaze[0] = static_cast<float>((travelling ? 30 : g[0] + 1.0) / 45);
+            eyeball.gaze[1] = static_cast<float>((travelling ? 30 : g[1]) / 45);
+            SourceGaze& pupil = s.own[static_cast<int>(CameraSource::Pupil)];
+            pupil.present = true;
+            pupil.state = index >= 0 && index < 2 ? PupilState::Valve : PupilState::Pupil;
+            pupil.easing = index == 2;
+            pupil.gaze[0] = static_cast<float>((travelling || index < 3 ? -30 : g[0] + 0.2) / 45);
+            pupil.gaze[1] = static_cast<float>((travelling || index < 3 ? -30 : g[1] - 0.2) / 45);
         }
         return s;
     }
@@ -386,15 +403,37 @@ void testOrder() {
     std::vector<int> shown;
     const double dt = 1.0 / 90;
     bool centreFirst = false;
+    // The step count (below the dot's ring): the run's step (not the place), "1/15" .. "15/15", all the while each
+    // place is shown (its measured part too), changing only at a hop; none in the countdown
+    int counted = 0;
+    int measuredTicks = 0;
+    int lastCount = 0;
+    bool countOk = true;
     while (sim.now < 100.0 + kRunSec + 1.0) {
         const Tick tick = sim.session.tick(sim.now, sim.now);
         if (sim.session.view().phase == Phase::Countdown && tick.showTarget) {
             centreFirst = tick.yawDeg == kPositions[0].yawDeg && tick.pitchDeg == kPositions[0].pitchDeg;
+            if (tick.countStep != 0 || tick.countOf != 0) countOk = false;
         }
-        if (tick.hopped && sim.session.view().index >= 0) shown.push_back(sim.session.view().index);
+        if (tick.hopped && sim.session.view().index >= 0) {
+            shown.push_back(sim.session.view().index);
+            if (tick.countStep != static_cast<int>(shown.size()) || tick.countOf != kPositionCount) countOk = false;
+        }
+        if (sim.session.view().phase == Phase::Running && tick.showTarget) {
+            const double since = sim.now - sim.session.shownAt()[sim.session.view().index];
+            if (tick.countStep != sim.session.view().step + 1 || tick.countOf != kPositionCount) countOk = false;
+            if (tick.countStep != lastCount) {
+                // A new number only where the dot hops
+                if (!tick.hopped) countOk = false;
+                ++counted;
+            }
+            if (since >= kSettleSec) ++measuredTicks;
+            lastCount = tick.countStep;
+        }
         if (sim.session.active()) sim.session.add(sim.now + 0.002, sim.now, sim.sampleAt(sim.now));
         sim.now += dt;
     }
+    CHECK(countOk && counted == kPositionCount && lastCount == kPositionCount && measuredTicks > 1000);
     CHECK(centreFirst && shown.size() == static_cast<size_t>(kPositionCount));
     for (size_t i = 0; i < shown.size(); ++i) CHECK(shown[i] == kPositionCount - 1 - static_cast<int>(i));
     const View& v = sim.session.view();
@@ -728,6 +767,263 @@ void testGuard() {
  * Run the tests.
  * @return 0 if all passed
  */
+/** The eye-camera sources' gazes (FEOS): the datagram, on the socket, scored, and the three cards' numbers. */
+void testSources() {
+    // The datagram: the same bytes frameeyeosc writes (src/dots.rs, the_sources_datagram_reads_back_and_is_no_other)
+    SourceGazes gazes;
+    gazes.time = 19892.729813125;
+    SourceGaze& eyeball = gazes.source[static_cast<int>(CameraSource::Eyeball)];
+    SourceGaze& pupil = gazes.source[static_cast<int>(CameraSource::Pupil)];
+    eyeball.present = true;
+    eyeball.state = PupilState::Pupil;
+    eyeball.gaze[0] = 0.1f;
+    eyeball.gaze[1] = -0.2f;
+    pupil.present = true;
+    pupil.easing = true;
+    pupil.state = PupilState::Right;
+    pupil.gaze[0] = -0.05f;
+    pupil.gaze[1] = 0.3f;
+    std::vector<uint8_t> bytes = encodeSources(gazes);
+    CHECK(bytes.size() == kSourcesSize && std::memcmp(bytes.data(), "FEOS\x01\x0b\x01\x03", 8) == 0);
+    SourceGazes back;
+    CHECK(decodeSources(bytes.data(), bytes.size(), back) && back.time == gazes.time);
+    CHECK(back.source[0].present && !back.source[0].easing && back.source[0].state == PupilState::Pupil);
+    CHECK(back.source[0].gaze[0] == 0.1f && back.source[0].gaze[1] == -0.2f);
+    CHECK(back.source[1].present && back.source[1].easing && back.source[1].state == PupilState::Right);
+    CHECK(back.source[1].gaze[0] == -0.05f && back.source[1].gaze[1] == 0.3f);
+    // Without the pupil's maps: its flag, state and gaze 0
+    pupil = SourceGaze();
+    bytes = encodeSources(gazes);
+    CHECK(std::memcmp(bytes.data(), "FEOS\x01\x01\x01\x00", 8) == 0);
+    bool zeros = true;
+    for (size_t i = 24; i < 32; ++i) zeros = zeros && bytes[i] == 0;
+    CHECK(zeros && decodeSources(bytes.data(), bytes.size(), back) && !back.source[1].present);
+    // Not read as any other, nor they as it; another version or size is not it
+    Sample sample;
+    Guard guard;
+    double time = 0;
+    Raw raw;
+    CHECK(!decode(bytes.data(), bytes.size(), sample) && !decodeGuard(bytes.data(), bytes.size(), guard));
+    CHECK(!decodeRaw(bytes.data(), bytes.size(), time, raw));
+    const std::vector<uint8_t> measure = encode(Sample());
+    CHECK(!decodeSources(measure.data(), kSourcesSize, back) && !decodeSources(measure.data(), measure.size(), back));
+    bytes[4] = 2;
+    CHECK(!decodeSources(bytes.data(), bytes.size(), back));
+    bytes[4] = 1;
+    CHECK(!decodeSources(bytes.data(), bytes.size() - 1, back));
+    // A present source whose gaze isn't a number: not read
+    eyeball.gaze[0] = NAN;
+    bytes = encodeSources(gazes);
+    CHECK(!decodeSources(bytes.data(), bytes.size(), back));
+    eyeball.gaze[0] = 0.1f;
+    // Put on the sample of the same time only
+    sample = Sample();
+    sample.time = gazes.time + 1;
+    CHECK(!attachSources(gazes, sample) && !sample.ownCame);
+    sample.time = gazes.time;
+    CHECK(attachSources(gazes, sample) && sample.ownCame && sample.own[0].present && !sample.own[1].present);
+
+    // On the socket, with the sample's other datagrams in frameeyeosc's order (FEOR, FEOG, FEOS, FEOM): put on it, not
+    // on the sample after it; ones for another time on none
+    {
+        const std::string path = "/tmp/frameeyeosc-measure-sources-test-" + std::to_string(::getpid()) + ".sock";
+        Receiver receiver;
+        std::string error;
+        CHECK(receiver.open(path, error));
+        const int sender = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        sockaddr_un address {};
+        address.sun_family = AF_UNIX;
+        std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+        const auto send = [&](const std::vector<uint8_t>& data) {
+            ::sendto(sender, data.data(), data.size(), 0, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+        };
+        Sample s;
+        s.time = 3;
+        gazes.time = 3;
+        guard.time = 3;
+        send(encodeRaw(3, raw));
+        send(encodeGuard(guard));
+        send(encodeSources(gazes));
+        send(encode(s));
+        s.time = 4;
+        send(encode(s));
+        gazes.time = 99;
+        send(encodeSources(gazes));
+        s.time = 5;
+        send(encode(s));
+        std::vector<Sample> got;
+        CHECK(receiver.poll(got) == 3 && got.size() == 3);
+        if (got.size() == 3) {
+            CHECK(got[0].ownCame && got[0].own[0].present && got[0].own[0].gaze[1] == -0.2f && got[0].guarded &&
+                  got[0].raw.has);
+            CHECK(!got[1].ownCame && !got[2].ownCame);
+        }
+        ::close(sender);
+        receiver.close();
+    }
+
+    // Scored by the pupils' rules: the eyeball at the nine places where it had both eyes, the pupil position from the
+    // fourth place on (Valve standing in, then easing, before that)
+    Simulation sim;
+    sim.own = true;
+    sim.session.start(sim.now, 1.79e9);
+    sim.run(100.0 + kRunSec + 1.0);
+    const View& v = sim.session.view();
+    const Result& r = v.result;
+    CHECK(v.phase == Phase::Done && r.ownSeen && r.ownPresent[0] && r.ownPresent[1]);
+    const Overall& eyeballAll = r.own[static_cast<int>(CameraSource::Eyeball)];
+    const Overall& pupilAll = r.own[static_cast<int>(CameraSource::Pupil)];
+    CHECK(eyeballAll.positions == 9 && near(eyeballAll.dx, 1.0, 1e-4) && near(eyeballAll.dy, 0.0, 1e-4));
+    CHECK(eyeballAll.error > 0.95 && eyeballAll.error < 1.1);
+    CHECK(pupilAll.positions == kPositionCount - 3 && near(pupilAll.dx, 0.2, 1e-4) && near(pupilAll.dy, -0.2, 1e-4));
+    CHECK(pupilAll.error > 0.25 && pupilAll.error < 0.35);
+    for (int i = 0; i < kPositionCount; ++i) {
+        CHECK(r.positions[i].own[0].counts() == (i < 9));
+        CHECK(r.positions[i].own[1].counts() == (i >= 3));
+    }
+    // The cards: Valve's main number (on the pupils' samples), each source's own, the places shared with Valve
+    const SourceErrors errors = sourceErrors(r, 1.79e9 + 160);
+    const SourceError& ev = errors.source[static_cast<int>(GazeSource::Valve)];
+    const SourceError& ee = errors.source[static_cast<int>(GazeSource::Eyeball)];
+    const SourceError& ep = errors.source[static_cast<int>(GazeSource::Pupil)];
+    CHECK(errors.valvePlaces == kPositionCount && ev.measured && near(ev.error, valveMain(r).error));
+    CHECK(ev.positions == valveMain(r).positions);
+    CHECK(ee.measured && near(ee.error, eyeballAll.error) && ee.positions == 9 && ee.shared == 9);
+    CHECK(ep.measured && near(ep.error, pupilAll.error) && ep.positions == 12 && ep.shared == 12);
+    // The eyeball is far better than Valve but counted at 9 of 15 places only (60%); the pupil position at 12 (80%)
+    CHECK(recommendedSource(errors) == static_cast<int>(GazeSource::Pupil));
+    // The record: each place's and the overall numbers, and the cards' with the one recommended
+    JsonValue root;
+    std::string error;
+    CHECK(parseJson(recordJson(v, sim.session.shownAt(), sim.session.startedAt(), r), root, error));
+    const JsonValue* sources = root.get("sources");
+    CHECK(sources != nullptr && sources->get("recommended") != nullptr && sources->get("recommended")->text == "pupil");
+    CHECK(root.get("eyeball_source") != nullptr && root.get("eyeball_source")->get("positions")->number == 9);
+    CHECK(root.get("pupil_source") != nullptr && root.get("pupil_source")->get("positions")->number == 12);
+    if (sources != nullptr) {
+        const SourceErrors read = sourceErrorsFromJson(*sources);
+        CHECK(read.valvePlaces == kPositionCount && read.source[2].measured && read.source[2].shared == 12);
+        CHECK(near(read.source[1].error, ee.error, 1e-4) && recommendedSource(read) == 2);
+    }
+    const JsonValue* positions = root.get("positions");
+    CHECK(positions != nullptr && positions->items.size() == static_cast<size_t>(kPositionCount));
+    if (positions != nullptr && positions->items.size() == static_cast<size_t>(kPositionCount)) {
+        CHECK(positions->items[10].get("eyeball_source")->get("counts")->boolean == false);
+        CHECK(positions->items[10].get("pupil_source")->get("counts")->boolean == true);
+    }
+    // Without FEOS (a frameeyeosc from before): no such numbers, the camera sources not measured, Valve recommended
+    Simulation old;
+    old.session.start(old.now, 0);
+    old.run(100.0 + kRunSec + 1.0);
+    const Result& o = old.session.view().result;
+    CHECK(!o.ownSeen && o.own[0].positions == 0);
+    const SourceErrors oldErrors = sourceErrors(o, 1);
+    CHECK(!oldErrors.source[1].measured && !oldErrors.source[2].measured && recommendedSource(oldErrors) == 0);
+    CHECK(parseJson(recordJson(old.session.view(), old.session.shownAt(), old.session.startedAt(), o), root, error));
+    CHECK(root.get("eyeball_source") == nullptr && root.get("sources") != nullptr);
+    CHECK(root.get("sources")->get("eyeball")->get("error_deg")->isNull());
+}
+
+/** The recommendation rule on made-up numbers, and the numbers kept in panel.json read back. */
+void testRecommendation() {
+    const auto make = [](double valve, double eyeball, double pupil, int eyeShared, int pupilShared) {
+        SourceErrors e;
+        e.unixTime = 1.79e9;
+        e.valvePlaces = 15;
+        const double errors[3] = {valve, eyeball, pupil};
+        const int shared[3] = {15, eyeShared, pupilShared};
+        for (int i = 0; i < 3; ++i) {
+            e.source[i].measured = std::isfinite(errors[i]);
+            e.source[i].error = errors[i];
+            e.source[i].positions = e.source[i].measured ? 15 : 0;
+            e.source[i].shared = e.source[i].measured ? shared[i] : 0;
+        }
+        return e;
+    };
+    // Nothing measured, or Valve not: none
+    CHECK(recommendedSource(SourceErrors()) == -1);
+    CHECK(recommendedSource(make(NAN, 1.0, 1.0, 15, 15)) == -1);
+    // Only Valve: Valve
+    CHECK(recommendedSource(make(3.0, NAN, NAN, 0, 0)) == 0);
+    // A test source 0.5° better (or more) on enough places: it; 0.4° better: Valve
+    CHECK(recommendedSource(make(3.0, 2.5, NAN, 15, 0)) == 1);
+    CHECK(recommendedSource(make(3.0, 2.6, NAN, 15, 0)) == 0);
+    CHECK(recommendedSource(make(3.0, NAN, 2.0, 0, 12)) == 2);
+    // ...but on fewer than 80% of Valve's places: Valve (12 of 15 is 80%, 11 isn't)
+    CHECK(recommendedSource(make(3.0, NAN, 2.0, 0, 11)) == 0);
+    // Both better: the lower one; a lower one that doesn't count leaves the other
+    CHECK(recommendedSource(make(3.2, 2.4, 2.1, 15, 15)) == 2);
+    CHECK(recommendedSource(make(3.2, 1.0, 2.1, 9, 15)) == 2);
+    CHECK(recommendedSource(make(3.2, 1.0, 2.1, 15, 15)) == 1);
+    // Valve the best: Valve
+    CHECK(recommendedSource(make(1.5, 2.4, 2.1, 15, 15)) == 0);
+    // Kept in panel.json and read back the same (whole seconds); not measured as null
+    SourceErrors e = make(3.24, NAN, 2.06, 0, 13);
+    e.unixTime = 1797150000.4;
+    const JsonValue json = sourceErrorsJson(e);
+    CHECK(json.get("eyeball") != nullptr && json.get("eyeball")->get("error_deg")->isNull());
+    JsonValue parsed;
+    std::string error;
+    CHECK(parseJson(writeJson(json), parsed, error));
+    const SourceErrors back = sourceErrorsFromJson(parsed);
+    CHECK(near(back.unixTime, 1797150000.0) && back.valvePlaces == 15);
+    CHECK(back.source[0].measured && near(back.source[0].error, 3.24, 1e-6) && back.source[0].positions == 15);
+    CHECK(!back.source[1].measured && std::isnan(back.source[1].error));
+    CHECK(back.source[2].measured && near(back.source[2].error, 2.06, 1e-6) && back.source[2].shared == 13);
+    CHECK(recommendedSource(back) == 2);
+    CHECK(!back.stale && json.get("stale") == nullptr);
+    // Measured before a whole fit or Reset since: the numbers kept, nothing recommended, read back the same
+    SourceErrors old = back;
+    old.stale = true;
+    CHECK(recommendedSource(old) == -1 && old.source[2].measured);
+    CHECK(parseJson(writeJson(sourceErrorsJson(old)), parsed, error));
+    const SourceErrors oldBack = sourceErrorsFromJson(parsed);
+    CHECK(oldBack.stale && near(oldBack.source[2].error, 2.06, 1e-6) && recommendedSource(oldBack) == -1);
+    // Broken or missing: never measured, or that source not measured
+    CHECK(sourceErrorsFromJson(JsonValue()).unixTime == 0);
+    CHECK(parseJson("{\"time\": \"now\"}", parsed, error) && sourceErrorsFromJson(parsed).unixTime == 0);
+    CHECK(parseJson("{\"time\": 1797150000, \"valve_places\": 99, \"valve\": {\"error_deg\": 3, \"positions\": 15},"
+                    " \"pupil\": {\"error_deg\": -1, \"positions\": 15}, \"eyeball\": {\"error_deg\": 2}}",
+                    parsed, error));
+    const SourceErrors odd = sourceErrorsFromJson(parsed);
+    CHECK(odd.unixTime > 0 && odd.valvePlaces == 0 && odd.source[0].measured && odd.source[0].shared == 0);
+    CHECK(!odd.source[1].measured && !odd.source[2].measured);
+    // (no Valve places known: a test source can't be recommended)
+    CHECK(recommendedSource(odd) == 0);
+    CHECK(std::string(sourceName(GazeSource::Valve)) == "valve" && std::string(sourceName(GazeSource::Pupil)) == "pupil");
+}
+
+/**
+ * The developer's own errors on the cards: Valve's and the pupil position's, in degrees as the cards show them (within
+ * the bar's range), the pupil position's below Valve's (what the cards are there to show); none for the eyeball (it
+ * counted at too few places to compare). Their words: one "%s", hedged, saying "the developer" (no name), in both
+ * languages.
+ */
+void testDeveloperErrors() {
+    const DeveloperError& valve = kDeveloperErrors[static_cast<int>(GazeSource::Valve)];
+    const DeveloperError& eyeball = kDeveloperErrors[static_cast<int>(GazeSource::Eyeball)];
+    const DeveloperError& pupil = kDeveloperErrors[static_cast<int>(GazeSource::Pupil)];
+    CHECK(valve.known && !eyeball.known && pupil.known);
+    for (const DeveloperError* e : {&valve, &pupil}) {
+        CHECK(std::isfinite(e->error) && e->error > 0.3 && e->error < 15.0);
+    }
+    CHECK(pupil.error + kRecommendMarginDeg <= valve.error);
+    const auto oneValue = [](const char* format) {
+        const std::string s = format;
+        const size_t at = s.find('%');
+        return at != std::string::npos && s.compare(at, 2, "%s") == 0 && s.find('%', at + 1) == std::string::npos;
+    };
+    const UiText& ja = uiText(Language::Ja);
+    const UiText& en = uiText(Language::En);
+    for (const UiText* t : {&ja, &en}) {
+        CHECK(oneValue(t->gazeDevFormat));
+    }
+    CHECK(std::string(ja.gazeDevFormat).find("作者") != std::string::npos);
+    CHECK(std::string(ja.gazeDevFormat).find("人によって") != std::string::npos);
+    CHECK(std::string(en.gazeDevFormat).find("developer") != std::string::npos);
+    CHECK(std::string(en.gazeDevFormat).find("varies") != std::string::npos);
+}
+
 int main() {
     testDatagram();
     testRawDatagram();
@@ -740,6 +1036,9 @@ int main() {
     testTexts();
     testSocket();
     testGuard();
+    testSources();
+    testRecommendation();
+    testDeveloperErrors();
     if (gFailures == 0) std::printf("measure-test: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

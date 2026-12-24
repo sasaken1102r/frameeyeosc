@@ -94,8 +94,12 @@ pub struct Capture {
     samples: u32,
     // Each eye's fresh pupil pairs among the samples averaged.
     pupils: [Vec<[f32; 2]>; 2],
-    // ...and each eye's eyeball filter directions (gaze_source "eyeball").
+    // ...and each eye's eyeball filter directions (gaze_source "eyeball"), and its pupil places (eyeball.rs pupil_rays:
+    // the pupil map's, which a whole fit makes too).
     eyeball: [Vec<[f32; 2]>; 2],
+    pupil_rays: [Vec<[f32; 2]>; 2],
+    // The last sample was counted (after the skipped start, usable): the glint pair collects frames then.
+    counted: bool,
     // The eyeball filters' epochs (eyeball.rs EyeballGaze::epochs) as last noted, and per eye the epoch of its first
     // counted direction and whether a later counted one had another (None: none counted yet)
     epochs_now: Option<[u32; 2]>,
@@ -120,6 +124,8 @@ impl Capture {
             samples: 0,
             pupils: [Vec::new(), Vec::new()],
             eyeball: [Vec::new(), Vec::new()],
+            pupil_rays: [Vec::new(), Vec::new()],
+            counted: false,
             epochs_now: None,
             eyeball_epoch: [None; 2],
         }
@@ -152,6 +158,16 @@ impl Capture {
         self.eyeball.each_ref().map(|angles| median_pair(angles).map(|median| (median, angles.len() as u32)))
     }
 
+    /// The same for each eye's pupil places (the pupil map's).
+    pub fn pupil_ray_medians(&self) -> [Option<([f32; 2], u32)>; 2] {
+        self.pupil_rays.each_ref().map(|angles| median_pair(angles).map(|median| (median, angles.len() as u32)))
+    }
+
+    /// Whether the last sample was counted (after the skipped start, and usable).
+    pub fn counted(&self) -> bool {
+        self.counted
+    }
+
     /// Take one sample's combined raw gaze, each eye's raw x and openness, and which eyes are camera-open (see
     /// usable); `usable` is false while the eyes are shut or the gaze is held (ignored by the eyes-shut capture).
     /// Returns true once the capture is over.
@@ -181,11 +197,12 @@ impl Capture {
         usable: bool,
         pupils: [Option<[f32; 2]>; 2],
     ) -> bool {
-        self.add_with_eyes(time, gaze, eye_x, openness, camera_open, usable, pupils, [None; 2])
+        self.add_with_eyes(time, gaze, eye_x, openness, camera_open, usable, pupils, [None; 2], [None; 2])
     }
 
     /// The same, with each eye's direction from its eyeball filter too (gaze_source "eyeball"; None while it has none),
-    /// kept over the same samples as the pupil pairs for the eyeball map (eyeball_map.rs).
+    /// and its pupil place (eyeball.rs pupil_rays), kept over the same samples as the pupil pairs for the eyeball maps
+    /// (eyeball_map.rs).
     #[allow(clippy::too_many_arguments)]
     pub fn add_with_eyes(
         &mut self,
@@ -197,7 +214,9 @@ impl Capture {
         usable: bool,
         pupils: [Option<[f32; 2]>; 2],
         eyeball: [Option<[f32; 2]>; 2],
+        pupil_rays: [Option<[f32; 2]>; 2],
     ) -> bool {
+        self.counted = false;
         let elapsed = time - *self.first_time.get_or_insert(time);
         if elapsed >= self.request.seconds {
             return true;
@@ -235,8 +254,12 @@ impl Capture {
                     }
                     angles.extend(eye);
                 }
+                for (rays, ray) in self.pupil_rays.iter_mut().zip(pupil_rays) {
+                    rays.extend(ray);
+                }
             }
             self.samples += 1;
+            self.counted = !self.closed;
         }
         false
     }
@@ -459,7 +482,7 @@ mod tests {
             let time = 100.0 + f64::from(i) / 90.0;
             taken.note_epochs([if time - 100.0 < 0.2 { 3 } else { 4 }, 7]);
             let eyeball = [Some([1.0, 2.0]), Some([0.5, 0.5])];
-            if taken.add_with_eyes(time, [0.0; 2], [0.0; 2], [0.9; 2], [false; 2], true, [None; 2], eyeball) {
+            if taken.add_with_eyes(time, [0.0; 2], [0.0; 2], [0.9; 2], [false; 2], true, [None; 2], eyeball, [None; 2]) {
                 break;
             }
         }
@@ -470,7 +493,7 @@ mod tests {
             let time = 100.0 + f64::from(i) / 90.0;
             taken.note_epochs([if time - 100.0 < 1.0 { 3 } else { 4 }, 8]);
             let eyeball = [Some([1.0, 2.0]), None];
-            if taken.add_with_eyes(time, [0.0; 2], [0.0; 2], [0.9; 2], [false; 2], true, [None; 2], eyeball) {
+            if taken.add_with_eyes(time, [0.0; 2], [0.0; 2], [0.9; 2], [false; 2], true, [None; 2], eyeball, [None; 2]) {
                 break;
             }
         }
@@ -490,7 +513,8 @@ mod tests {
             let right = (i > 120).then_some([1.0, 2.0]);
             let blinking = (90..100).contains(&i);
             let eyeball = if blinking { [Some([0.0, 0.0]); 2] } else { [Some(left), right] };
-            if taken.add_with_eyes(time, [0.0; 2], [0.0; 2], [0.9; 2], [false; 2], !blinking, [None; 2], eyeball) {
+            let rays = if blinking { [None; 2] } else { [Some([3.0, 4.0]), None] };
+            if taken.add_with_eyes(time, [0.0; 2], [0.0; 2], [0.9; 2], [false; 2], !blinking, [None; 2], eyeball, rays) {
                 break;
             }
         }

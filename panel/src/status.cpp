@@ -94,11 +94,17 @@ double unixNow() {
     return duration<double>(system_clock::now().time_since_epoch()).count();
 }
 
+const Pair& gazeBeforeSmoothing(const EyeStatus& status, int eye) {
+    if (status.hasSourceRaw) return eye < 0 ? status.sourceGaze : status.sourceGazeEye[eye];
+    return eye < 0 ? status.gaze : status.rawGazeEye[eye];
+}
+
 EyeStatus parseStatus(const std::string& text, double now, bool checkPid) {
     EyeStatus status;
     for (Pair* pair : {&status.openness, &status.opennessScaled, &status.gaze, &status.lids, &status.lidsVrcft,
                        &status.sentGaze, &status.relaxed, &status.scales, &status.rawGazeEye[0],
-                       &status.rawGazeEye[1], &status.sentGazeEye[0], &status.sentGazeEye[1], &status.squint}) {
+                       &status.rawGazeEye[1], &status.sentGazeEye[0], &status.sentGazeEye[1], &status.squint,
+                       &status.sourceGaze, &status.sourceGazeEye[0], &status.sourceGazeEye[1]}) {
         *pair = readPair(nullptr);
     }
     JsonValue root;
@@ -129,6 +135,13 @@ EyeStatus parseStatus(const std::string& text, double now, bool checkPid) {
         status.gaze = readPair(raw->get("gaze"));
         status.rawGazeEye[0] = readPair(raw->get("gaze_left"));
         status.rawGazeEye[1] = readPair(raw->get("gaze_right"));
+    }
+    if (const JsonValue* source = root.get("source_raw"); source != nullptr && source->isObject()) {
+        status.hasSourceRaw = true;
+        status.sourceRawName = readText(*source, "source");
+        status.sourceGaze = readPair(source->get("gaze"));
+        status.sourceGazeEye[0] = readPair(source->get("gaze_left"));
+        status.sourceGazeEye[1] = readPair(source->get("gaze_right"));
     }
     if (const JsonValue* sent = root.get("sent"); sent != nullptr && sent->isObject()) {
         status.hasSent = true;
@@ -182,6 +195,14 @@ EyeStatus parseStatus(const std::string& text, double now, bool checkPid) {
     }
     status.dominantEye = readText(root, "dominant_eye");
     status.eyeball = readText(root, "eyeball");
+    status.gazeInUse = readText(root, "gaze_in_use");
+    if (const JsonValue* hold = root.get("guest_hold"); hold != nullptr && hold->isBool()) {
+        status.hasGuestHold = true;
+        status.guestHold = hold->boolean;
+    }
+    if (const JsonValue* off = root.get("guest_hold_until_off"); off != nullptr && off->isBool()) {
+        status.guestHoldUntilOff = off->boolean;
+    }
     if (const JsonValue* map = root.get("eyeball_map"); map != nullptr && map->isObject()) {
         EyeballMapStatus& e = status.eyeballMap;
         e.result = readText(*map, "result");
@@ -192,6 +213,13 @@ EyeStatus parseStatus(const std::string& text, double now, bool checkPid) {
         if (const JsonValue* misses = map->get("misses_deg"); misses != nullptr && misses->isArray()) {
             for (size_t i = 0; i < 2 && i < misses->items.size(); ++i) {
                 if (misses->items[i].isNumber()) e.misses[i] = misses->items[i].number;
+            }
+        }
+    }
+    if (const JsonValue* slip = root.get("pupil_slip"); slip != nullptr && slip->isObject()) {
+        if (const JsonValue* shortEyes = slip->get("short"); shortEyes != nullptr && shortEyes->isArray()) {
+            for (size_t i = 0; i < 2 && i < shortEyes->items.size(); ++i) {
+                status.pupilSlipShort[i] = shortEyes->items[i].isBool() && shortEyes->items[i].boolean;
             }
         }
     }

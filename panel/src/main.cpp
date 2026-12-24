@@ -13,6 +13,8 @@
 #include "gaze_fit.h"
 #include "host_entry.h"
 #include "i18n.h"
+#include "ipd_estimate.h"
+#include "ipd_screen.h"
 #include "model.h"
 #include "panel.h"
 #include "recorder.h"
@@ -20,6 +22,7 @@
 #include "setup_tools.h"
 #include "slip_check.h"
 #include "reseat_check.h"
+#include "guest_test.h"
 #include "sounds.h"
 #include "status.h"
 #include "target.h"
@@ -34,6 +37,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cerrno>
@@ -93,10 +97,14 @@ struct Options {
     bool dotRing = false;         ///< --dot-ring: the ring (the gaze before the gaze scale) instead of the dot
     int targetSeconds = 3;
     double targetProgress = 0.7;
-    int targetBench = 0;          ///< --target-bench N: time drawing the target N times
+    int targetCountStep = 0;      ///< --target-count N/M: the step count under the ring (none by default)
+    int targetCountOf = 0;
+    int targetBench = 0;         ///< --target-bench N: time drawing the target N times
     bool fitDetails = false;      ///< --fit-details: "Fine-tune" open on the Eye fit tab
     int fitDetailsPage = 0;       ///< --fit-details lids: its eyelid page
     bool fitHelp = false;         ///< --fit-help: the Eye fit tab's help page ("What each button does")
+    bool fitMenu = false;         ///< --fit-menu: the Eye fit tab's "..." menu open
+    int gazeRow = -1;             ///< --gaze-row: the "Gaze source" row shown in the detail panel (GazeSource)
     std::string lidsPage;         ///< --lids-page (--lid-marks: fine): the Eyelids tab's sub-tab (look, blinks, fine,
                                   ///< brows)
     std::string gazePage;         ///< --gaze-page: the Gaze tab's sub-tab (motion, reach, glitch)
@@ -171,12 +179,15 @@ struct Options {
     bool fakeBrows = false;       ///< --fake-brows: brow_from_widen on (brows raised with widening)
     std::vector<double> fakeGazeScale;  ///< --fake-gaze-scale: gaze_scale_left, _right, _up, _down (empty = defaults)
     bool fakeGazeDots = false;    ///< --fake-gaze-dots: gaze_debug_dots on
+    std::string fakeGazeSource;   ///< --fake-gaze-source: gaze_source and how frameeyeosc says it does (see printUsage)
+    std::string fakeGazeSources;  ///< --fake-gaze-sources: the last gaze error check's numbers for the cards
     bool fakeRingsOff = false;    ///< --fake-rings-off: gaze_debug_rings off
     std::string fakeEyecam;       ///< a made-up eyecam-rec state (see printUsage and parseFakeEyecam)
     std::string fakeCamera;       ///< --fake-camera: the eye cameras as frameeyeosc reports them (see printUsage)
     std::string fakePassword = "set";  ///< --fake-password: the setup's password check
     std::string fakeContrib;      ///< --fake-contrib: "Record for squint training" on a made-up screen (fakeContrib)
     std::string fakeData;         ///< --fake-data: "Saved data" on the Data page, made up (fakeData)
+    std::string fakeGuest;        ///< --fake-guest: the guest eye test's sheet on a made-up screen (fakeGuest)
     std::string dataConfirm;      ///< --data-confirm: its confirmation open for logs, rec or calib
     double sensitivityDrag = -1;  ///< --sensitivity-drag: the slider as if dragged there (-1 = not)
     std::string eyecamDir;        ///< --eyecam-dir: eyecam-rec's folder (status.json, ctl.sock) instead of the default
@@ -261,12 +272,13 @@ void printUsage() {
         "      --thumbnail-size N  Its edge length (default 256)\n"
         "  --play-sound NAME     Play one eye fit cue (pop, pip, buzz, tick, open, done, fail) and exit\n"
         "  --dot-png PATH        Draw a debug gaze dot to a PNG\n"
-        "      --dot-kind both|left|right|other  Which one (default both)\n"
+        "      --dot-kind both|left|right|other|raw  Which one (default both; raw: Valve's raw gaze)\n"
         "      --dot-ring        The ring (the gaze before the gaze scale) instead of the dot\n"
         "  --target-png PATH     Draw the eye fit's target (the head-locked dot) to a PNG\n"
         "      --target-style dot|close|keep|open  The dot, or the eyes-shut step (words from --language)\n"
-        "      --target-seconds N  The countdown on it (default 3; 0 = none)\n"
+        "      --target-seconds N  The eyes-shut step's countdown (default 3; 0 = none; the dot shows none)\n"
         "      --target-progress F  How much of its ring is left, 0..1 (default 0.7)\n"
+        "      --target-count N/M  The step count under the ring, as 3/10 (default none)\n"
         "      --target-bench N  Also draw it N times and print how long one takes, then one gaze point\n"
         "                        paced at 90 frames/s\n"
         "      --language ja|en  Draw in this language instead of the config's\n"
@@ -274,6 +286,9 @@ void printUsage() {
         "                        or with --fake-eyecam)\n"
         "      --fit-details [gaze|lids]  Open \"Fine-tune\" on the Eye fit tab (default: its gaze page)\n"
         "      --fit-help        The Eye fit tab's help page (\"What each button does\")\n"
+        "      --fit-menu        The Eye fit tab's \"...\" menu open (Reset, Clear center correction, Fine-tune, sounds)\n"
+        "      --gaze-row valve|eyeball|pupil  The \"Gaze source\" row shown in the detail panel (default: the one in\n"
+        "                        use)\n"
         "      --lids-page look|blinks|fine|brows  The Eyelids tab's sub-tab (default look)\n"
         "      --gaze-page motion|reach|glitch  The Gaze tab's sub-tab (default motion)\n"
         "      --output-page main|apps  The Output tab's sub-tab (default main)\n"
@@ -350,6 +365,13 @@ void printUsage() {
         "      --fake-gaze-scale L,R,U,D  The gaze scale (gaze_scale_left, _right, _up, _down; 0.05..2). A pair whose\n"
         "                        two values differ shows its lock open\n"
         "      --fake-gaze-dots  The debug gaze dots on (gaze_debug_dots; the Advanced tab's Debug tools)\n"
+        "      --fake-gaze-source valve|eyeball|pupil[:no_map|:no_camera]  gaze_source in the made-up settings, and\n"
+        "                        frameeyeosc's status.json \"eyeball\" for a camera source (in use, or waiting for an\n"
+        "                        eye fit or the eye cameras); the Eye fit tab's \"Gaze source\" cards\n"
+        "      --fake-gaze-sources none|measured|valve|stopped|failed|stale  The last gaze error check's numbers on\n"
+        "                        those cards: none yet, all three (the pupil position recommended), Valve only (no\n"
+        "                        camera maps then), the numbers with the last check stopped partway or failed, or\n"
+        "                        measured before a whole fit or Reset since (greyed, nothing recommended)\n"
         "      --fake-rings-off  The dots' rings off (gaze_debug_rings)\n"
         "      --fake-dominant-eye left|right  \"Track Dominant Eye Only\" is on with that eye\n"
         "      --fake-openness-saturated  A relaxed open eye reads 1.0 (SteamOS 0.4.3), so widening can't come through\n"
@@ -371,9 +393,10 @@ void printUsage() {
         "      --fake-fit running|running-center|running-closed|running-corner|done|done-center|done-standin|\n"
         "                 done-center-standin|fitted|fitted-gaze|\n"
         "                 failed-unsteady|failed-notclosed|failed-movement|failed-lidrange|failed-cancelled|\n"
-        "                 failed-left|failed-opened|failed-opened-retry|failed-noresult\n"
+        "                 failed-left|failed-opened|failed-opened-retry|failed-noresult|failed-center-refit\n"
         "                        A made-up eye fit (Eye fit tab; failed-opened-retry: a re-wear fit the dashboard\n"
-        "                        stopped, tried again once it is closed)\n"
+        "                        stopped, tried again once it is closed; failed-center-refit: \"Center only\"\n"
+        "                        failed with a fit saved before, so \"Reset\" is there too)\n"
         "      --fake-record recording|failed|autostopped  A made-up eye log (Advanced tab, and the left column)\n"
         "      --fake-widen off|low|normal|high  lid_widen in the made-up settings\n"
         "      --fake-no-widen   widen off in the made-up settings (no eye widens; the Eyelids tab's \"Widening\")\n"
@@ -436,6 +459,10 @@ void printUsage() {
         "                        missing), done (just\n"
         "                        recorded), list (\"Recordings\"), packing, packed, delete, deleting (with --adv-page tools: its\n"
         "                        row on Debug tools, the sheet closed; none for the row before the first)\n"
+        "      --fake-guest STATE  The guest eye test's sheet on a made-up screen: setup, nospace (and no eye\n"
+        "                        video), consent, nohold (an older frameeyeosc), running, done, changed (an owner's file\n"
+        "                        changed, the hold not seen), list, delete (with --adv-page tools and --dev-tools in\n"
+        "                        panel.json: its row, the sheet closed)\n"
         "      --fake-data STATE  \"Saved data\" (with --adv-page data) made up: counted (12 eye logs, 13 eye\n"
         "                        recordings, 52 calibrations' eye images), counting, none, recording (an eye log\n"
         "                        being recorded), deleting (the eye recordings), deleted, failed, busy (eyecam-rec\n"
@@ -530,6 +557,10 @@ const std::string kFakeDataStates[] = {"counted", "counting", "none",   "recordi
 
 /** --data-confirm's kinds, in stored::Kind's order. */
 const std::string kDataConfirmKinds[] = {"logs", "rec", "calib"};
+
+/** --fake-guest's screens (fakeGuest). */
+const std::string kFakeGuestStates[] = {"setup", "nospace", "consent", "nohold", "running",
+                                        "done",  "changed", "list",    "delete"};
 
 /** --fake-contrib's screens (fakeContrib). */
 const std::string kFakeContribStates[] = {"none",    "consent", "deleted",    "eyewear", "ready",   "nospace",
@@ -849,8 +880,8 @@ bool parseOptions(int argc, char** argv, Options& options) {
         } else if (arg == "--dot-kind" && hasNext) {
             options.dotKind = argv[++i];
             if (options.dotKind != "both" && options.dotKind != "left" && options.dotKind != "right" &&
-                options.dotKind != "other") {
-                std::fprintf(stderr, "--dot-kind must be both, left, right or other: %s\n", options.dotKind.c_str());
+                options.dotKind != "other" && options.dotKind != "raw") {
+                std::fprintf(stderr, "--dot-kind must be both, left, right, other or raw: %s\n", options.dotKind.c_str());
                 return false;
             }
         } else if (arg == "--target-style" && hasNext) {
@@ -1018,6 +1049,18 @@ bool parseOptions(int argc, char** argv, Options& options) {
             options.changelogDir = argv[++i];
         } else if (arg == "--fit-help") {
             options.fitHelp = true;
+        } else if (arg == "--fit-menu") {
+            options.fitMenu = true;
+        } else if (arg == "--gaze-row" && hasNext) {
+            const std::string row = argv[++i];
+            options.gazeRow = row == "valve"     ? static_cast<int>(gaze_measure::GazeSource::Valve)
+                              : row == "eyeball" ? static_cast<int>(gaze_measure::GazeSource::Eyeball)
+                              : row == "pupil"   ? static_cast<int>(gaze_measure::GazeSource::Pupil)
+                                                 : -2;
+            if (options.gazeRow == -2) {
+                std::fprintf(stderr, "--gaze-row must be valve, eyeball or pupil: %s\n", row.c_str());
+                return false;
+            }
         } else if (arg == "--fit-details") {
             options.fitDetails = true;
             if (hasNext && (std::string(argv[i + 1]) == "gaze" || std::string(argv[i + 1]) == "lids")) {
@@ -1027,6 +1070,15 @@ bool parseOptions(int argc, char** argv, Options& options) {
             options.targetSeconds = std::max(0, std::min(99, std::atoi(argv[++i])));
         } else if (arg == "--target-progress" && hasNext) {
             options.targetProgress = std::max(0.0, std::min(1.0, std::atof(argv[++i])));
+        } else if (arg == "--target-count" && hasNext) {
+            const std::string value = argv[++i];
+            const size_t slash = value.find('/');
+            if (slash == std::string::npos) {
+                std::fprintf(stderr, "--target-count must be N/M (as 3/10): %s\n", value.c_str());
+                return false;
+            }
+            options.targetCountStep = std::max(0, std::min(99, std::atoi(value.substr(0, slash).c_str())));
+            options.targetCountOf = std::max(0, std::min(99, std::atoi(value.substr(slash + 1).c_str())));
         } else if (arg == "--thumbnail-size" && hasNext) {
             options.thumbnailSize = std::max(16, std::min(1024, std::atoi(argv[++i])));
         } else if (arg == "--language" && hasNext) {
@@ -1121,6 +1173,24 @@ bool parseOptions(int argc, char** argv, Options& options) {
             options.fake = options.fakeBrows = true;
         } else if (arg == "--fake-gaze-dots") {
             options.fake = options.fakeGazeDots = true;
+        } else if (arg == "--fake-gaze-source" && hasNext) {
+            options.fakeGazeSource = argv[++i];
+            static const char* const kStates[] = {"valve",         "eyeball",         "pupil",
+                                                  "eyeball:no_map", "pupil:no_map",   "eyeball:no_camera",
+                                                  "pupil:no_camera"};
+            if (std::find(std::begin(kStates), std::end(kStates), options.fakeGazeSource) == std::end(kStates)) {
+                std::fprintf(stderr, "--fake-gaze-source: unknown %s\n", options.fakeGazeSource.c_str());
+                return false;
+            }
+            options.fake = true;
+        } else if (arg == "--fake-gaze-sources" && hasNext) {
+            options.fakeGazeSources = argv[++i];
+            static const char* const kStates[] = {"none", "measured", "valve", "stopped", "failed", "stale"};
+            if (std::find(std::begin(kStates), std::end(kStates), options.fakeGazeSources) == std::end(kStates)) {
+                std::fprintf(stderr, "--fake-gaze-sources: unknown %s\n", options.fakeGazeSources.c_str());
+                return false;
+            }
+            options.fake = true;
         } else if (arg == "--fake-rings-off") {
             options.fake = options.fakeRingsOff = true;
         } else if (arg == "--fake-gaze-scale" && hasNext) {
@@ -1246,6 +1316,14 @@ bool parseOptions(int argc, char** argv, Options& options) {
                 return false;
             }
             options.fake = true;
+        } else if (arg == "--fake-guest" && hasNext) {
+            options.fakeGuest = argv[++i];
+            if (std::find(std::begin(kFakeGuestStates), std::end(kFakeGuestStates), options.fakeGuest) ==
+                std::end(kFakeGuestStates)) {
+                std::fprintf(stderr, "--fake-guest must be one of the states in --help: %s\n", options.fakeGuest.c_str());
+                return false;
+            }
+            options.fake = true;
         } else if (arg == "--fake-data" && hasNext) {
             options.fakeData = argv[++i];
             if (std::find(std::begin(kFakeDataStates), std::end(kFakeDataStates), options.fakeData) ==
@@ -1290,7 +1368,7 @@ bool parseOptions(int argc, char** argv, Options& options) {
                 "done-center",     "done-standin",     "done-center-standin", "fitted",
                 "fitted-gaze",     "failed-unsteady",  "failed-notclosed", "failed-movement",
                 "failed-lidrange", "failed-cancelled", "failed-left",      "failed-opened",
-                "failed-opened-retry", "failed-noresult"};
+                "failed-opened-retry", "failed-noresult", "failed-center-refit"};
             if (std::find(std::begin(kFitStates), std::end(kFitStates), options.fakeFit) == std::end(kFitStates)) {
                 std::fprintf(stderr, "--fake-fit: unknown state %s\n", options.fakeFit.c_str());
                 return false;
@@ -1883,6 +1961,80 @@ void fakeData(PanelModel& m, const std::string& state, bool eyecamGiven) {
 }
 
 /**
+ * --fake-guest: the guest eye test's sheet on one of its screens (kFakeGuestStates), made up: nothing is read or
+ * written. With --adv-page tools, its row on Debug tools with the sessions of "list" (the sheet closed).
+ * @param m the model
+ * @param state the screen
+ * @param rowOnly only the row
+ */
+void fakeGuest(PanelModel& m, const std::string& state, bool rowOnly) {
+    using guest_test::Stage;
+    guest_test::Sheet& g = m.guest;
+    g = guest_test::Sheet();
+    g.label = "guest-3";
+    g.freeBytes = state == "nospace" ? 6'400'000'000LL : 41'800'000'000LL;
+    g.eyeData = true;
+    g.videoOk = state != "nospace";
+    g.holdKnown = state != "nohold";
+    g.held = state != "nohold";
+    const auto entry = [](const char* name, const char* label, const char* result, long long bytes, bool video) {
+        guest_test::Entry e;
+        e.name = name;
+        e.info.label = label;
+        e.info.start = std::string(name).substr(6, 10) + " " + std::string(name).substr(17, 2) + ":" +
+                       std::string(name).substr(20, 2) + ":" + std::string(name).substr(23, 2) + " +0900";
+        e.info.result = result;
+        e.bytes = bytes;
+        e.video = video;
+        return e;
+    };
+    g.sessions = {entry("guest_2026-12-08_19-42-10", "guest-2", "done", 7'900'000'000LL, true),
+                  entry("guest_2026-12-08_19-30-55", "guest-1", "stopped", 2'100'000'000LL, true),
+                  entry("guest_2026-12-07_21-05-03", "test", "failed", 12'000'000LL, false)};
+    for (const guest_test::Entry& e : g.sessions) g.sessionsBytes += e.bytes;
+    if (rowOnly) return;
+    if (state == "setup" || state == "nospace") g.stage = Stage::Setup;
+    if (state == "consent" || state == "nohold") g.stage = Stage::Consent;
+    if (state == "list" || state == "delete") g.stage = Stage::List;
+    if (state == "delete") g.confirm = 1;
+    if (state == "running") {
+        g.stage = Stage::Running;
+        g.test.phase = guest_test::Phase::Running;
+        g.test.step = 30;
+        g.test.stepLeft = 1.7;
+        g.test.video = guest_test::VideoState::On;
+    }
+    if (state == "done" || state == "changed") {
+        g.stage = Stage::Finished;
+        guest_test::View& v = g.test;
+        v.phase = guest_test::Phase::Done;
+        v.reseat = false;
+        v.stepsDone = static_cast<int>(guest_test::steps(false).size());
+        v.video = guest_test::VideoState::On;
+        guest_test::Result& r = v.result;
+        r.mapped = true;
+        r.eyeball = true;
+        r.valveTest = 1.9;
+        r.cameraTest = 3.4;
+        const int seen[guest_test::kLookCount][3] = {{960, 940, 990}, {610, 540, 720}, {220, 180, 130}, {700, 690, 640}};
+        for (int i = 0; i < guest_test::kLookCount; ++i) {
+            r.looks[i].samples = r.looks[i].counted = 1000;
+            r.looks[i].seen[0] = seen[i][0];
+            r.looks[i].seen[1] = seen[i][1];
+            r.looks[i].usable = seen[i][2];
+        }
+        g.dir = "/home/steamos/.local/state/frameeyeosc/guest/guest_2026-12-08_19-42-10";
+        g.info.ownerLines.assign(7, "SAME");
+        g.info.coreHold = state == "changed" ? "no (a frameeyeosc without guest_hold)" : "yes";
+        g.info.video = "video/rec_2026-12-08_19-43-11";
+        if (state == "changed") {
+            g.ownerOk = false;
+            g.ownerChanged = {"/home/steamos/.config/frameeyeosc/calibration"};
+        }
+    }
+}
+
+/**
  * --fake-contrib: "Record for squint training" on one of its screens (kFakeContribStates), made up: nothing is read or
  * written. The eye cameras set up and idle, unless --fake-eyecam gave eyecam-rec already; recording for "running".
  * @param m the model
@@ -2250,6 +2402,9 @@ void parseExtrasFlow(const std::string& spec, const PanelModel& model, extras::D
     }
 }
 
+// (below)
+bool parseLocalTime(const std::string& text, double& when);
+
 PanelModel fakeModel(const Options& options) {
     PanelModel m;
     m.configPath = options.configPath;
@@ -2281,6 +2436,46 @@ PanelModel fakeModel(const Options& options) {
     if (options.fakeBroken) m.config.error = "expected , or } between members (near character 212)";
     if (options.fakeIndependent) root.set(key::kIndependentEyes, JsonValue::makeBool(true));
     if (options.fakeGazeDots) root.set(key::kGazeDebugDots, JsonValue::makeBool(true));
+    if (!options.fakeGazeSource.empty()) {
+        const std::string& fake = options.fakeGazeSource;
+        const size_t colon = fake.find(':');
+        root.set(key::kGazeSource, JsonValue::makeString(fake.substr(0, colon)));
+        if (fake.rfind("valve", 0) != 0) {
+            m.status.eyeball = colon == std::string::npos ? "in_use" : fake.substr(colon + 1);
+        }
+    }
+    // The camera maps (the "Gaze source" detail's button): there after a made-up fit or with a camera source in use;
+    // not while one waits for its map, nor with "--fake-gaze-sources valve" (no camera maps then)
+    {
+        const bool waiting = options.fakeGazeSource.find(":no_map") != std::string::npos;
+        const bool inUse = !options.fakeGazeSource.empty() && options.fakeGazeSource.rfind("valve", 0) != 0;
+        const bool maps = !waiting && options.fakeGazeSources != "valve" && (!options.fakeFit.empty() || inUse);
+        m.cameraMaps[0] = m.cameraMaps[1] = maps;
+    }
+    if (!options.fakeGazeSources.empty() && options.fakeGazeSources != "none") {
+        // Made-up numbers like a wear on 2026-12-13: Valve 3.2°, the eyeball 4.6° and the pupil position 2.1° at 14 of
+        // the 15 places (13 of them shared with Valve): the pupil position recommended. "valve": with gaze_source
+        // "valve" and no camera maps, Valve only
+        gaze_measure::SourceErrors& e = m.gazeSources;
+        double when = 0;
+        parseLocalTime("2026-12-13 15:40:00", when);
+        e.unixTime = when;
+        e.valvePlaces = 15;
+        const bool all = options.fakeGazeSources != "valve";
+        const double errors[3] = {all ? 3.2 : 3.4, 4.6, 2.1};
+        for (int i = 0; i < 3; ++i) {
+            gaze_measure::SourceError& s = e.source[i];
+            s.measured = i == 0 || all;
+            if (!s.measured) continue;
+            s.error = errors[i];
+            s.positions = i == 0 ? 15 : 14;
+            s.shared = i == 0 ? 15 : 13;
+        }
+        // "stale": the same numbers, measured before a whole fit or Reset since
+        e.stale = options.fakeGazeSources == "stale";
+        if (options.fakeGazeSources == "stopped") m.measure.phase = gaze_measure::Phase::Stopped;
+        if (options.fakeGazeSources == "failed") m.measure.phase = gaze_measure::Phase::Failed;
+    }
     if (options.fakeRingsOff) root.set(key::kGazeDebugRings, JsonValue::makeBool(false));
     for (size_t i = 0; i < options.fakeGazeScale.size() && i < 4; ++i) {
         root.set(kGazeScaleKeys[i / 2][i % 2], JsonValue::makeNumber(options.fakeGazeScale[i]));
@@ -2303,7 +2498,8 @@ PanelModel fakeModel(const Options& options) {
         fit.count = gaze_fit::pointCount(fit.mode);
         // The fit in config.json: the zero point of the live run on 2026-09-28, the mean up gain of five wears on
         // 2026-10-09, and eyelids like the worn recording
-        const bool saved = state.rfind("done", 0) == 0 || state.rfind("fitted", 0) == 0;
+        const bool refit = state == "failed-center-refit";
+        const bool saved = state.rfind("done", 0) == 0 || state.rfind("fitted", 0) == 0 || refit;
         if (saved) {
             root.set(key::kGazeOffsetX, JsonValue::makeNumber(0.012));
             root.set(key::kGazeOffsetY, JsonValue::makeNumber(-0.02));
@@ -2336,11 +2532,11 @@ PanelModel fakeModel(const Options& options) {
             fit.phase = Phase::Done;
             // The right eye stuck shut on Valve's side, seen open by the eye camera (2026-10-11)
             fit.notes.standIn[1] = state.find("standin") != std::string::npos;
-        } else if (saved) {
+        } else if (saved && !refit) {
             fit.phase = Phase::Idle;
         } else {
             fit.phase = Phase::Failed;
-            fit.failure = state == "failed-unsteady"    ? Failure::Unsteady
+            fit.failure = state == "failed-unsteady" || refit ? Failure::Unsteady
                           : state == "failed-notclosed" ? Failure::NotClosed
                           : state == "failed-movement"  ? Failure::NoMovement
                           : state == "failed-lidrange"  ? Failure::NoLidRange
@@ -2417,6 +2613,14 @@ PanelModel fakeModel(const Options& options) {
             s.rawGazeEye[1] = {{0.17, -0.14}};
             s.sentGazeEye[0] = options.fakeIndependent ? Pair {{0.21, -0.10}} : s.sentGaze;
             s.sentGazeEye[1] = options.fakeIndependent ? Pair {{0.13, -0.10}} : s.sentGaze;
+            // The source in use's own before smoothing (source_raw): a little ahead of the sent gaze
+            s.hasSourceRaw = true;
+            s.sourceRawName = options.fakeGazeSource.empty() || options.fakeGazeSource.find(':') != std::string::npos
+                                  ? "valve"
+                                  : options.fakeGazeSource;
+            s.sourceGaze = {{0.19, -0.12}};
+            s.sourceGazeEye[0] = options.fakeIndependent ? Pair {{0.23, -0.12}} : s.sourceGaze;
+            s.sourceGazeEye[1] = options.fakeIndependent ? Pair {{0.15, -0.12}} : s.sourceGaze;
         }
         s.calibrationEnabled = true;
         s.relaxed = {{0.78, 0.82}};
@@ -2516,6 +2720,7 @@ PanelModel fakeModel(const Options& options) {
     }
     if (!options.fakeContrib.empty()) fakeContrib(m, options.fakeContrib, !options.fakeEyecam.empty());
     if (!options.fakeData.empty()) fakeData(m, options.fakeData, !options.fakeEyecam.empty());
+    if (!options.fakeGuest.empty()) fakeGuest(m, options.fakeGuest, options.advPage == "tools");
     m.eyecam.password = options.fakePassword == "unset"   ? eyecam::PasswordState::NotSet
                         : options.fakePassword == "unknown" ? eyecam::PasswordState::Unknown
                                                             : eyecam::PasswordState::Set;
@@ -2773,8 +2978,11 @@ int runDumpPng(const Options& options) {
             model.statusPath = options.statusPath;
             model.config = readConfigFile(options.configPath);
             model.status = readStatus(options.statusPath, unixNow());
+            readCameraMaps(model);
             model.autostart.autostart = readAutostart();
             model.language = configLanguage(model.config);
+            // (the "Gaze source" cards' numbers as panel.json keeps them)
+            model.gazeSources = gaze_measure::sourceErrorsFromJson(ui_state::readGazeSources(ui_state::defaultPath()));
             // eyecam-rec as it is now (its tab shows only while it runs; --eyecam-dir to try it on a test folder)
             model.eyecamDir = options.eyecamDir;
             model.eyecam.status = eyecam::readStatus(model.eyecamDir);
@@ -2852,6 +3060,8 @@ int runDumpPng(const Options& options) {
         panel.setFitDetails(options.fitDetails);
         panel.setFitDetailsPage(options.fitDetailsPage);
         panel.setFitHelp(options.fitHelp);
+        panel.setFitMenu(options.fitMenu);
+        if (options.gazeRow >= 0) panel.setGazeRow(options.gazeRow);
         if (options.diag) panel.openDiag();
         panel.setAdvancedScroll(options.advScroll);
         if (options.history) {
@@ -3042,6 +3252,7 @@ int runDumpPng(const Options& options) {
         const DotKind kind = options.dotKind == "left"    ? DotKind::Left
                              : options.dotKind == "right" ? DotKind::Right
                              : options.dotKind == "other" ? DotKind::Other
+                             : options.dotKind == "raw"   ? DotKind::ValveRaw
                                                           : DotKind::Both;
         std::vector<uint8_t> rgba;
         if (options.dotRing) {
@@ -3063,7 +3274,8 @@ int runDumpPng(const Options& options) {
                                                    : TargetStyle::Dot;
         const std::string label = targetLabel(t, style);
         std::vector<uint8_t> rgba;
-        renderTarget(fonts, style, label, options.targetSeconds, options.targetProgress, rgba, options.targetPngPath);
+        renderTarget(fonts, style, label, options.targetSeconds, options.targetProgress, rgba, options.targetPngPath,
+                     {options.targetCountStep, options.targetCountOf});
         std::printf("Wrote %s (%dx%d)\n", options.targetPngPath.c_str(), kTargetImageSize, kTargetImageSize);
         if (options.targetBench > 0) {
             // What one frame of the target costs to draw (the VR loop draws one per display frame while it is up)
@@ -3214,6 +3426,29 @@ int runPrint(const Options& options) {
 }
 
 /**
+ * Valve's own gaze over an IPD measurement, for its log line: each eye's median x / y (status.json's raw, -1..1) and
+ * the median of the eyes' x apart (left minus right), to see how far the eyes turn in on the dot (a nearer look moves
+ * the pupils toward the nose, and the estimate with them).
+ * @param samples left x, left y, right x, right y per status read while it measured
+ * @return "; Valve's gaze L x/y R x/y, L-R x ... (n reads)", or "" without reads
+ */
+std::string ipdGazeText(const std::vector<std::array<double, 4>>& samples) {
+    if (samples.empty()) return "";
+    double med[5];
+    for (int k = 0; k < 5; ++k) {
+        std::vector<double> v;
+        v.reserve(samples.size());
+        for (const auto& s : samples) v.push_back(k < 4 ? s[k] : s[0] - s[2]);
+        std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end());
+        med[k] = v[v.size() / 2];
+    }
+    char text[160];
+    std::snprintf(text, sizeof(text), "; Valve's gaze L %+.3f/%+.3f R %+.3f/%+.3f, L-R x %+.3f (%zu reads)", med[0],
+                  med[1], med[2], med[3], med[4], samples.size());
+    return text;
+}
+
+/**
  * A short text of what the status column shows, rounded so that the panel is only redrawn when something
  * visible changes.
  * @param s the status
@@ -3251,6 +3486,8 @@ std::string statusSignature(const EyeStatus& s) {
     signature += "|" + s.configError + "|" + s.sourceError + "|" + s.dominantEye + "|" +
                  (s.opennessSaturated ? "saturated" : "") + "|" + s.configPath + "|" + s.calibrationPath + "|";
     for (const auto& name : s.locked) signature += name + ",";
+    // (the guest eye test's hold: its line in the left column)
+    signature += std::string(s.guestHold ? "|held" : "|") + (s.guestHoldUntilOff ? "-off" : "");
     if (s.effective.isObject()) signature += writeJson(s.effective);
     return signature;
 }
@@ -3330,6 +3567,24 @@ void removeEyeballMaps(const std::string& configPath) {
         } else if (errno != ENOENT) {
             std::fprintf(stderr, "[fit] can't remove %s: %s\n", path.c_str(), std::strerror(errno));
         }
+    }
+}
+
+/**
+ * The last gaze error check's numbers no longer match the maps (a whole eye fit made new ones, or a Reset removed
+ * them): the cards show them greyed with "measure again" and recommend nothing, also after a restart (panel.json).
+ * Nothing happens before a check, or when they already are.
+ * @param model the model (its gazeSources)
+ * @param why what changed the maps, for the log
+ */
+void markGazeSourcesStale(PanelModel& model, const char* why) {
+    gaze_measure::SourceErrors& e = model.gazeSources;
+    if (e.unixTime <= 0 || e.stale) return;
+    e.stale = true;
+    std::fprintf(stderr, "[measure] the gaze sources' numbers are stale now (%s)\n", why);
+    std::string stateError;
+    if (!ui_state::writeGazeSources(ui_state::defaultPath(), gaze_measure::sourceErrorsJson(e), stateError)) {
+        std::fprintf(stderr, "[panel] %s\n", stateError.c_str());
     }
 }
 
@@ -3450,7 +3705,8 @@ std::string hostErrorText(const UiText& t, host_entry::HostError problem) {
  * @param view the settings (the fit now)
  * @param vr the connection to SteamVR, for the IPD in the log (null: the default)
  */
-void startFit(gaze_fit::Session& fit, gaze_fit::Mode mode, const SettingsView& view, const VrOverlay* vr) {
+void startFit(gaze_fit::Session& fit, gaze_fit::Mode mode, const SettingsView& view, const VrOverlay* vr,
+              const EyeStatus* status = nullptr) {
     const double ipd = vr != nullptr ? vr->userIpdMeters() : gaze_fit::kDefaultIpdM;
     const char* name = mode == gaze_fit::Mode::Full ? "eye fit" : "re-center";
     std::fprintf(stderr, "[fit] %s, IPD %.1f mm, dashboard %s\n", name, ipd * 1000,
@@ -3458,10 +3714,10 @@ void startFit(gaze_fit::Session& fit, gaze_fit::Mode mode, const SettingsView& v
     // The whole fit writes the mean up gain of the last few whole fits (panel.json keeps them)
     const std::vector<double> upGains =
         mode == gaze_fit::Mode::Full ? ui_state::readUpGains(ui_state::defaultPath()) : std::vector<double>();
-    // With the eyeball source (or "pupil", which runs as it) the whole fit also shows the four corners, for
-    // frameeyeosc's nine-dot eyeball map; nothing the panel writes uses them
-    const bool corners = mode == gaze_fit::Mode::Full && eyeballGazeInConfig(view);
-    if (corners) std::fprintf(stderr, "[fit] with the four corners (eyeball source)\n");
+    // With a camera source ("eyeball" or "pupil"), or the eye cameras running whatever the source, the whole fit also
+    // shows the four corners, for frameeyeosc's nine-dot camera maps (fitCorners); nothing the panel writes uses them
+    const bool corners = mode == gaze_fit::Mode::Full && (status != nullptr ? fitCorners(view, *status) : eyeballGazeInConfig(view));
+    if (corners) std::fprintf(stderr, "[fit] with the four corners (camera maps)\n");
     fit.start(mode, fitInConfig(view).values, nowSeconds(), upGains, ipd, corners);
 }
 
@@ -3602,9 +3858,9 @@ void applyHit(const PanelHit& hit, PanelModel& model, EyePanel& panel, Autostart
             break;
         }
         case PanelAction::SetGazeSource: {
-            // "Valve" or "Eyeball" (always: frameeyeosc fits its own map at the next whole fit); "pupil" is no longer
-            // offered (frameeyeosc runs it as "eyeball")
-            if (hit.arg != 0 && hit.arg != 2) return;
+            // "Valve", "Eyeball" or "Pupil position" (always: frameeyeosc fits the camera sources' own maps at the next
+            // whole fit with either)
+            if (hit.arg < 0 || hit.arg > 2) return;
             const std::string source = kGazeSources[hit.arg];
             std::fprintf(stderr, "[fit] gaze source: %s\n", source.c_str());
             // (back to Valve without the developer's checks: "Other gaze too" goes off with it, applyGazeSource)
@@ -3745,12 +4001,14 @@ void applyHit(const PanelHit& hit, PanelModel& model, EyePanel& panel, Autostart
         case PanelAction::FitCenter: {
             const bool full = hit.action == PanelAction::FitStart;
             std::fprintf(stderr, "[fit] %s: started from the panel\n", full ? "eye fit" : "re-wear fit");
-            if (fit != nullptr) startFit(*fit, full ? gaze_fit::Mode::Full : gaze_fit::Mode::Center, view, vr);
+            if (fit != nullptr) startFit(*fit, full ? gaze_fit::Mode::Full : gaze_fit::Mode::Center, view, vr, &model.status);
             return;
         }
         case PanelAction::FitDetails:
         case PanelAction::FitDetailsPage:
         case PanelAction::FitHelp:
+        case PanelAction::FitMenu:
+        case PanelAction::GazeSourcePick:
         case PanelAction::PortEnter:
         case PanelAction::KeypadKey:
         case PanelAction::KeypadCancel:
@@ -3769,9 +4027,24 @@ void applyHit(const PanelHit& hit, PanelModel& model, EyePanel& panel, Autostart
         case PanelAction::SlipStart:
         case PanelAction::SlipStop:
         case PanelAction::SlipClose: return;  // ...and the headset slip test
+        case PanelAction::IpdOpen:
+        case PanelAction::IpdClose: return;  // ...and "Measure IPD"
         case PanelAction::ReseatStart:
         case PanelAction::ReseatStop:
         case PanelAction::ReseatClose: return;  // ...and the headset re-seat test
+        case PanelAction::GuestOpen:
+        case PanelAction::GuestClose:
+        case PanelAction::GuestReseat:
+        case PanelAction::GuestHandOver:
+        case PanelAction::GuestAgree:
+        case PanelAction::GuestDecline:
+        case PanelAction::GuestStop:
+        case PanelAction::GuestDelete:
+        case PanelAction::GuestDeleteCancel:
+        case PanelAction::GuestDeleteConfirm:
+        case PanelAction::GuestReleaseAsk:
+        case PanelAction::GuestReleaseCancel:
+        case PanelAction::GuestReleaseConfirm: return;  // ...and the guest eye test
         case PanelAction::SetupProceed:
             std::fprintf(stderr, "[setup] on to the eye cameras' page\n");
             model.eyecam.flow.proceed();
@@ -4136,6 +4409,10 @@ void applyHit(const PanelHit& hit, PanelModel& model, EyePanel& panel, Autostart
             if (!ui_state::writeUpGains(ui_state::defaultPath(), {}, stateError)) {
                 std::fprintf(stderr, "[panel] %s\n", stateError.c_str());
             }
+        }
+        // The maps gone: the cards' numbers were measured with them
+        if ((hit.action == PanelAction::FitReset || reset) && fit != nullptr) {
+            markGazeSourcesStale(model, reset ? "reset all" : "eye fit reset");
         }
     } else {
         std::fprintf(stderr, "[config] %s\n", error.c_str());
@@ -4601,6 +4878,8 @@ int runOverlay(const Options& options) {
     panel.setIntrosSeen(savedIntros);
     // The developer's gaze checks on Debug tools, when panel.json says so (set by hand)
     panel.setDevTools(ui_state::readDevTools(uiStatePath));
+    // The last gaze error check's numbers, for the Eye fit tab's "Gaze source" cards
+    model.gazeSources = gaze_measure::sourceErrorsFromJson(ui_state::readGazeSources(uiStatePath));
     frame_updater::UpdateChecker updater(updaterConfig(savedBeta));
     std::fprintf(stderr, "[update] frameeyeosc-panel %s, checking %s, %s channel\n", FRAMEEYEOSC_VERSION,
                  model.config.flag(key::kUpdateCheck) ? "on" : "off", savedBeta ? "beta" : "stable");
@@ -4648,6 +4927,7 @@ int runOverlay(const Options& options) {
         vr.submitThumbnail(thumbnail.data(), kThumbnailSize);
         // Give the panel a first image right away (no empty frame the first time it is chosen)
         model.status = readStatus(model.statusPath, unixNow());
+        readCameraMaps(model);
         panel.render(model);
         vr.submitPanel(panel.toRgba().data());
         vr.logOverlayState("after connecting");
@@ -4731,6 +5011,95 @@ int runOverlay(const Options& options) {
     std::string drawnReseat;
     std::string reseatVideoCommand;
     bool reseatVideoStop = false;
+    // The guest eye test (guest_test.h; Debug tools, the developer's): its sheet is model.guest. From "Hand it over"
+    // until the test ends the panel binds guest-hold.sock in the status folder, which holds frameeyeosc's own learning
+    // (guest.rs), and frameeyeosc keeps the hold until the headset has been off for 5 s after that; while the hold is on
+    // (ownerHeld) re-centering by itself, `--action`'s fits and every press that would write the owner's setup are
+    // refused and panel.json waits. While it runs: the gaze error check's socket (never with the other checks), an eye
+    // log of its own and eyecam-rec's eye video ("start guest"), moved into the session's folder once eyecam-rec is idle
+    // again. After the test, while frameeyeosc waits for the headset to come off, the owner can end the hold by hand
+    // (the left column's card, two presses): guestRelease bound until frameeyeosc says it is over
+    guest_test::Session guest;
+    guest_test::Run guestRun;
+    gaze_measure::Receiver guestHold;
+    gaze_measure::Receiver guestRelease;
+    double guestReleaseAt = 0.0;   // when the owner confirmed it
+    double guestMarkerAt = -1e9;   // when frameeyeosc's marker was last looked for
+    gaze_measure::Receiver guestSocket;
+    recorder::Recorder guestEyeLog;
+    std::string guestVideoCommand;
+    bool guestVideoStop = false;
+    std::string guestVideoDir;    // eyecam-rec's recording of the last test (as its status said)
+    double guestVideoSince = 0.0;  // when the last test ended (the video waited for from then)
+    double guestRefusedAt = -1e9;  // when a press was last refused for the hold (said in the left column a few seconds)
+    std::string drawnGuest;
+    const std::string guestRoot = guest_test::defaultDir();
+    // "Measure IPD" (ipd_screen.h; the Eye fit tab, for every wearer): its screen; the headset's factory eye-camera
+    // calibration, read once when first needed; eyecam-rec's live file, read every frame while it measures (only
+    // read); the dot and the line under it while shown (the eye fit's target and the slip test's caption overlays:
+    // never at once with them)
+    ipd_screen::Screen ipdScreen;
+    bool ipdLoaded = false;
+    bool ipdGeometryOk = false;
+    std::string ipdGeometryError;
+    ipd::Geometry ipdGeometry;
+    ipd::LiveReader ipdLive;
+    uint64_t ipdLastFrame[2] = {0, 0};
+    // Valve's own gaze of each eye while it measures, one sample per status.json read, for the log line (ipdGazeText)
+    std::vector<std::array<double, 4>> ipdGaze;
+    double ipdGazeTime = NAN;
+    bool ipdDotUp = false;
+    bool ipdCaptionUp = false;
+    std::string drawnIpd;
+    // Open it (or measure again): not while an eye fit, a gaze error check, the slip or re-seat test or the guest
+    // test runs
+    const auto startIpd = [&]() {
+        if (fit.active() || measure.active() || slip.active() || reseat.active() || guest.active()) {
+            std::fprintf(stderr, "[ipd] not now: another check or fit runs\n");
+            return;
+        }
+        if (!ipdLoaded) {
+            ipdLoaded = true;
+            ipdGeometryOk = ipd::loadGeometry(ipd::kGeometryPath, ipdGeometry, ipdGeometryError);
+            std::fprintf(stderr, "[ipd] factory eye-camera calibration: %s\n",
+                         ipdGeometryOk ? "read" : ipdGeometryError.c_str());
+        }
+        // (with the developer's checks shown, it gathers at the dial's ends too, for the log line)
+        ipdScreen.open(nowSeconds(), panel.devTools());
+        ipdGaze.clear();
+        ipdGazeTime = NAN;
+        if (!ipdGeometryOk) ipdScreen.fail(ipd_screen::Failure::NoGeometry, ipdGeometryError);
+        std::fprintf(stderr, "[ipd] opened (set %s mm)\n", ipd_screen::settingText(vr.userIpdMm()).c_str());
+    };
+    // New frames of eyecam-rec's live file into the screen: each eye's newest, placed with the setting now
+    const auto feedIpd = [&](double settingMm) {
+        ipd::LiveSnapshot snap;
+        std::string error;
+        if (!ipdLive.read(eyecam::defaultDir() + "/live", snap, error)) {
+            ipdScreen.framesError(error);
+            return;
+        }
+        if (!snap.live) {
+            ipdScreen.framesError("eyecam-rec's live processing is off");
+            return;
+        }
+        struct timespec ts {};
+        ::clock_gettime(CLOCK_MONOTONIC, &ts);
+        const uint64_t mono = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+        const double now = nowSeconds();
+        for (int eye = 0; eye < 2; ++eye) {
+            const ipd::LiveEye& v = snap.eye[eye];
+            if (v.frameCount == ipdLastFrame[eye]) continue;
+            ipdLastFrame[eye] = v.frameCount;
+            // (a frame more than 0.1 s old: eyecam-rec stopped or fell behind)
+            if (!v.valid || mono > v.tMonoNs + 100000000ULL) continue;
+            ipdScreen.framesSeen(now);
+            if (!v.pupil) continue;
+            // (from its iris; with what it was placed from: each eye's medians go into the log line)
+            ipdScreen.addSeen(eye, now, ipdGeometry.eye[eye], v.pupilX, v.pupilY, v.flipped, v.irisPx, settingMm,
+                              v.radiusPx);
+        }
+    };
     std::string fitTrigger = "panel";  // "auto" for the re-wear fit started by itself, "command" for --action
     bool fitRetryShown = false;        // the last fit was a re-wear fit the dashboard stopped, to be tried again
     std::string calibCommand;          // the calibration's command, to know its reply
@@ -4785,10 +5154,11 @@ int runOverlay(const Options& options) {
                      static_cast<int>(model.contrib.info.recordings.size()));
     }
     // The debug gaze dots: their socket, the three dot images and the three ring images after them, then the other
-    // gaze source's dot (drawn once), which image each overlay has (0 and 1 the dots, 2 and 3 the rings: the gaze
-    // before the user's gaze scale, 4 the other gaze source's dot: gaze_debug_dots_compare)
+    // gaze source's dot and Valve's raw gaze's (drawn once), which image each overlay has (0 and 1 the dots, 2 and 3
+    // the rings: the gaze before the user's gaze scale, 4 the other gaze source's dot: gaze_debug_dots_compare, 5
+    // Valve's raw gaze: gaze_debug_dots_valve_raw)
     gaze_dots::Receiver dots;
-    std::vector<uint8_t> dotImages[7];
+    std::vector<uint8_t> dotImages[8];
     for (int kind = 0; kind < 3; ++kind) {
         renderGazeDot(static_cast<DotKind>(kind), dotImages[kind]);
         renderGazeRing(static_cast<DotKind>(kind), dotImages[3 + kind]);
@@ -4796,8 +5166,11 @@ int runOverlay(const Options& options) {
     constexpr int kOtherImage = 6;
     constexpr int kOtherOverlay = 4;
     renderGazeDot(DotKind::Other, dotImages[kOtherImage]);
+    constexpr int kValveRawImage = 7;
+    constexpr int kValveRawOverlay = 5;
+    renderGazeDot(DotKind::ValveRaw, dotImages[kValveRawImage]);
     constexpr int kDotOverlays = VrOverlay::kDots;
-    int dotImageShown[kDotOverlays] = {-1, -1, -1, -1, -1};
+    int dotImageShown[kDotOverlays] = {-1, -1, -1, -1, -1, -1};
     bool dotsVisible[kDotOverlays] = {};
     bool dotsOpenFailed = false;
     bool dotsWanted = false;        // the dots are on (their overlays shown); the socket may be open for the preview too
@@ -4852,7 +5225,10 @@ int runOverlay(const Options& options) {
     // The gaze error check: started from its button (not while an eye fit runs, nor without frameeyeosc), its record
     // written when it ends (done, stopped or failed), with its scores and samples as the record's own files
     const auto startMeasure = [&]() {
-        if (measure.active() || slip.active() || reseat.active() || fit.active() || !model.status.running) return;
+        if (measure.active() || slip.active() || reseat.active() || fit.active() || guestHold.isOpen() ||
+            !model.status.running) {
+            return;
+        }
         const size_t slash = model.statusPath.find_last_of('/');
         const std::string dir = slash == std::string::npos ? "." : model.statusPath.substr(0, slash);
         std::string error;
@@ -4860,7 +5236,8 @@ int runOverlay(const Options& options) {
             std::fprintf(stderr, "[measure] %s\n", error.c_str());
             return;
         }
-        measure.start(nowSeconds(), unixNow(), nextMeasureOrder, eyeballGazeInConfig(SettingsView(model)));
+        measure.start(nowSeconds(), unixNow(), nextMeasureOrder,
+                      chosenGazeSource(SettingsView(model)) == gaze_measure::GazeSource::Eyeball);
         nextMeasureOrder = gaze_measure::nextOrder(nextMeasureOrder);
         measureRun.begin(report::Kind::Measure, unixNow());
         report::Summary& s = measureRun.summary();
@@ -4890,12 +5267,33 @@ int runOverlay(const Options& options) {
                                                                   : "failed",
                      done.positionsDone, done.samples, r.valve.error, r.valve.positions, r.pupil.error,
                      r.pupil.positions);
+        // A finished check: the three sources' numbers for the Eye fit tab's cards, kept in panel.json
+        if (done.phase == gaze_measure::Phase::Done) {
+            model.gazeSources = gaze_measure::sourceErrors(r, done.endUnix);
+            const gaze_measure::SourceErrors& e = model.gazeSources;
+            const int recommended = gaze_measure::recommendedSource(e);
+            std::fprintf(stderr,
+                         "[measure] the sources: Valve %.2f deg (%d places), eyeball %.2f deg (%d, %d shared), pupil "
+                         "%.2f deg (%d, %d shared) of Valve's %d places; recommended %s\n",
+                         e.source[0].error, e.source[0].positions, e.source[1].error, e.source[1].positions,
+                         e.source[1].shared, e.source[2].error, e.source[2].positions, e.source[2].shared,
+                         e.valvePlaces,
+                         recommended >= 0 ? gaze_measure::sourceName(static_cast<gaze_measure::GazeSource>(recommended))
+                                          : "none");
+            std::string stateError;
+            if (!ui_state::writeGazeSources(ui_state::defaultPath(), gaze_measure::sourceErrorsJson(e), stateError)) {
+                std::fprintf(stderr, "[panel] %s\n", stateError.c_str());
+            }
+        }
         submitRecord(std::move(pending));
     };
     // The headset slip test: started from its button (not while an eye fit or a gaze error check runs, nor without
     // frameeyeosc), with the eye video when eyecam-rec is there and idle; its record written when it ends
     const auto startSlip = [&]() {
-        if (slip.active() || measure.active() || reseat.active() || fit.active() || !model.status.running) return;
+        if (slip.active() || measure.active() || reseat.active() || fit.active() || guestHold.isOpen() ||
+            !model.status.running) {
+            return;
+        }
         const size_t slash = model.statusPath.find_last_of('/');
         const std::string dir = slash == std::string::npos ? "." : model.statusPath.substr(0, slash);
         std::string error;
@@ -4903,7 +5301,7 @@ int runOverlay(const Options& options) {
             std::fprintf(stderr, "[slip] %s\n", error.c_str());
             return;
         }
-        slip.start(nowSeconds(), unixNow(), eyeballGazeInConfig(SettingsView(model)));
+        slip.start(nowSeconds(), unixNow(), chosenGazeSource(SettingsView(model)) == gaze_measure::GazeSource::Eyeball);
         slipRun.begin(report::Kind::Slip, unixNow());
         report::Summary& s = slipRun.summary();
         s.trigger = "panel";
@@ -4963,7 +5361,10 @@ int runOverlay(const Options& options) {
     // or the slip test runs, nor without frameeyeosc), with the eye video when eyecam-rec is there and idle; its record
     // written when it ends
     const auto startReseat = [&]() {
-        if (reseat.active() || slip.active() || measure.active() || fit.active() || !model.status.running) return;
+        if (reseat.active() || slip.active() || measure.active() || fit.active() || guestHold.isOpen() ||
+            !model.status.running) {
+            return;
+        }
         const size_t slash = model.statusPath.find_last_of('/');
         const std::string dir = slash == std::string::npos ? "." : model.statusPath.substr(0, slash);
         std::string error;
@@ -4971,7 +5372,8 @@ int runOverlay(const Options& options) {
             std::fprintf(stderr, "[reseat] %s\n", error.c_str());
             return;
         }
-        reseat.start(nowSeconds(), unixNow(), eyeballGazeInConfig(SettingsView(model)));
+        reseat.start(nowSeconds(), unixNow(),
+                     chosenGazeSource(SettingsView(model)) == gaze_measure::GazeSource::Eyeball);
         reseatRun.begin(report::Kind::Reseat, unixNow());
         report::Summary& s = reseatRun.summary();
         s.trigger = "panel";
@@ -5032,6 +5434,206 @@ int runOverlay(const Options& options) {
                      r.valve.error, r.valve.rounds, r.valve.spread, r.pupil.error, r.pupil.rounds, r.pupil.spread);
         submitRecord(std::move(pending));
     };
+    // The guest eye test's pieces: where the owner's files are, the status folder, the sessions kept, the sheet's
+    // values that follow the run
+    const auto guestOwnerDirs = [&]() {
+        guest_test::OwnerDirs d;
+        const size_t slash = model.configPath.find_last_of('/');
+        d.configDir = slash == std::string::npos ? "." : model.configPath.substr(0, slash);
+        d.calibrationPath = model.status.calibrationPath;
+        d.eyecamConfigDir = contrib::defaultConfigDir();
+        d.panelState = ui_state::defaultPath();
+        d.eyecamHome = contrib::defaultHome();
+        return d;
+    };
+    const auto guestStatusDir = [&]() {
+        const size_t slash = model.statusPath.find_last_of('/');
+        return slash == std::string::npos ? std::string(".") : model.statusPath.substr(0, slash);
+    };
+    const auto refreshGuestList = [&]() {
+        model.guest.sessions = guest_test::list(guestRoot, contrib::defaultHome());
+        model.guest.sessionsBytes = 0;
+        for (const guest_test::Entry& e : model.guest.sessions) model.guest.sessionsBytes += e.bytes;
+    };
+    const auto syncGuestRun = [&]() {
+        model.guest.dir = guestRun.dir();
+        model.guest.info = guestRun.info();
+        model.guest.ownerOk = guestRun.owner().ok();
+        model.guest.ownerChanged = guestRun.owner().changed;
+        model.guest.videoPending = guestRun.videoPending();
+    };
+    // The panel lets go of the hold (the test ended, the guest declined, the panel going): frameeyeosc keeps it until
+    // the headset has been off for 5 s (guest.rs), so whoever wears it then is the owner again
+    const auto releaseGuestHold = [&](const char* why) {
+        if (!guestHold.isOpen()) return;
+        guestHold.close();
+        std::fprintf(stderr,
+                     "[guest] the panel let go of the owner's learning (%s): frameeyeosc holds it until the headset has "
+                     "been off for 5 s\n",
+                     why);
+    };
+    // Whether the owner's learning is held for a guest: by the panel, or by frameeyeosc until the headset comes off
+    // (frameeyeosc down while it waited for the headset to come off: its marker says so, its old status may not)
+    const auto ownerHeld = [&]() {
+        return guestHold.isOpen() || (model.status.running ? model.status.guestHold : model.guestMarker);
+    };
+    // The hold over (or a new hand-over): the owner's files compared again, into the last test's info.txt
+    const auto guestReleaseCheck = [&](const char* when) {
+        if (!guestRun.awaitingRelease()) return;
+        std::string error;
+        const guest_test::OwnerCheck c = guestRun.releaseCheck(error);
+        std::fprintf(stderr, "[guest] the owner's files %s: %s\n", when,
+                     c.ok() ? "the same" : "CHANGED (see info.txt)");
+        for (const std::string& path : c.changed) std::fprintf(stderr, "[guest] the owner's file changed: %s\n", path.c_str());
+        if (!error.empty()) std::fprintf(stderr, "[guest] %s\n", error.c_str());
+    };
+    // A press refused while the owner's learning is held (said in the left column)
+    const auto refuseHeld = [&](const char* what) {
+        std::fprintf(stderr, "[guest] refused while the owner's learning is held: %s\n", what);
+        guestRefusedAt = nowSeconds();
+        dirty = true;
+    };
+    // "Hand it over": the owner's files read, the hold on, the consent shown (not while another check or a fit runs,
+    // without eye data, or without room for the eye video)
+    const auto handOverGuest = [&]() {
+        guest_test::Sheet& g = model.guest;
+        if (g.stage != guest_test::Stage::Setup || guestRun.videoPending()) return;
+        if (fit.active() || measure.active() || slip.active() || reseat.active() || guest.active()) return;
+        if (!(model.status.running && model.status.tracking) || !guest_test::fits(g.freeBytes, g.reseat)) return;
+        // (the last test's hold never ended: its owner's files compared now, before the new snapshot)
+        guestReleaseCheck("at the next hand-over (the headset wasn't off for 5 s in between)");
+        std::string error;
+        if (!guestHold.open(guestStatusDir() + "/" + guest_test::kHoldSocketName, error)) {
+            std::fprintf(stderr, "[guest] can't hold the owner's learning: %s\n", error.c_str());
+            g.error = error;
+            return;
+        }
+        guestRun.handOver(guestOwnerDirs(), g.label, g.reseat);
+        g.error.clear();
+        g.stage = guest_test::Stage::Consent;
+        // (the label is never logged)
+        std::fprintf(stderr, "[guest] handed over: the owner's learning held, %zu of the owner's files read%s\n",
+                     guestRun.ownerCount(), g.reseat ? ", with the re-seat round" : "");
+    };
+    // "Agree and start": the folder, the eye log, the eye video, the steps
+    const auto startGuest = [&]() {
+        guest_test::Sheet& g = model.guest;
+        if (g.stage != guest_test::Stage::Consent || guest.active()) return;
+        std::string error;
+        if (!guestSocket.open(guestStatusDir() + "/" + gaze_measure::kSocketName, error)) {
+            std::fprintf(stderr, "[guest] %s\n", error.c_str());
+            g.error = error;
+            return;
+        }
+        const SettingsView view(model);
+        static diag::FileHash guestRecHash;
+        guest_test::Snapshot snap;
+        snap.appVersion = FRAMEEYEOSC_VERSION;
+        snap.eyecamRec = guestRecHash.get(eyecam::libDir() + "/eyecam-rec");
+        snap.gazeSource = view.text(key::kGazeSource);
+        snap.eyeballInput = view.text(key::kEyeballInput);
+        snap.cameraLids = view.flag(key::kCameraLids);
+        snap.trackerRate = model.status.trackerRate;
+        const double* fps = model.eyecam.status.camFps;
+        snap.cameraFps = std::isfinite(fps[0]) && std::isfinite(fps[1]) ? std::min(fps[0], fps[1]) : NAN;
+        snap.ipdMm = vr.userIpdMeters() * 1000;
+        if (!guestRun.begin(guestRoot, unixNow(), snap, error)) {
+            std::fprintf(stderr, "[guest] %s\n", error.c_str());
+            if (guestRun.stage() != guest_test::Stage::Running) {
+                guestSocket.close();
+                g.error = error;
+                return;
+            }
+        }
+        guest.start(nowSeconds(), unixNow(), guestRun.reseat(),
+                    chosenGazeSource(view) == gaze_measure::GazeSource::Eyeball);
+        g.stage = guest_test::Stage::Running;
+        g.error.clear();
+        // Every eye-server sample with eyecam-rec's values (frameeyeosc --record), into the session's folder
+        if (!guestEyeLog.start(recorder::findFrameeyeosc(), guestRun.dir(), model.configPath, nowSeconds())) {
+            std::fprintf(stderr, "[guest] eye log not started: %s\n", guestEyeLog.view(nowSeconds()).error.c_str());
+        }
+        // The eye video as the re-seat test's (protocol_guest.txt: one long step, no light)
+        const eyecam::Status& es = model.eyecam.status;
+        if (!model.eyecam.visible || es.state != eyecam::State::Idle) {
+            guest.setVideo(guest_test::VideoState::Off,
+                           !model.eyecam.visible ? std::string("eyecam-rec not running") : "eyecam-rec " + es.stateText);
+        } else if (eyecamControl.busy()) {
+            guest.setVideo(guest_test::VideoState::Off, "eyecam-rec busy with \"" + eyecamControl.command() + "\"");
+        } else {
+            const std::string command = std::string(eyecam::kStartCommand) + " " + guest_test::kVideoProtocol;
+            const std::string socket = model.eyecamDir + "/ctl.sock";
+            std::fprintf(stderr, "[eyecam] sending \"%s\" to %s\n", command.c_str(), socket.c_str());
+            if (eyecamControl.send(socket, command, nowSeconds())) {
+                guestVideoCommand = command;
+                guest.setVideo(guest_test::VideoState::Asked);
+            } else if (!eyecamControl.busy()) {
+                guest.setVideo(guest_test::VideoState::Refused, eyecamControl.reply().error);
+            }
+            syncEyecamControl(model.eyecam, eyecamControl);
+        }
+        std::fprintf(stderr, "[guest] started in %s: %zu steps, %.0f s planned; eye video %s%s%s\n",
+                     guestRun.dir().c_str(), guest.plan().size(), guest_test::plannedSec(guestRun.reseat()),
+                     guest.view().video == guest_test::VideoState::Asked ? "asked for" : "none",
+                     guest.view().videoReason.empty() ? "" : ": ", guest.view().videoReason.c_str());
+    };
+    // The test over (done, failed or stopped): its files, the owner's files compared, the eye log and the video
+    // stopped. The panel lets go of the hold here; frameeyeosc keeps it until the headset has been off for 5 s (the
+    // guest may still wear it), or until the owner ends it by hand
+    const auto finishGuest = [&]() {
+        guestSocket.close();
+        vr.hideCaption();
+        captionPainter.reset();
+        if (!fit.active()) targetPainter.reset();
+        const guest_test::View& done = guest.view();
+        const bool video = done.video == guest_test::VideoState::Asked || done.video == guest_test::VideoState::On;
+        if (video) guestVideoStop = true;
+        std::string eyeLogName = "none: not started";
+        {
+            const recorder::View log = guestEyeLog.view(nowSeconds());
+            if (!log.path.empty() && log.path.compare(0, guestRun.dir().size() + 1, guestRun.dir() + "/") == 0) {
+                eyeLogName = log.path.substr(guestRun.dir().size() + 1);
+            } else if (!log.error.empty()) {
+                eyeLogName = "none: " + log.error;
+            }
+        }
+        if (guestEyeLog.busy()) guestEyeLog.stop(nowSeconds());
+        std::string error;
+        if (!guestRun.finish(done, guest.rows(), guest.shownAt(), guest.shownUnix(), guest.startedAt(), eyeLogName,
+                             error)) {
+            std::fprintf(stderr, "[guest] %s\n", error.c_str());
+            model.guest.error = error;
+        }
+        guestVideoDir = done.videoDir;
+        guestVideoSince = nowSeconds();
+        if (video) {
+            guestRun.setVideoPending(true);
+        } else {
+            guestRun.videoEnded(contrib::defaultHome(), "",
+                                done.videoReason.empty() ? std::string("not recorded") : done.videoReason, "");
+        }
+        const guest_test::Result& r = done.result;
+        std::fprintf(stderr,
+                     "[guest] %s after %d of %zu steps, %d samples%s: held-out rounds Valve %.2f deg, camera %.2f deg; "
+                     "the owner's files %s; frameeyeosc's hold %s\n",
+                     done.phase == guest_test::Phase::Done      ? "done"
+                     : done.phase == guest_test::Phase::Stopped ? "stopped"
+                     : done.timedOut                            ? "failed (the eyes didn't come back)"
+                                                                : "failed",
+                     done.stepsDone, guest.plan().size(), done.samples, done.raw ? " with raw values" : "",
+                     r.valveTest, r.cameraTest, guestRun.owner().ok() ? "the same" : "CHANGED",
+                     guestRun.info().coreHold.c_str());
+        for (const std::string& path : guestRun.owner().changed) {
+            std::fprintf(stderr, "[guest] the owner's file changed: %s\n", path.c_str());
+        }
+        model.guest.stage = guest_test::Stage::Finished;
+        model.guest.cameras = model.eyecam.visible;
+        syncGuestRun();
+        refreshGuestList();
+        // The panel lets go: frameeyeosc keeps the hold until the headset has been off (the guest may still wear it)
+        releaseGuestHold("the test ended");
+    };
+    refreshGuestList();
     while (!gStopRequested && !userQuit) {
         if (gShowRequested) {
             gShowRequested = 0;
@@ -5050,7 +5652,6 @@ int runOverlay(const Options& options) {
             std::fprintf(stderr, "[VR] vrserver is gone; quitting\n");
             break;
         }
-
         // Requests from `--action`: taken in now, answered below once the files are read (read for them even when
         // nothing else reads them, so the answer goes by the state now)
         const std::vector<action_socket::Request> requests = actionServer.poll(nowSeconds());
@@ -5062,7 +5663,7 @@ int runOverlay(const Options& options) {
         const bool fitting = fit.active();
         // (also while the debug dots are on, so their switch and distance apply without opening the dashboard; and
         // every kWatchStatusReadSec while there is a fit to re-center when the headset is put on)
-        const bool often = visible || fitting || dots.isOpen();
+        const bool often = visible || fitting || dots.isOpen() || ownerHeld() || guestRun.awaitingRelease();
         const bool watching =
             autoRecenter(model.config) != AutoRecenter::Off && fitInConfig(SettingsView(model)).gazeFitted;
         const double readEvery = often ? kStatusReadSec : kWatchStatusReadSec;
@@ -5071,6 +5672,7 @@ int runOverlay(const Options& options) {
             (asked || (visible && !wasVisible) || nowSeconds() >= lastStatusRead + readEvery)) {
             lastStatusRead = nowSeconds();
             model.status = readStatus(model.statusPath, unixNow());
+            readCameraMaps(model);
             if (model.status.running != lastRunning) {
                 if (model.status.running) {
                     std::fprintf(stderr, "[status] frameeyeosc is running (PID %d)\n", model.status.pid);
@@ -5123,7 +5725,12 @@ int runOverlay(const Options& options) {
                 case PointerInput::Type::Move: changed = panel.pointerMove(input.x, input.y); break;
                 case PointerInput::Type::Down: {
                     const PanelTab tabBefore = panel.tab();
-                    const PanelHit hit = panel.pointerDown(input.x, input.y, nowSeconds());
+                    PanelHit hit = panel.pointerDown(input.x, input.y, nowSeconds());
+                    // The owner's learning held for a guest: what would write the owner's setup is refused
+                    if (ownerHeld() && !guest_test::allowedWhileHeld(hit.action)) {
+                        refuseHeld(hit.key != nullptr ? hit.key : "a button");
+                        hit = {PanelAction::None, nullptr, 0};
+                    }
                     // Leaving the tab stops a fit (the tab bar is the one thing left to press besides "Stop")
                     if (panel.tab() != tabBefore && fit.active()) {
                         std::fprintf(stderr, "[fit] stopped: another tab chosen\n");
@@ -5145,6 +5752,16 @@ int runOverlay(const Options& options) {
                         slip.stop(unixNow());
                     }
                     if (hit.action == PanelAction::SlipClose) slip.dismiss();
+                    // ..."Measure IPD": another tab closes it
+                    if (panel.tab() != tabBefore && ipdScreen.active()) {
+                        std::fprintf(stderr, "[ipd] closed: another tab chosen\n");
+                        ipdScreen.close();
+                    }
+                    if (hit.action == PanelAction::IpdOpen) startIpd();
+                    if (hit.action == PanelAction::IpdClose && ipdScreen.active()) {
+                        std::fprintf(stderr, "[ipd] closed\n");
+                        ipdScreen.close();
+                    }
                     // ...and the headset re-seat test
                     if (panel.tab() != tabBefore && reseat.active()) {
                         std::fprintf(stderr, "[reseat] stopped: another tab chosen\n");
@@ -5156,6 +5773,105 @@ int runOverlay(const Options& options) {
                         reseat.stop(unixNow());
                     }
                     if (hit.action == PanelAction::ReseatClose) reseat.dismiss();
+                    // ...and the guest eye test: another tab stops it (before the start: the guest declined)
+                    if (panel.tab() != tabBefore && model.guest.stage != guest_test::Stage::Closed) {
+                        if (guest.active()) {
+                            std::fprintf(stderr, "[guest] stopped: another tab chosen\n");
+                            guest.stop(unixNow());
+                        } else if (model.guest.stage == guest_test::Stage::Consent) {
+                            std::fprintf(stderr, "[guest] cancelled before the start: another tab chosen\n");
+                            guestRun.cancel();
+                            releaseGuestHold("another tab chosen");
+                            model.guest.stage = guest_test::Stage::Closed;
+                        }
+                    }
+                    if (hit.action == PanelAction::GuestOpen && hit.arg == 1 &&
+                        model.guest.stage == guest_test::Stage::Setup) {
+                        model.guest.stage = guest_test::Stage::List;
+                        model.guest.confirm = -1;
+                        model.guest.message.clear();
+                        refreshGuestList();
+                    } else if (hit.action == PanelAction::GuestOpen && model.guest.stage == guest_test::Stage::Closed &&
+                               !guestRun.videoPending()) {
+                        guest_test::Sheet& g = model.guest;
+                        g = guest_test::Sheet();
+                        g.stage = hit.arg == 1 ? guest_test::Stage::List : guest_test::Stage::Setup;
+                        g.label = guest_test::nextLabel(guestRoot);
+                        g.freeBytes = contrib::freeBytes(contrib::defaultHome());
+                        refreshGuestList();
+                    }
+                    if (hit.action == PanelAction::GuestClose) {
+                        const guest_test::Stage stage = model.guest.stage;
+                        if (stage == guest_test::Stage::Setup || stage == guest_test::Stage::List ||
+                            stage == guest_test::Stage::Finished) {
+                            // (the result closed: the hold was let go of at the end, frameeyeosc keeps it until the
+                            // headset is off)
+                            if (stage == guest_test::Stage::Finished) guest.dismiss();
+                            model.guest.stage = guest_test::Stage::Closed;
+                            model.guest.confirm = -1;
+                        }
+                    }
+                    if (hit.action == PanelAction::GuestReseat && model.guest.stage == guest_test::Stage::Setup) {
+                        model.guest.reseat = hit.arg != 0;
+                    }
+                    if (hit.action == PanelAction::GuestHandOver) handOverGuest();
+                    if (hit.action == PanelAction::GuestAgree) startGuest();
+                    if (hit.action == PanelAction::GuestDecline && model.guest.stage == guest_test::Stage::Consent) {
+                        std::fprintf(stderr, "[guest] the guest declined: nothing written\n");
+                        guestRun.cancel();
+                        releaseGuestHold("declined");
+                        model.guest.stage = guest_test::Stage::Closed;
+                    }
+                    if (hit.action == PanelAction::GuestStop && guest.active()) {
+                        std::fprintf(stderr, "[guest] stopped\n");
+                        guest.stop(unixNow());
+                    }
+                    if (hit.action == PanelAction::GuestDelete && model.guest.stage == guest_test::Stage::List &&
+                        hit.arg >= 0 && hit.arg < static_cast<int>(model.guest.sessions.size())) {
+                        model.guest.confirm = hit.arg;
+                        model.guest.message.clear();
+                    }
+                    if (hit.action == PanelAction::GuestDeleteCancel) model.guest.confirm = -1;
+                    // The owner ends frameeyeosc's wait for the headset to come off by hand: asked, then confirmed
+                    if (hit.action == PanelAction::GuestReleaseAsk && guestReleaseCardShown(model) &&
+                        !model.guestReleasing) {
+                        model.guestReleaseAsk = true;
+                    }
+                    if (hit.action == PanelAction::GuestReleaseCancel) model.guestReleaseAsk = false;
+                    if (hit.action == PanelAction::GuestReleaseConfirm && model.guestReleaseAsk &&
+                        guestReleaseCardShown(model) && !guestRelease.isOpen()) {
+                        std::string error;
+                        if (guestRelease.open(guestStatusDir() + "/" + guest_test::kReleaseSocketName, error)) {
+                            std::fprintf(stderr, "[guest] the owner ended the hold by hand: waiting for frameeyeosc to "
+                                                 "take it\n");
+                            model.guestReleasing = true;
+                            guestReleaseAt = nowSeconds();
+                            guestRun.releasedByHand(unixNow());
+                        } else {
+                            std::fprintf(stderr, "[guest] can't end the hold by hand: %s\n", error.c_str());
+                        }
+                        model.guestReleaseAsk = false;
+                    }
+                    if (hit.action == PanelAction::GuestDeleteConfirm && model.guest.stage == guest_test::Stage::List &&
+                        model.guest.confirm >= 0 && model.guest.confirm < static_cast<int>(model.guest.sessions.size())) {
+                        const guest_test::Entry entry = model.guest.sessions[model.guest.confirm];
+                        const UiText& t = uiText(model.language);
+                        std::string error;
+                        // (the session the panel is still putting its video into stays)
+                        if (guestRun.videoPending() && guestRoot + "/" + entry.name == guestRun.dir()) {
+                            error = "its eye video is still being put away";
+                        } else if (guest_test::removeSession(guestRoot, entry.name, error, contrib::defaultHome())) {
+                            std::fprintf(stderr, "[guest] deleted %s\n", entry.name.c_str());
+                        }
+                        model.guest.message = error.empty()
+                                                  ? guest_test::formatOne(t.guestDeletedFormat, entry.info.label)
+                                                  : guest_test::formatOne(t.guestDeleteFailedFormat, error);
+                        if (!error.empty()) {
+                            std::fprintf(stderr, "[guest] can't delete %s: %s\n", entry.name.c_str(), error.c_str());
+                        }
+                        model.guest.confirm = -1;
+                        refreshGuestList();
+                    }
                     if (hit.action == PanelAction::MeasureStart) startMeasure();
                     if (hit.action == PanelAction::MeasureStop && measure.active()) {
                         std::fprintf(stderr, "[measure] stopped\n");
@@ -5300,7 +6016,9 @@ int runOverlay(const Options& options) {
             in.dashboardOpen = dashboardOpen;
             // (the re-seat test takes the headset off and puts it back on ten times: none of those wearings re-centers,
             // which would stop the test and move the pupil map's centre under it)
-            in.fitActive = fit.active() || reseat.active();
+            // (nor while a guest may wear it for the guest eye test: from the hand-over until the headset was off for
+            // 5 s after it, which frameeyeosc says before this takes the next wear as a new one, a second later)
+            in.fitActive = fit.active() || reseat.active() || ownerHeld();
             // An eye Valve's eye server reads shut (stuck at 0 for a whole wear at times) counts only with the eye
             // camera's eyelid, which waits for eyecam-rec's warm-up after the headset is put on (and never comes with
             // the cameras switched off)
@@ -5343,6 +6061,13 @@ int runOverlay(const Options& options) {
             // from the moment it went out)
             state.camerasCalibrating = eyecam::calibrationUnderWay(model.eyecam);
             action_socket::Decision decision = action_socket::decide(request.action, state);
+            // A guest wears the headset for the guest eye test: nothing that learns their eyes as the owner's
+            if (ownerHeld() &&
+                (request.action == action_socket::Action::Recenter || request.action == action_socket::Action::Fit ||
+                 request.action == action_socket::Action::Relearn)) {
+                decision = {action_socket::Code::BusyFit, "a guest eye test is under way (the owner's learning is held)",
+                            Effect::None};
+            }
             std::fprintf(stderr, "[action] %s (from PID %d): %s\n", action_socket::actionName(request.action),
                          request.peerPid, decision.text.c_str());
             switch (decision.effect) {
@@ -5475,8 +6200,8 @@ int runOverlay(const Options& options) {
                 // Every display frame, so the ring runs down and the dot glides smoothly; the picture is only drawn
                 // and sent when it changed
                 const std::string label = targetLabel(uiText(model.language), actions.style);
-                const bool drawn =
-                    targetPainter.paint(fonts, actions.style, label, actions.seconds, actions.progress);
+                const bool drawn = targetPainter.paint(fonts, actions.style, label, actions.seconds, actions.progress,
+                                                       {actions.countStep, actions.countOf});
                 targetUp = vr.showTarget(actions.yawDeg, actions.pitchDeg,
                                          drawn ? targetPainter.rgba().data() : nullptr, kTargetImageSize);
                 if (drawn && !targetUp) targetPainter.reset();
@@ -5527,8 +6252,8 @@ int runOverlay(const Options& options) {
             const gaze_measure::Tick tick = measure.tick(nowSeconds(), unixNow());
             const bool soundsOn = model.config.flag(key::kFitSounds);
             if (tick.showTarget) {
-                const bool drawn =
-                    targetPainter.paint(fonts, gaze_fit::TargetStyle::Dot, "", tick.seconds, tick.progress);
+                const bool drawn = targetPainter.paint(fonts, gaze_fit::TargetStyle::Dot, "", tick.seconds,
+                                                       tick.progress, {tick.countStep, tick.countOf});
                 targetUp = vr.showTarget(tick.yawDeg, tick.pitchDeg, drawn ? targetPainter.rgba().data() : nullptr,
                                          kTargetImageSize);
                 if (drawn && !targetUp) targetPainter.reset();
@@ -5613,6 +6338,80 @@ int runOverlay(const Options& options) {
                 dirty = true;
             }
         }
+        // "Measure IPD": the eye cameras' frames while it measures, then the dot (fixed to the headset, straight ahead)
+        // and the line under it; the IPD to set said (a tone under the sound switch; the guest test's voice clips only
+        // with the developer's checks shown, on the developer's trials: nothing ships them) and shown with the setting
+        // as the dial turns. An eye fit or another check starting closes it
+        {
+            if (ipdScreen.active() &&
+                (fit.active() || measure.active() || slip.active() || reseat.active() || guest.active())) {
+                std::fprintf(stderr, "[ipd] closed: an eye fit or another check started\n");
+                ipdScreen.close();
+            }
+            // (the eyes lost a while: the headset was taken off, its results are forgotten)
+            ipdScreen.worn(nowSeconds(), std::isfinite(recenter.trackedSec()));
+            const double setting = ipdScreen.active() ? vr.userIpdMm() : NAN;
+            if (ipdScreen.measuring() && ipdGeometryOk) feedIpd(setting);
+            // (Valve's gaze of each eye, once per status.json read while it measures: for the log line only)
+            const EyeStatus& gs = model.status;
+            if (ipdScreen.measuring() && gs.running && gs.hasRaw && gs.tracking && gs.time != ipdGazeTime) {
+                ipdGazeTime = gs.time;
+                ipdGaze.push_back({gs.rawGazeEye[0].v[0], gs.rawGazeEye[0].v[1], gs.rawGazeEye[1].v[0],
+                                   gs.rawGazeEye[1].v[1]});
+            }
+            const ipd_screen::Tick tick = ipdScreen.tick(nowSeconds(), setting);
+            const ipd_screen::View& iv = ipdScreen.view();
+            if (tick.changed && iv.phase != ipd_screen::Phase::Measuring) {
+                std::fprintf(stderr, "[ipd] %s%s\n", ipd_screen::logLine(iv).c_str(), ipdGazeText(ipdGaze).c_str());
+            }
+            if (!tick.cue.empty()) {
+                const std::string voice = guest_test::voiceDir() + "/" + tick.cue + ".wav";
+                if (!(panel.devTools() && ::access(voice.c_str(), R_OK) == 0 && player.playFile(voice)) &&
+                    model.config.flag(key::kFitSounds)) {
+                    player.play(tick.cue == ipd_screen::kCueFail      ? sounds::Cue::Fail
+                                : tick.cue == ipd::kCueMatched ? sounds::Cue::Done
+                                                               : sounds::Cue::Pip);
+                }
+            }
+            if (tick.showDot) {
+                const bool drawn = targetPainter.paint(fonts, gaze_fit::TargetStyle::Dot, "", 0, iv.progress);
+                targetUp = vr.showTarget(0.0, 0.0, drawn ? targetPainter.rgba().data() : nullptr, kTargetImageSize);
+                if (drawn && !targetUp) targetPainter.reset();
+                ipdDotUp = true;
+            } else if (ipdDotUp) {
+                // (an eye fit that took over shows its dot this same frame: not hidden)
+                if (!fit.active()) {
+                    vr.hideTarget();
+                    targetPainter.reset();
+                }
+                ipdDotUp = false;
+            }
+            if (tick.showCaption) {
+                const std::string line = ipd_screen::caption(uiText(model.language), iv);
+                const bool lineDrawn = captionPainter.paint(fonts, line, iv.progress, iv.secondsLeft);
+                if (!vr.showCaption(-11.0, lineDrawn ? captionPainter.rgba().data() : nullptr, kCaptionImageW,
+                                    kCaptionImageH) &&
+                    lineDrawn) {
+                    captionPainter.reset();
+                }
+                ipdCaptionUp = true;
+            } else if (ipdCaptionUp) {
+                vr.hideCaption();
+                captionPainter.reset();
+                ipdCaptionUp = false;
+            }
+            // (drawn again for each second, a result, the setting to 0.1 mm, a failure, what the result rests on)
+            const std::string shown = std::to_string(static_cast<int>(iv.phase)) + "/" + std::to_string(iv.overtime) +
+                                      "/" + std::to_string(iv.secondsLeft) + "/" + std::to_string(iv.target) + "/" +
+                                      std::to_string(iv.matched) + "/" + ipd_screen::settingText(iv.settingMm) + "/" +
+                                      std::to_string(static_cast<int>(iv.failure)) + "/" +
+                                      std::to_string(iv.results.size()) + "/" + std::to_string(iv.fromBefore);
+            if (shown != drawnIpd) {
+                drawnIpd = shown;
+                model.ipd = iv;
+                dirty = true;
+            }
+        }
         // The headset re-seat test, the same way: its samples (each put to the step shown when it came), then the dot
         // with the step's line; a re-seat step's line changes once the wearer's time is up and the eyes aren't back
         {
@@ -5674,6 +6473,158 @@ int runOverlay(const Options& options) {
                 dirty = true;
             }
         }
+        // The guest eye test, the same way (its probes on the hold socket read and dropped); frameeyeosc's status
+        // into core.csv; once over, its eye video moved into its folder when eyecam-rec is idle again
+        {
+            if (guestHold.isOpen()) {
+                std::vector<gaze_measure::Sample> probes;
+                guestHold.poll(probes);
+            }
+            if (guest.active() && fit.active()) {
+                std::fprintf(stderr, "[guest] stopped: an eye fit started\n");
+                guest.stop(unixNow());
+            }
+            if (guestSocket.isOpen()) {
+                std::vector<gaze_measure::Sample> got;
+                guestSocket.poll(got);
+                for (const gaze_measure::Sample& sample : got) guest.add(nowSeconds(), unixNow(), sample);
+            }
+            if (guest.active() && guest.view().video == guest_test::VideoState::On &&
+                model.eyecam.status.state == eyecam::State::Recording) {
+                guest.setVideoDir(model.eyecam.status.sessionDir);
+            }
+            guestEyeLog.poll(nowSeconds());
+            const guest_test::Tick tick = guest.tick(nowSeconds(), unixNow());
+            if (guest.active()) guestRun.status(model.status, unixNow(), guest.view().step);
+            // The hold over (frameeyeosc says so: the headset was off for 5 s after the test): the owner's files again
+            if (guestRun.awaitingRelease() && !guestHold.isOpen() && model.status.running && !model.status.guestHold) {
+                guestReleaseCheck("after the hold ended (the headset was off)");
+            }
+            // frameeyeosc's marker (it waits for the headset to come off), looked for once a second
+            if (nowSeconds() - guestMarkerAt >= 1.0) {
+                guestMarkerAt = nowSeconds();
+                struct stat st {};
+                const bool marker =
+                    ::lstat((guestStatusDir() + "/" + guest_test::kUntilOffMarker).c_str(), &st) == 0 &&
+                    S_ISREG(st.st_mode);
+                if (marker != model.guestMarker) {
+                    model.guestMarker = marker;
+                    dirty = true;
+                }
+            }
+            // The owner's release by hand: its socket kept until frameeyeosc says the hold is over (or a new hand-over,
+            // or frameeyeosc running and not taking it in time)
+            if (guestRelease.isOpen()) {
+                std::vector<gaze_measure::Sample> probes;
+                guestRelease.poll(probes);
+                const bool over = model.status.running && !model.status.guestHold;
+                const bool late = model.status.running && nowSeconds() - guestReleaseAt > guest_test::kReleaseWaitSec;
+                if (over || guestHold.isOpen() || late) {
+                    guestRelease.close();
+                    model.guestReleasing = false;
+                    dirty = true;
+                    std::fprintf(stderr, "[guest] the owner's release by hand: %s\n",
+                                 over                 ? "frameeyeosc ended the hold"
+                                 : guestHold.isOpen() ? "dropped (a new hand-over)"
+                                                      : "frameeyeosc didn't take it in time");
+                }
+            }
+            // (the card gone, the headset off meanwhile: no question left open)
+            if (model.guestReleaseAsk && !guestReleaseCardShown(model)) {
+                model.guestReleaseAsk = false;
+                dirty = true;
+            }
+            // The left column's line while held, and a refused press said there for a few seconds
+            {
+                const bool here = guestHold.isOpen();
+                const bool refused = nowSeconds() - guestRefusedAt < 4.0;
+                if (here != model.guestHeldHere || refused != model.guestRefusedShown) {
+                    model.guestHeldHere = here;
+                    model.guestRefusedShown = refused;
+                    dirty = true;
+                }
+            }
+            const bool soundsOn = model.config.flag(key::kFitSounds);
+            // A cue: the spoken one put in voiceDir() by hand if there is one (only with the developer's checks shown: the
+            // developer's trials; nothing ships them), else the fit's tone (fit_sounds)
+            const auto cue = [&](const std::string& name, sounds::Cue tone) {
+                const std::string voice = guest_test::voiceDir() + "/" + name + ".wav";
+                if (panel.devTools() && ::access(voice.c_str(), R_OK) == 0 && player.playFile(voice)) return;
+                if (soundsOn) player.play(tone);
+            };
+            if (tick.showTarget) {
+                const bool drawn = targetPainter.paint(fonts, gaze_fit::TargetStyle::Dot, "", 0, tick.progress);
+                targetUp = vr.showTarget(tick.yawDeg, tick.pitchDeg, drawn ? targetPainter.rgba().data() : nullptr,
+                                         kTargetImageSize);
+                if (drawn && !targetUp) targetPainter.reset();
+                const guest_test::Step& step = guest.plan()[tick.step];
+                const std::string line = guest_test::instruction(uiText(model.language), step, tick.waiting);
+                const bool lineDrawn = captionPainter.paint(fonts, line, tick.progress, tick.seconds);
+                const double pitch = tick.pitchDeg < 0 ? 11.0 : -11.0;
+                if (!vr.showCaption(pitch, lineDrawn ? captionPainter.rgba().data() : nullptr, kCaptionImageW,
+                                    kCaptionImageH) &&
+                    lineDrawn) {
+                    captionPainter.reset();
+                }
+                if (tick.changed) {
+                    cue(guest_test::cueKey(guest.plan(), tick.step), sounds::Cue::Pop);
+                    std::fprintf(stderr, "[guest] step %d/%zu: %s\n", tick.step + 1, guest.plan().size(),
+                                 guest_test::stepName(guest.plan(), tick.step).c_str());
+                }
+            }
+            if (tick.ended) {
+                if (!fit.active()) vr.hideTarget();
+                const guest_test::Phase phase = guest.view().phase;
+                cue(guest_test::endCue(phase == guest_test::Phase::Done),
+                    phase == guest_test::Phase::Done ? sounds::Cue::Done : sounds::Cue::Fail);
+                finishGuest();
+                dirty = true;
+            }
+            // The eye video put away: once eyecam-rec took the "stop" and is idle (or not there), at most
+            // kVideoWaitSec after the end
+            if (guestRun.videoPending() && !guestVideoStop && guestVideoCommand.empty() && !eyecamControl.busy()) {
+                const eyecam::State state = model.eyecam.status.state;
+                const bool idle = !model.eyecam.visible || state == eyecam::State::Idle || state == eyecam::State::Error;
+                const bool late = nowSeconds() - guestVideoSince > guest_test::kVideoWaitSec;
+                if (idle || late) {
+                    std::string line;
+                    if (!idle) {
+                        line = guestRun.videoEnded(contrib::defaultHome(), "",
+                                                   "eyecam-rec still busy after the test: left at " +
+                                                       (guestVideoDir.empty() ? std::string("?") : guestVideoDir),
+                                                   guestVideoDir);
+                    } else if (guestVideoDir.empty()) {
+                        line = guestRun.videoEnded(contrib::defaultHome(), "", "eyecam-rec's folder was never seen", "");
+                    } else {
+                        line = guestRun.videoEnded(contrib::defaultHome(), guestVideoDir, "", "");
+                    }
+                    std::fprintf(stderr, "[guest] eye video: %s\n", line.c_str());
+                    syncGuestRun();
+                    refreshGuestList();
+                    dirty = true;
+                }
+            }
+            // The sheet: the setup's conditions, the run's view and frameeyeosc's hold
+            guest_test::Sheet& g = model.guest;
+            if (g.stage != guest_test::Stage::Closed) {
+                g.eyeData = model.status.running && model.status.tracking;
+                g.videoOk = model.eyecam.visible && model.eyecam.status.state == eyecam::State::Idle;
+                g.holdKnown = model.status.hasGuestHold;
+                g.held = model.status.guestHold;
+                if (g.stage == guest_test::Stage::Running || g.stage == guest_test::Stage::Finished) g.test = guest.view();
+                g.videoPending = guestRun.videoPending();
+            }
+            const guest_test::View& gv = guest.view();
+            const std::string shown =
+                std::to_string(static_cast<int>(g.stage)) + "/" + std::to_string(static_cast<int>(gv.phase)) + "/" +
+                std::to_string(gv.step) + "/" + std::to_string(static_cast<int>(std::ceil(gv.stepLeft))) + "/" +
+                (gv.waiting ? "w" : "") + "/" + std::to_string(static_cast<int>(gv.video)) + "/" +
+                (g.eyeData ? "d" : "") + (g.videoOk ? "v" : "") + (g.held ? "h" : "") + (g.videoPending ? "p" : "");
+            if (shown != drawnGuest) {
+                drawnGuest = shown;
+                dirty = true;
+            }
+        }
         // ...and ends with it (done, failed or stopped)
         if (!fit.active() && fitRun.active()) {
             const gaze_fit::View ended = fit.view();
@@ -5687,8 +6638,9 @@ int runOverlay(const Options& options) {
             if (ended.phase == gaze_fit::Phase::Done && ended.mode == gaze_fit::Mode::Full &&
                 eyeballGazeInConfig(SettingsView(model)) && model.status.eyeballMap.known &&
                 model.status.eyeballMap.at >= pending.summary.start - 1.0) {
-                std::string ja = eyeballMapLine(uiText(Language::Ja), model.status.eyeballMap);
-                std::string en = eyeballMapLine(uiText(Language::En), model.status.eyeballMap);
+                const bool pupil = chosenGazeSource(SettingsView(model)) == gaze_measure::GazeSource::Pupil;
+                std::string ja = eyeballMapLine(uiText(Language::Ja), model.status.eyeballMap, pupil);
+                std::string en = eyeballMapLine(uiText(Language::En), model.status.eyeballMap, pupil);
                 for (std::string* text : {&ja, &en}) {
                     for (char& c : *text) c = c == '\n' ? ' ' : c;
                 }
@@ -5698,6 +6650,10 @@ int runOverlay(const Options& options) {
                     std::fprintf(stderr, "[fit] eyeball map %s (%s, %s)\n", model.status.eyeballMap.result.c_str(),
                                  model.status.eyeballMap.reason.c_str(), model.status.eyeballMap.eye.c_str());
                 }
+            }
+            // A whole fit made new maps (and the gaze fit's values): the cards' numbers were measured before them
+            if (ended.phase == gaze_fit::Phase::Done && ended.mode == gaze_fit::Mode::Full) {
+                markGazeSourcesStale(model, "a whole eye fit");
             }
             // An eye the eye camera stood in for (Valve's openness stuck at 0): no longer on the Eye fit tab's card,
             // so said here and in the record's reason (fillFitResult)
@@ -5803,6 +6759,9 @@ int runOverlay(const Options& options) {
                 hideDot(2);
                 hideDot(3);
             }
+            // The same for Valve's raw dot switched off
+            const bool wantValveRaw = model.config.flag(key::kGazeDebugDotsValveRaw);
+            if (!wantValveRaw && dotsVisible[kValveRawOverlay]) hideDot(kValveRawOverlay);
             gaze_dots::Packet packet;
             const bool got = dots.isOpen() && dots.poll(packet);
             if (got && previewing) {
@@ -5817,7 +6776,9 @@ int runOverlay(const Options& options) {
                 const auto place = [&](int index, int eye, DotKind kind, float x, float y) {
                     const bool ring = index == 2 || index == 3;
                     const gaze_dots::Pose pose = gaze_dots::dotPose(x, y, eye, dotIpd, dotDistance);
-                    const int image = kind == DotKind::Other ? kOtherImage : static_cast<int>(kind) + (ring ? 3 : 0);
+                    const int image = kind == DotKind::Other      ? kOtherImage
+                                      : kind == DotKind::ValveRaw ? kValveRawImage
+                                                                  : static_cast<int>(kind) + (ring ? 3 : 0);
                     const double width = gaze_dots::dotWidth(dotDistance) * (ring ? gaze_dots::kRingWidthScale : 1.0);
                     dotsVisible[index] = vr.showDot(index, pose.position.x, pose.position.y, pose.position.z,
                                                     pose.yawDeg, pose.pitchDeg, dotImages[image].data(),
@@ -5850,6 +6811,16 @@ int runOverlay(const Options& options) {
                     place(kOtherOverlay, 0, DotKind::Other, packet.other[0], packet.other[1]);
                 } else {
                     hideDot(kOtherOverlay);
+                }
+                // Valve's raw dot (gaze_debug_dots_valve_raw): Valve's combined gaze as the eye server gives it, before
+                // frameeyeosc's eye fit, gaze guard, smoothing and gaze scale (the sample's own "before smoothing"
+                // pair), from between the eyes as the combined dot; none for a sample where it is no direction (at the
+                // end of the scale: gaze_dots::valveRawDotPose)
+                gaze_dots::Pose valveRawPose;
+                if (wantValveRaw && gaze_dots::valveRawDotPose(packet, dotIpd, dotDistance, valveRawPose)) {
+                    place(kValveRawOverlay, 0, DotKind::ValveRaw, packet.rawGaze[4], packet.rawGaze[5]);
+                } else {
+                    hideDot(kValveRawOverlay);
                 }
             } else if (anyDot() && nowSeconds() - lastDotAt > gaze_dots::kStaleSec) {
                 // No samples (frameeyeosc stopped, or the eyes aren't tracked): no stale dots
@@ -5995,6 +6966,15 @@ int runOverlay(const Options& options) {
                     }
                     std::fprintf(stderr, "[reseat] eye video %s%s\n", r.ok ? "recording" : "refused: ", r.error.c_str());
                 }
+                // ...and the guest eye test's
+                if (!guestVideoCommand.empty() && r.command == guestVideoCommand) {
+                    guestVideoCommand.clear();
+                    if (guest.view().phase != guest_test::Phase::Idle) {
+                        guest.setVideo(r.ok ? guest_test::VideoState::On : guest_test::VideoState::Refused,
+                                       r.ok ? std::string() : r.error);
+                    }
+                    std::fprintf(stderr, "[guest] eye video %s%s\n", r.ok ? "recording" : "refused: ", r.error.c_str());
+                }
                 // A sensitivity it refused: the slider shows the file's value again (the reply shows like others)
                 if (!r.ok && eyecam::isSensitivityCommand(r.command)) {
                     panel.dropSensitivityHold();
@@ -6021,8 +7001,22 @@ int runOverlay(const Options& options) {
                 }
                 syncEyecamControl(model.eyecam, eyecamControl);
             }
+            // ...and the guest eye test's
+            if (guestVideoStop && !eyecamControl.busy()) {
+                guestVideoStop = false;
+                const std::string socket = model.eyecamDir + "/ctl.sock";
+                std::fprintf(stderr, "[eyecam] sending \"stop\" to %s (the guest eye test ended)\n", socket.c_str());
+                if (!eyecamControl.send(socket, "stop", nowSeconds()) && !eyecamControl.busy()) {
+                    std::fprintf(stderr, "[eyecam] stop failed: %s\n", eyecamControl.reply().error.c_str());
+                }
+                syncEyecamControl(model.eyecam, eyecamControl);
+            }
             // A setting's slider let go of: written like a press (and the widening slider's Valve eye, below)
             takeSliders(panel, [&](const PanelHit& slid) {
+                if (ownerHeld()) {
+                    refuseHeld(slid.key != nullptr ? slid.key : "a slider");
+                    return;
+                }
                 applyHit(slid, model, panel, autostart, &updater, &fit, &vr, &eyeLog, &eyecamControl);
                 dirty = true;
             });
@@ -6030,7 +7024,14 @@ int runOverlay(const Options& options) {
             // dragged, one command at a time
             {
                 double value = 0.0;
-                if (panel.takeSensitivity(value, nowSeconds())) {
+                const bool letGo = panel.takeSensitivity(value, nowSeconds());
+                if (ownerHeld()) {
+                    // (held for a guest: nothing goes to eyecam-rec, the slider goes back when let go of)
+                    if (letGo) {
+                        refuseHeld("the widening sensitivity");
+                        panel.dropSensitivityHold();
+                    }
+                } else if (letGo) {
                     sensitivitySender.released(value);
                     // One eye on the cameras: the other (Valve's values) takes lid_widen's nearest level with it
                     const SettingsView view(model);
@@ -6207,14 +7208,17 @@ int runOverlay(const Options& options) {
             }
             recordsWereShown = shown;
         }
-        // The Advanced tab's sub-tab, remembered for the next start
-        if (panel.advPage() != savedPage) {
+        // The Advanced tab's sub-tab, remembered for the next start (not while the owner's learning is held for a
+        // guest: panel.json is one of the owner's files, written once the hold is over)
+        if (ownerHeld()) {
+            // (nothing: the saved values differ until then, so all of it is written after)
+        } else if (panel.advPage() != savedPage) {
             savedPage = panel.advPage();
             std::string error;
             if (!ui_state::writePage(uiStatePath, savedPage, error)) std::fprintf(stderr, "[panel] %s\n", error.c_str());
         }
         // ...and the Eyelids tab's
-        if (panel.lidsPage() != savedLidsPage) {
+        if (!ownerHeld() && panel.lidsPage() != savedLidsPage) {
             savedLidsPage = panel.lidsPage();
             std::string error;
             if (!ui_state::writeLidsPage(uiStatePath, savedLidsPage, error)) {
@@ -6222,7 +7226,7 @@ int runOverlay(const Options& options) {
             }
         }
         // ...and the Gaze tab's
-        if (panel.gazePage() != savedGazePage) {
+        if (!ownerHeld() && panel.gazePage() != savedGazePage) {
             savedGazePage = panel.gazePage();
             std::string error;
             if (!ui_state::writeGazePage(uiStatePath, savedGazePage, error)) {
@@ -6230,7 +7234,7 @@ int runOverlay(const Options& options) {
             }
         }
         // ...and the Output tab's
-        if (panel.outputPage() != savedOutputPage) {
+        if (!ownerHeld() && panel.outputPage() != savedOutputPage) {
             savedOutputPage = panel.outputPage();
             std::string error;
             if (!ui_state::writeOutputPage(uiStatePath, savedOutputPage, error)) {
@@ -6238,7 +7242,7 @@ int runOverlay(const Options& options) {
             }
         }
         // ...and the gaze scale's locks
-        if (panel.gazeScaleLinked(0) != savedLinks[0] || panel.gazeScaleLinked(1) != savedLinks[1]) {
+        if (!ownerHeld() && (panel.gazeScaleLinked(0) != savedLinks[0] || panel.gazeScaleLinked(1) != savedLinks[1])) {
             savedLinks[0] = panel.gazeScaleLinked(0);
             savedLinks[1] = panel.gazeScaleLinked(1);
             std::string error;
@@ -6247,13 +7251,13 @@ int runOverlay(const Options& options) {
             }
         }
         // ...and "Get test versions" (the checker was switched when it was pressed)
-        if (panel.updateBeta() != savedBeta) {
+        if (!ownerHeld() && panel.updateBeta() != savedBeta) {
             savedBeta = panel.updateBeta();
             std::string error;
             if (!ui_state::writeUpdateBeta(uiStatePath, savedBeta, error)) std::fprintf(stderr, "[panel] %s\n", error.c_str());
         }
         // ...and "Ask when changing output" (switched on "Having trouble", or off by the prompt's "Don't ask again")
-        if (panel.outputPrompt() != savedOutputPrompt) {
+        if (!ownerHeld() && panel.outputPrompt() != savedOutputPrompt) {
             savedOutputPrompt = panel.outputPrompt();
             std::string error;
             if (!ui_state::writeOutputPrompt(uiStatePath, savedOutputPrompt, error)) {
@@ -6261,7 +7265,7 @@ int runOverlay(const Options& options) {
             }
         }
         // ...and the "what's new" intros shown (closed with "Got it" or "Try it")
-        if (panel.introsSeen() != savedIntros) {
+        if (!ownerHeld() && panel.introsSeen() != savedIntros) {
             savedIntros = panel.introsSeen();
             std::string error;
             if (!ui_state::writeIntrosSeen(uiStatePath, savedIntros, error)) std::fprintf(stderr, "[panel] %s\n", error.c_str());
@@ -6315,6 +7319,11 @@ int runOverlay(const Options& options) {
             panel.closeAppsConfirm();
             // ...nor the setup's done screen ("next time it shows the usual page")
             model.eyecam.flow.closed();
+            // ..."Measure IPD": closed, so its dot and line leave the view (taken away at the next frame's tick)
+            if (ipdScreen.active()) {
+                std::fprintf(stderr, "[ipd] closed: the panel was hidden\n");
+                ipdScreen.close();
+            }
         }
         wasVisible = visible;
         // Every display frame while the fit's target or the debug dots are up: with the target, paced by the
@@ -6322,8 +7331,8 @@ int runOverlay(const Options& options) {
         // (the dots only while packets arrive: with none for kStaleSec, the usual slow poll)
         const bool dotsLive = dots.isOpen() && dotsWanted && nowSeconds() - lastDotAt <= gaze_dots::kStaleSec;
         // (and while the eye capture's light fades, so its alpha steps are small)
-        const bool everyFrame =
-            fit.active() || measure.active() || slip.active() || reseat.active() || dotsLive || lightMoving;
+        const bool everyFrame = fit.active() || measure.active() || slip.active() || reseat.active() || guest.active() ||
+                                ipdScreen.active() || dotsLive || lightMoving;
         // While eyecam-rec runs, as often as with the panel open, so the light follows its steps closely
         const bool eyecamLive = model.eyecam.visible || vr.fillShown() || eyecamControl.busy();
         if (!(targetUp && vr.waitFrameSync(kFrameSyncTimeoutMs))) {
@@ -6387,6 +7396,26 @@ int runOverlay(const Options& options) {
         std::fprintf(stderr, "[eyecam] sending \"stop\" (the re-seat test ended with the panel)\n");
         eyecamControl.send(model.eyecamDir + "/ctl.sock", "stop", nowSeconds());
     }
+    // The guest eye test: its files written, its eye video stopped (left in eyecam-rec's folder: info.txt says so),
+    // the hold off
+    if (guest.active()) {
+        guest.stop(unixNow());
+        finishGuest();
+    }
+    if (guestVideoStop && !eyecamControl.busy()) {
+        std::fprintf(stderr, "[eyecam] sending \"stop\" (the guest eye test ended with the panel)\n");
+        eyecamControl.send(model.eyecamDir + "/ctl.sock", "stop", nowSeconds());
+    }
+    if (guestRun.videoPending()) {
+        guestRun.videoEnded(contrib::defaultHome(), "",
+                            "the panel quit before it was put away: left at " +
+                                (guestVideoDir.empty() ? std::string("?") : guestVideoDir),
+                            guestVideoDir);
+    }
+    guestEyeLog.shutdown();
+    releaseGuestHold("the panel quits");
+    if (guestRelease.isOpen()) guestRelease.close();
+    guestRun.releaseNotChecked("the panel quit before the headset was off for 5 s");
     writer.finish();
     std::fprintf(stderr, "[VR] done\n");
     if (lockFd >= 0) ::close(lockFd);

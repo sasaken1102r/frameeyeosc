@@ -30,6 +30,8 @@
 //!                  a loss; matches, since_good as glint::Slip; offset_x, offset_y the glints' offset from the template
 //!                  (px, held while not tracked)
 //!   glints         glints found; then g0_x, g0_y, g0_area, g0_peak .. g9_*: each one (px, px, px, 0..255)
+//!   limbus_r, limbus_n   the iris rays' largest group on this frame (px) and its inliers (feat::IRIS_GROUP_SHARE: the
+//!                  radius the live file gives the panel's IPD measurement); last, after the glints
 //! The file is written through a buffer by a thread of its own (LiveLog: the live worker only hands it each frame's row)
 //! and closed when the recording ends or eyecam-rec exits; past CAP_BYTES it stops writing.
 
@@ -55,14 +57,18 @@ iris_r,iris_n,r_used,closed,lid,wide,squint,confidence,upper_skin_y,upper_y,lowe
 valve_open,valve_pitch,wear_t0,\
 template_id,template_t,template_mono_ns,tracked,relocked,matches,since_good,offset_x,offset_y,glints";
 
-/// The header line: HEAD, then g<i>_x, g<i>_y, g<i>_area, g<i>_peak for each of the MAX_GLINTS glints.
+/// The header line: HEAD, then g<i>_x, g<i>_y, g<i>_area, g<i>_peak for each of the MAX_GLINTS glints, then TAIL.
 pub fn header() -> String {
     let mut h = String::from(HEAD);
     for i in 0..MAX_GLINTS {
         let _ = write!(h, ",g{i}_x,g{i}_y,g{i}_area,g{i}_peak");
     }
+    h.push_str(TAIL);
     h
 }
+
+/// The columns after the glints' (added later: the ones before keep their places).
+const TAIL: &str = ",limbus_r,limbus_n";
 
 /// One eye's frame, as the log takes it.
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +93,8 @@ pub struct Row {
     pub pupil_dilation: f64,
     pub iris_r: f64,
     pub iris_n: u32,
+    pub limbus_r: f64,
+    pub limbus_n: u32,
     pub r_used: f64,
     pub closed: bool,
     pub lid: f64,
@@ -149,6 +157,8 @@ impl Row {
             pupil_dilation: o.pupil_dilation,
             iris_r: f.iris_r,
             iris_n: f.iris_n,
+            limbus_r: f.limbus_r,
+            limbus_n: f.limbus_n,
             r_used: o.r,
             closed: o.closed,
             lid: o.eye_lid,
@@ -245,6 +255,8 @@ impl Row {
                 out.push_str(",,,,");
             }
         }
+        num(out, self.limbus_r, 2);
+        int(out, self.limbus_n as u64);
     }
 }
 
@@ -509,6 +521,8 @@ mod tests {
         o.f.pupil_vis = 0.95;
         o.f.iris_r = 55.5;
         o.f.iris_n = 17;
+        o.f.limbus_r = 50.25;
+        o.f.limbus_n = 6;
         o.f.upper_skin_y = 140.0;
         o.f.upper_y = 146.0;
         o.f.lower_y = 250.0;
@@ -533,9 +547,9 @@ mod tests {
     fn the_header_has_every_glint_and_a_row_its_columns() {
         let h = header();
         let cols: Vec<&str> = h.split(',').collect();
-        assert_eq!(cols.len(), 42 + 4 * MAX_GLINTS);
+        assert_eq!(cols.len(), 42 + 4 * MAX_GLINTS + 2);
         assert_eq!(&cols[..5], ["t_cam", "t_mono_ns", "wall_unix", "eye", "frame"]);
-        assert_eq!(&cols[cols.len() - 4..], ["g9_x", "g9_y", "g9_area", "g9_peak"]);
+        assert_eq!(&cols[cols.len() - 6..], ["g9_x", "g9_y", "g9_area", "g9_peak", "limbus_r", "limbus_n"]);
         let mut line = String::new();
         row().write_line(&mut line);
         assert_eq!(line.split(',').count(), cols.len(), "{line}");
@@ -548,12 +562,14 @@ mod tests {
         assert_eq!((get("g1_x"), get("g1_y"), get("g1_area"), get("g1_peak")), ("250.25".into(), "186.00".into(), "7".into(), "240".into()));
         // Past the glints found: empty
         assert_eq!((get("g3_x"), get("g9_peak")), (String::new(), String::new()));
+        assert_eq!((get("limbus_r"), get("limbus_n")), ("50.25".into(), "6".into()));
         // The whole line, as written (the seven glints not found: four empty cells each)
         let expected = "1234.567890123,1234000000123,1700000000.250,R,4567,1,1,240.12,190.50,21.00,19.75,12.3,0.950,0.3812,\
 4.200,0.450,55.50,17,56.00,0,0.750,0.000,0.000,0.900,140.00,146.00,250.00,1.1000,1.9000,0.920,-12.00,1200.000,\
 2,1234.500000000,1233000000000,1,0,3,0,1.250,-0.500,3,230.00,185.50,9,250,250.25,186.00,7,240,241.00,200.00,5,200"
             .to_string()
-            + &",".repeat(4 * 7);
+            + &",".repeat(4 * 7)
+            + ",50.25,6";
         assert_eq!(line, expected);
     }
 

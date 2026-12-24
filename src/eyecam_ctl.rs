@@ -8,6 +8,10 @@
 //! RESEND while status.json doesn't show it yet (a refused or lost command). All of it on a thread of its own, so
 //! the eye data loop never waits for eyecam-rec. Nothing is sent while eyecam-rec isn't running (no fresh
 //! status.json).
+//! The same thread asks eyecam-rec for the glints near each pupil (the live file's glint points part) while
+//! gaze_source "pupil" (or the gaze error check, or any capture of an eye fit with the eye cameras) wants them
+//! (glint_pair.rs): "glints on GLINTS_LEASE_S" in any state, again every GLINTS_RENEW while wanted; when it stops
+//! asking, eyecam-rec stops looking for them by itself GLINTS_LEASE_S later (the tracking costs every frame).
 
 use serde::Deserialize;
 use std::fs::OpenOptions;
@@ -27,6 +31,10 @@ const RESEND: Duration = Duration::from_secs(3);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 // status.json older than this: eyecam-rec isn't running (it rewrites it about ten times a second).
 const STALE_SEC: f64 = 5.0;
+// `glints on` asks for this long (s)...
+const GLINTS_LEASE_S: u32 = 15;
+// ...and is sent again this often while wanted.
+const GLINTS_RENEW: Duration = Duration::from_secs(5);
 // eyecam-rec writes one short line; anything larger isn't its status file.
 const MAX_STATUS_BYTES: u64 = 64 * 1024;
 
@@ -101,12 +109,23 @@ fn unix_now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64())
 }
 
-/// Keeps eyecam-rec's live processing in step with camera_lids (see the module).
+/// Whether to send `glints on` now: wanted, eyecam-rec running (status.json fresh, any state), and not sent within
+/// GLINTS_RENEW.
+fn glints_due(wanted: bool, status: Option<&EyecamStatus>, now_unix: f64, sent: Option<Instant>, now: Instant) -> bool {
+    let running = status.is_some_and(|status| (now_unix - status.updated_unix).abs() <= STALE_SEC);
+    wanted && running && sent.is_none_or(|at| now.saturating_duration_since(at) >= GLINTS_RENEW)
+}
+
+/// Keeps eyecam-rec's live processing in step with camera_lids, and its glint tracking on while wanted (see the
+/// module).
 pub struct LiveControl {
     dir: PathBuf,
     sent: Option<(bool, Instant)>,
     // The last line logged, so a command refused again and again is said once.
     logged: Option<String>,
+    // When `glints on` was last sent, and the last line about it logged (said once until it changes)
+    glints_sent: Option<Instant>,
+    glints_logged: Option<String>,
 }
 
 impl LiveControl {
@@ -116,7 +135,36 @@ impl LiveControl {
             dir,
             sent: None,
             logged: None,
+            glints_sent: None,
+            glints_logged: None,
         }
+    }
+
+    /// One check of the glints: `glints on` sent when due (glints_due). Returns what to log, only when it is new
+    /// (asked for, refused, or no longer asked for).
+    pub fn step_glints(&mut self, wanted: bool, now: Instant) -> Option<String> {
+        let status = read_status(&self.dir.join("status.json"));
+        let line = if glints_due(wanted, status.as_ref(), unix_now(), self.glints_sent, now) {
+            self.glints_sent = Some(now);
+            let command = format!("glints on {GLINTS_LEASE_S}");
+            match send(&self.dir.join("ctl.sock"), &command) {
+                Ok(reply) if reply == "ok" => format!(
+                    "Asked eyecam-rec for the glints near each pupil (\"{command}\", again every {} s while wanted)",
+                    GLINTS_RENEW.as_secs()
+                ),
+                Ok(reply) => format!("eyecam-rec answered \"{reply}\" to \"{command}\"; trying again"),
+                Err(error) => format!("Couldn't ask eyecam-rec \"{command}\" ({error}); trying again"),
+            }
+        } else if !wanted && self.glints_sent.take().is_some() {
+            format!("No longer asking eyecam-rec for the glints (it stops looking within {GLINTS_LEASE_S} s)")
+        } else {
+            return None;
+        };
+        if self.glints_logged.as_deref() == Some(line.as_str()) {
+            return None;
+        }
+        self.glints_logged = Some(line.clone());
+        Some(line)
     }
 
     /// One check: read status.json and send what is due. Returns what to log, only when it is new.
@@ -139,11 +187,15 @@ impl LiveControl {
         Some(line)
     }
 
-    /// Run it on a thread of its own, every CHECK_INTERVAL, with camera_lids as `wanted` holds it.
-    pub fn spawn(mut self, wanted: Arc<AtomicBool>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    /// Run it on a thread of its own, every CHECK_INTERVAL, with camera_lids as `wanted` holds it and the glints as
+    /// `glints` does.
+    pub fn spawn(mut self, wanted: Arc<AtomicBool>, glints: Arc<AtomicBool>) -> std::io::Result<std::thread::JoinHandle<()>> {
         std::thread::Builder::new().name("eyecam-live".into()).spawn(move || {
             loop {
                 if let Some(line) = self.step(wanted.load(Ordering::Relaxed), Instant::now()) {
+                    eprintln!("{line}");
+                }
+                if let Some(line) = self.step_glints(glints.load(Ordering::Relaxed), Instant::now()) {
                     eprintln!("{line}");
                 }
                 std::thread::sleep(CHECK_INTERVAL);
@@ -187,6 +239,46 @@ mod tests {
         assert_eq!(decide(false, Some(&at("idle", true)), 1000.0, sent, now + Duration::from_secs(1)), None);
         assert_eq!(decide(false, Some(&at("idle", true)), 1000.0, sent, now + RESEND), Some(false));
         assert_eq!(decide(true, Some(&at("idle", false)), 1000.0, sent, now), Some(true));
+    }
+
+    #[test]
+    fn glints_on_is_asked_for_while_wanted_in_any_state_and_renewed() {
+        let now = Instant::now();
+        let fresh = status("recording", true, 0.1);
+        assert!(glints_due(true, Some(&fresh), 1000.0, None, now));
+        assert!(!glints_due(false, Some(&fresh), 1000.0, None, now));
+        assert!(!glints_due(true, Some(&status("idle", true, 6.0)), 1000.0, None, now), "not running");
+        assert!(!glints_due(true, None, 1000.0, None, now));
+        assert!(!glints_due(true, Some(&fresh), 1000.0, Some(now), now + Duration::from_secs(4)));
+        assert!(glints_due(true, Some(&fresh), 1000.0, Some(now), now + GLINTS_RENEW));
+        // (renewed well before it runs out)
+        assert!(GLINTS_RENEW.as_secs() * 2 < u64::from(GLINTS_LEASE_S));
+    }
+
+    #[test]
+    fn a_stand_in_eyecam_rec_is_asked_for_the_glints_and_told_once_when_no_longer() {
+        let dir = TempDir::new("live-ctl-glints");
+        let received = fake_eyecam(&dir.0, "ok");
+        let mut control = LiveControl::new(dir.0.clone());
+        let start = Instant::now();
+        write_status(&dir.0, "idle", true);
+        assert_eq!(control.step_glints(false, start), None);
+        let line = control.step_glints(true, start).unwrap();
+        assert!(line.starts_with("Asked eyecam-rec for the glints"), "{line}");
+        assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), format!("glints on {GLINTS_LEASE_S}"));
+        // Renewed quietly
+        assert_eq!(control.step_glints(true, start + Duration::from_secs(1)), None);
+        assert!(received.try_recv().is_err());
+        assert_eq!(control.step_glints(true, start + GLINTS_RENEW), None);
+        assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), format!("glints on {GLINTS_LEASE_S}"));
+        // No longer wanted: said once, nothing sent
+        let line = control.step_glints(false, start + GLINTS_RENEW * 2).unwrap();
+        assert!(line.starts_with("No longer asking"), "{line}");
+        assert_eq!(control.step_glints(false, start + GLINTS_RENEW * 3), None);
+        assert!(received.try_recv().is_err());
+        // Wanted again: asked at once, and said again
+        assert!(control.step_glints(true, start + GLINTS_RENEW * 3).is_some());
+        assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), format!("glints on {GLINTS_LEASE_S}"));
     }
 
     /// A stand-in eyecam-rec: answers each command on `dir`/ctl.sock with `reply`, and returns what it got.

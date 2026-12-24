@@ -11,6 +11,8 @@ mod eyeball;
 mod eyeball_map;
 mod feo;
 mod gaze_guard;
+mod glint_pair;
+mod guest;
 mod livelink;
 mod osc;
 mod pupil;
@@ -25,7 +27,7 @@ use config::{ActiveType, Config, LidFit, OutputKind, Reload, Settings, Widen};
 use eyecam_live::{Live, LiveReader};
 use memmap2::{MmapMut, MmapOptions};
 use osc::Value as OscType;
-use status::{CalibrationStatus, CameraStatus, RawValues, SentValues, Status, StatusFile};
+use status::{CalibrationStatus, CameraStatus, RawValues, SentValues, SourceRawValues, Status, StatusFile};
 use std::collections::{HashSet, VecDeque};
 use std::error::Error;
 use std::fs::{self, OpenOptions};
@@ -919,6 +921,10 @@ struct Args {
     /// With --replay, also write every processed sample to this CSV file
     #[arg(long, value_name = "FILE", requires = "replay")]
     replay_out: Option<PathBuf>,
+    /// With --replay of frames with their glints, start the slip correction from this pupil map file's calibration
+    /// (eyeball_map_pupil), for a recording with no eye fit in it
+    #[arg(long, value_name = "FILE", requires = "replay")]
+    replay_slip_from: Option<PathBuf>,
 }
 
 /// One Euro filter: smooths hard while the signal is still and loosens up as it moves fast.
@@ -1139,6 +1145,8 @@ struct Smoother {
     // The last combined gaze before smoothing that was not held (Sample::measure_gaze), the same with smoothing on or
     // off.
     measure_held: Option<[f32; 2]>,
+    // The same for all six (Sample::source_gaze), before the cross-eye share is added.
+    source_held: Option<[f32; 6]>,
     // The up/down gaze the eyelid fit last used, kept while the gaze is held.
     lid_vertical: Option<f32>,
     // How long each eye has been read alone below --gaze-hold-below (see ONE_EYE_HOLD_MAX_S).
@@ -1204,6 +1212,7 @@ impl Smoother {
             last_time: None,
             last_gaze: [None; 3],
             measure_held: None,
+            source_held: None,
             lid_vertical: None,
             one_eye_low: OneEyeLow::default(),
             seen_open: [false; 2],
@@ -1345,6 +1354,7 @@ impl Smoother {
         self.last_time = None;
         self.last_gaze = [None; 3];
         self.measure_held = None;
+        self.source_held = None;
         self.guard_measure_held = None;
         self.lid_vertical = None;
         self.one_eye_low = OneEyeLow::default();
@@ -3973,6 +3983,13 @@ struct Sample {
     measure_gaze: [f32; 2],
     // ...held there (the eyes shut, or both unreliable).
     measure_held: bool,
+    // The gaze source in use's own gaze, all six (left x/y, right x/y, combined x/y; -1..1), as every step that reads
+    // the eyes has it (the eye fit, the far-down hold, the gaze guard, the camera source, one unreliable eye standing
+    // in, the hold while the eyes are shut, each eye's own share and intentional cross-eye with independent eyes) but
+    // before any smoothing (despike and the filters) and the user's gaze scale: the gaze sent with smoothing off,
+    // before the scale (its combined pair is measure_gaze). For the panel (status.json source_raw); nothing sent goes
+    // by it.
+    source_gaze: [f32; 6],
     // What the gaze guard did (gaze_guard on, gaze_source "valve", a pupil map for both eyes); None otherwise.
     guard: Option<GuardSample>,
 }
@@ -4085,15 +4102,7 @@ fn measure_sample(
         witness: guard.witness.map(to_scale),
     });
     let combined = |run: &Sample| run.guard.map_or(run.measure_gaze, |guard| guard.valve_measure);
-    // (InUse's order, from 1; 0 without a map)
-    let state = pupil.map_or(0, |run| match run.gaze_in_use {
-        Some(pupil::InUse::Pupil) => 1,
-        Some(pupil::InUse::Left) => 2,
-        Some(pupil::InUse::Right) => 3,
-        Some(pupil::InUse::Hold) => 4,
-        Some(pupil::InUse::Valve) => 5,
-        None => 0,
-    });
+    let state = pupil.map_or(0, |run| in_use_code(run.gaze_in_use));
     let measure = dots::MeasureSample {
         time: data.sample_time,
         mapped: pupil.is_some(),
@@ -4107,6 +4116,31 @@ fn measure_sample(
         openness: data.openness,
     };
     (measure, guard)
+}
+
+/// Where a run's gaze came from, for the check's datagrams: InUse's order, from 1; 0 without a map.
+fn in_use_code(in_use: Option<pupil::InUse>) -> u8 {
+    match in_use {
+        Some(pupil::InUse::Pupil) => 1,
+        Some(pupil::InUse::Left) => 2,
+        Some(pupil::InUse::Right) => 3,
+        Some(pupil::InUse::Hold) => 4,
+        Some(pupil::InUse::Valve) => 5,
+        None => 0,
+    }
+}
+
+/// An eye-camera source's gaze in a run's sample, for the check (dots::SourceGaze).
+fn source_gaze(run: &Sample) -> dots::SourceGaze {
+    dots::SourceGaze { gaze: run.measure_gaze, blending: run.gaze_blending, state: in_use_code(run.gaze_in_use) }
+}
+
+/// One eye-camera source worked out again for the panel's gaze error check (Bridge::measure_runs): the filter's
+/// (gaze_source "eyeball") or the pupil's ("pupil"), with settings and a smoother of its own.
+struct MeasureRun {
+    input: config::EyeballInput,
+    settings: Settings,
+    smoother: Box<Smoother>,
 }
 
 /// Per-eye multipliers as lid_inputs applies them. An unfitted eye: the fixed one, else the learned one, else 1.
@@ -4177,7 +4211,7 @@ fn process(
     let mut gaze_blending = false;
     let mut eyeball_eyes = [None; 2];
     let guard;
-    let (gaze, unscaled_gaze, lids, gaze_held, openness_scaled, camera, lid_from, close_held, brows, measure_gaze, measure_held) = {
+    let (gaze, unscaled_gaze, lids, gaze_held, openness_scaled, camera, lid_from, close_held, brows, measure_gaze, measure_held, source_gaze) = {
         // Smoothing off (--raw) leaves out only the smoothing: the One-Euro filters and the gaze deadzone (the gaze is
         // still held while the eyes are shut), despike, the camera's squint and pupil smoothing and the brows' time
         // steps. Everything that reads the eyes (the camera taking over an eye the eye server keeps reading closed, the
@@ -4217,11 +4251,16 @@ fn process(
         let valve = [corrected[4] * 45.0, corrected[5] * 45.0];
         let to_scale = |degrees: [f32; 2]| degrees.map(|degrees| (degrees / 45.0).clamp(-1.0, 1.0));
         // gaze_source "eyeball": each eye's direction from its filter (eyeball.rs), mapped by its own map and combined as
-        // the pupils are (pupil.rs step_eyes); without the cameras' calibration or a map, as "valve". Any other source:
-        // the filters don't run (and start over the next time)
-        let mut eyeball_own = [None; 2];
-        if settings.gaze_source == config::GazeSource::Eyeball {
+        // the pupils are (pupil.rs step_eyes); without the cameras' calibration or a map, as "valve". With any other
+        // source the filters run too while they have the cameras' calibration (for the whole eye fit's camera maps and
+        // the gaze error check's camera sources), but nothing sent goes by them; without it they don't run (and start
+        // over the next time)
+        let (mut eyeball_own, mut stand_in) = ([None; 2], [None; 2]);
+        if settings.gaze_source == config::GazeSource::Eyeball || smoother.eyeball.has_calibration() {
             eyeball_own = smoother.eyeball.step(data.sample_time, live);
+            // (with eyeball_input "pupil": the eye server's own pupil for an eye whose pupil eyecam-rec doesn't see;
+            // the captures count eyecam-rec's only)
+            stand_in = smoother.eyeball.stand_in(data.sample_time, &data.extra, live);
             // (the captures count an eye only once its filter has settled)
             eyeball_eyes = smoother.eyeball.settled_only(eyeball_own);
         } else {
@@ -4236,7 +4275,14 @@ fn process(
                 let moving = smoother.eyeball.moving(data.sample_time);
                 let trusted = smoother.eyeball.trusted(data.sample_time);
                 let frozen = smoother.eyeball.frozen();
-                let step = smoother.pupil.step_eyes(data.sample_time, &maps, eyeball_own, open, valve, moving, trusted, frozen);
+                let step = match smoother.eyeball.input() {
+                    config::EyeballInput::Filter => {
+                        smoother.pupil.step_eyes(data.sample_time, &maps, eyeball_own, open, valve, moving, trusted, frozen)
+                    }
+                    config::EyeballInput::Pupil => {
+                        smoother.pupil.step_pupils(data.sample_time, &maps, eyeball_own, stand_in, open, valve, valve_ok, moving)
+                    }
+                };
                 gaze_in_use = Some(step.in_use);
                 gaze_blending = step.blending;
                 let used = matches!(step.in_use, pupil::InUse::Pupil | pupil::InUse::Left | pupil::InUse::Right);
@@ -4279,6 +4325,19 @@ fn process(
             _ => {
                 smoother.measure_held = Some([chosen[4], chosen[5]]);
                 [chosen[4], chosen[5]]
+            }
+        };
+        // ...and all six for the panel, each eye's own share in it as below (the cross-eye share comes after the hold)
+        let own = if settings.independent_eyes {
+            own_eye_gaze(chosen, corrected, usable_gaze, settings.own_eye_gaze)
+        } else {
+            chosen
+        };
+        let mut source_gaze = match smoother.source_held {
+            Some(last) if measure_held => last,
+            _ => {
+                smoother.source_held = Some(own);
+                own
             }
         };
         // ...and Valve's own the same way, without the guard's offset
@@ -4400,6 +4459,8 @@ fn process(
             let extra = (vergence - VERGENCE_DEG) / 2.0 / 45.0 * (1.0 - settings.own_eye_gaze);
             gaze[0] = (gaze[0] + extra).clamp(-1.0, 1.0);
             gaze[2] = (gaze[2] - extra).clamp(-1.0, 1.0);
+            source_gaze[0] = (source_gaze[0] + extra).clamp(-1.0, 1.0);
+            source_gaze[2] = (source_gaze[2] - extra).clamp(-1.0, 1.0);
             cross_eye = smoother.cross_eye.engaged && settings.own_eye_gaze < 1.0;
         }
         // The user's own scale last, on the combined direction (see scale_gaze)
@@ -4426,7 +4487,7 @@ fn process(
         }
         let openness_scaled = lid_inputs_with(data.openness, vertical, scales, settings, fits);
         let brows = brows_for(settings, smoother, data.sample_time, dt, smooth, before_cap, lids, mapped);
-        (gaze, unscaled_gaze, lids, hold[2], openness_scaled, camera, lid_from, close_held, brows, measure_gaze, measure_held)
+        (gaze, unscaled_gaze, lids, hold[2], openness_scaled, camera, lid_from, close_held, brows, measure_gaze, measure_held, source_gaze)
     };
     Sample {
         openness: data.openness,
@@ -4449,7 +4510,21 @@ fn process(
         eyeball_eyes,
         measure_gaze,
         measure_held,
+        source_gaze,
         guard,
+    }
+}
+
+/// The gaze source whose gaze is sent, as status.json's source_raw names it: the camera source chosen while its own
+/// gaze runs (`camera_runs`: Sample::gaze_in_use is set, Valve's possibly standing in for a moment), "valve" otherwise
+/// (Valve chosen, or a camera source without its maps or calibration, which sends Valve's).
+fn source_name(settings: &Settings, camera_runs: bool) -> &'static str {
+    match settings.gaze_source {
+        _ if !camera_runs => "valve",
+        config::GazeSource::Valve => "valve",
+        config::GazeSource::Eyeball if settings.pupil_source => "pupil",
+        config::GazeSource::Eyeball => "eyeball",
+        config::GazeSource::Pupil => "pupil",
     }
 }
 
@@ -5159,19 +5234,35 @@ impl Pace {
     }
 }
 
-/// gaze_source "eyeball"'s files: the factory eye-camera calibration (read once, the first time the source is chosen)
-/// and the store of its maps (eyeball_map.rs), handed to the smoother's eyeball filters; and the journal's line about
-/// how the filters do.
+/// gaze_source "eyeball"'s (and "pupil"'s) files: the factory eye-camera calibration (read once, the first time the
+/// source is chosen) and the stores of its maps (eyeball_map.rs: the filter's and the pupil's, each fitted by every
+/// whole eye fit), handed to the smoother's eyeball filters; the pupil map's glint-pair slip correction
+/// (glint_pair.rs); and the journal's line about how the filters do.
 #[derive(Clone, Debug)]
 struct EyeballSetup {
     calibration_path: PathBuf,
     map_path: Option<PathBuf>,
     // A replay: the maps' file is only read
     read_only: bool,
-    // Taken up (None until the source is first chosen)
+    // Taken up (None until the source is first chosen): the filter's maps and the pupil's (eyeball_input)
     store: Option<eyeball_map::MapStore>,
-    // What the last whole fit did to the maps, and when (Unix seconds): status.json "eyeball_map"
+    pupil_store: Option<eyeball_map::MapStore>,
+    // What the last whole fit did to the filter's maps and to the pupil's, and when (Unix seconds): status.json
+    // "eyeball_map" (the input's in use)
     map_outcome: Option<(f64, eyeball_map::FitOutcome)>,
+    pupil_outcome: Option<(f64, eyeball_map::FitOutcome)>,
+    // The pupil map's slip correction from the glint pair (kept in the pupil map's file)
+    glint: glint_pair::GlintPair,
+    // The sample time (s) of the set's last counted sample (or its first sample), to end it by
+    set_sample: Option<f64>,
+    // ...and when that was by the clock, to end it while no samples come (end_idle_set_by_clock)
+    set_seen: Option<Instant>,
+    // Whether eyecam-rec is to look for the glints (eyecam_ctl.rs, on its thread), and whether the panel's gaze error
+    // check runs (the calibration and maps are then taken up whatever gaze_source says, for its other runs)
+    glints: Arc<AtomicBool>,
+    measuring: bool,
+    // The input the maps were last handed over for
+    input: Option<config::EyeballInput>,
     // When the calibration was last tried (while it can't be read, again every CALIBRATION_RETRY), and whether the
     // failure was said
     calibration_tried: Option<Instant>,
@@ -5193,7 +5284,15 @@ impl EyeballSetup {
             map_path,
             read_only: false,
             store: None,
+            pupil_store: None,
             map_outcome: None,
+            pupil_outcome: None,
+            glint: glint_pair::GlintPair::default(),
+            set_sample: None,
+            set_seen: None,
+            glints: Arc::new(AtomicBool::new(false)),
+            measuring: false,
+            input: None,
             calibration_tried: None,
             calibration_failure_said: false,
             last_log: None,
@@ -5207,13 +5306,11 @@ impl EyeballSetup {
         self
     }
 
-    /// With gaze_source "eyeball": the calibration read and handed to `smoother` (the first time, and while it can't be
-    /// read again every CALIBRATION_RETRY: /persist may come up late), and the maps the first time. The lines to log
-    /// (none otherwise; a failure is said once, and the success when it comes).
+    /// Whatever gaze_source says (every whole eye fit makes the camera maps while the eye cameras run, and the gaze
+    /// error check scores them): the calibration read and handed to `smoother` (the first time, and while it can't be
+    /// read again every CALIBRATION_RETRY: /persist may come up late), and the maps the first time. The lines to log (a
+    /// failure is said once, and the success when it comes).
     fn prepare(&mut self, settings: &Settings, smoother: &mut Smoother) -> Vec<String> {
-        if settings.gaze_source != config::GazeSource::Eyeball {
-            return Vec::new();
-        }
         let mut lines = Vec::new();
         let due = self.calibration_tried.is_none_or(|at| at.elapsed() >= Self::CALIBRATION_RETRY);
         if !smoother.eyeball.has_calibration() && due {
@@ -5226,9 +5323,13 @@ impl EyeballSetup {
                 }
                 Err(error) if !self.calibration_failure_said => {
                     self.calibration_failure_said = true;
+                    let what = if settings.gaze_source == config::GazeSource::Eyeball {
+                        format!("gaze_source \"{}\" acts as \"valve\"", if settings.pupil_source { "pupil" } else { "eyeball" })
+                    } else {
+                        "the eye fits make no eye-camera maps".to_owned()
+                    };
                     lines.push(format!(
-                        "Eyeball source: no eye-camera calibration ({error}); gaze_source \"eyeball\" acts as \"valve\" \
-                         (tried again every {} s)",
+                        "Eyeball source: no eye-camera calibration ({error}); {what} (tried again every {} s)",
                         Self::CALIBRATION_RETRY.as_secs()
                     ));
                 }
@@ -5236,43 +5337,200 @@ impl EyeballSetup {
             }
         }
         if self.store.is_none() {
-            let (store, line) = eyeball_map::MapStore::load(self.map_path.clone());
-            let store = if self.read_only { store.read_only() } else { store };
-            lines.push(line);
-            smoother.eyeball.maps = store.maps;
+            let read_only = self.read_only;
+            let mut load = |input| {
+                let (store, line) = eyeball_map::MapStore::load_input(self.map_path.clone(), input);
+                lines.push(line);
+                if read_only { store.read_only() } else { store }
+            };
+            let store = load(config::EyeballInput::Filter);
+            let pupil = load(config::EyeballInput::Pupil);
+            self.glint = glint_pair::GlintPair::from_file(pupil.extra());
+            if self.glint.calibration().iter().any(Option::is_some) {
+                let correction = self.glint.correction();
+                // ("calibrated" with K from the fit as before; how else, when it came from its cells or is the usual one)
+                let word = |cal: Option<glint_pair::EyeCal>| match cal.map(|cal| cal.from) {
+                    None => "none",
+                    Some(glint_pair::KFrom::Fit) => "calibrated",
+                    Some(glint_pair::KFrom::Cells) => "calibrated, K from the fit's pupil cells",
+                    Some(glint_pair::KFrom::Usual) => "calibrated, the usual K",
+                };
+                // (the pupil cells with an offset: 0 for a calibration from before them)
+                let cells = self.glint.calibration().map(|cal| cal.map_or(0, |cal| cal.offsets.len()));
+                lines.push(format!(
+                    "Pupil slip: the glint pair's calibration read with the pupil map (L {}, R {}; correction L {:+.1} \
+                     {:+.1}, R {:+.1} {:+.1} px; offsets at L {} / R {} pupil cells)",
+                    word(self.glint.calibration()[0]),
+                    word(self.glint.calibration()[1]),
+                    correction[0][0],
+                    correction[0][1],
+                    correction[1][0],
+                    correction[1][1],
+                    cells[0],
+                    cells[1]
+                ));
+            }
+            let short = self.glint.short();
+            if short.contains(&true) {
+                let eyes = match short {
+                    [true, true] => "both eyes",
+                    [true, false] => "the left eye",
+                    _ => "the right eye",
+                };
+                lines.push(format!(
+                    "Pupil slip: too few glint pairs seen at the last whole fit for {eyes}: no slip correction until a \
+                     whole fit calibrates it"
+                ));
+            }
             self.store = Some(store);
+            self.pupil_store = Some(pupil);
         }
-        // What each eye's map takes (eyeball_input): the filter's angles or the pupil's place; a map fitted on the other
-        // is put aside
-        smoother.eyeball.set_input(settings.eyeball_input);
-        if let Some(store) = &mut self.store {
-            lines.extend(store.set_input(settings.eyeball_input));
-            smoother.eyeball.maps = store.maps;
+        // What each eye's map takes (eyeball_input; "pupil" with gaze_source "pupil"): the filter's angles or the
+        // pupil's place, each with its own maps
+        let input = settings.eyeball_input;
+        smoother.eyeball.set_input(input);
+        if self.input.replace(input).is_some_and(|before| before != input) {
+            let kind = if input == config::EyeballInput::Filter { "" } else { " (pupil)" };
+            let state = if self.maps_for(input).is_some() { "its own map used" } else { "no map for it yet" };
+            lines.push(format!("eyeball_input \"{}\": Eyeball map{kind}: {state}", input.name()));
         }
+        smoother.eyeball.maps = self.maps_for(input);
+        smoother.eyeball.shift = [0, 1].map(|eye| self.glint.shift(eye));
         lines
     }
 
-    /// A gaze capture finished (with gaze_source "eyeball"): its eyeball medians, and each eye's filter's epoch over
-    /// the samples they are of (capture.rs Capture::eyeball_epochs; None: it started over or re-took its angles among
-    /// them), to the store; its maps to `smoother`.
+    /// The maps fitted on `input`, if any.
+    fn maps_for(&self, input: config::EyeballInput) -> Option<[pupil::EyeMap; 2]> {
+        let store = if input == config::EyeballInput::Filter { &self.store } else { &self.pupil_store };
+        store.as_ref().and_then(|store| store.maps)
+    }
+
+    /// What the last whole fit did to the maps of the input in use (status.json "eyeball_map").
+    fn outcome_for(&self, input: config::EyeballInput) -> Option<(f64, eyeball_map::FitOutcome)> {
+        if input == config::EyeballInput::Filter { self.map_outcome } else { self.pupil_outcome }
+    }
+
+    /// A gaze capture starts (with gaze_source "eyeball" or "pupil", and not while a guest test holds the maps): a
+    /// centre capture (a re-center, or a whole fit's first dot) re-zeroes the pupil map's slip correction and starts a
+    /// set for the glint pair's calibration (glint_pair.rs GlintPair::start_set). The line to log.
+    fn capture_started(&mut self, target: &str) -> Option<String> {
+        (target == eyeball_map::DOTS[0].0).then(|| self.glint.start_set())
+    }
+
+    /// Each sample: whether the capture running counted it (the glint pair collects its frames then), and eyecam-rec's
+    /// values with their glints. The lines to log (an estimate taken up after a centre capture, a step of the slip
+    /// correction, and the file saved with them; and once per glint_pair::SUMMARY_S how the estimates went). While a
+    /// guest test holds the owner's maps (`guest_held`, guest.rs) the glint pair takes no frame: the guest's eyes would step the owner's correction and write it to the owner's
+    /// pupil map (when the owner wears it again, the gap of more than its window starts the estimates over).
+    /// A set of captures also ends GlintPair's SET_IDLE_S after its last counted sample by the samples' own time
+    /// (`now`, s): with the headset taken off after a re-center, no eye-camera frames come to end it by theirs, and
+    /// glints_wanted would ask eyecam-rec for the glints on and on.
+    fn glint_sample(&mut self, live: Option<&Live>, counted: bool, guest_held: bool, now: f64) -> Vec<String> {
+        let counted = counted && !guest_held;
+        self.glint.collecting(counted);
+        let mut lines = Vec::new();
+        if !self.glint.in_set() || !now.is_finite() {
+            self.set_sample = None;
+            self.set_seen = None;
+        } else if counted || self.set_sample.is_none() {
+            self.set_sample = Some(now);
+            self.set_seen = Some(Instant::now());
+        } else if self.set_sample.is_some_and(|last| now - last > glint_pair::SET_IDLE_S) && self.glint.end_idle_set() {
+            self.set_sample = None;
+            self.set_seen = None;
+            lines.push(format!(
+                "Pupil slip: no capture for {} s, the re-center's set ended",
+                glint_pair::SET_IDLE_S
+            ));
+        }
+        if guest_held {
+            return lines;
+        }
+        let step = self.glint.feed(live);
+        // (how the estimates went: for the journal only, nothing changed to save)
+        let summaries = self.glint.take_summaries();
+        lines.extend(self.glint.take_lines());
+        lines.extend(step.as_ref().map(glint_pair::GlintPair::step_line));
+        if lines.is_empty() {
+            return summaries;
+        }
+        if let Some(store) = &mut self.pupil_store {
+            lines.extend(store.set_extra(self.glint.file_text()));
+        }
+        lines.extend(summaries);
+        lines
+    }
+
+    /// Looked at once a second, also while no eye samples come: should taking the headset off (or the eye tracker
+    /// stopping) stop the eye tracker's samples as well as the eye-camera frames, neither would end a re-center's set
+    /// by its own time (glint_sample), and glints_wanted would keep asking eyecam-rec for the glints. A set with no counted sample for SET_IDLE_S by the
+    /// clock (`now`) ends here. The line to log, if it ended.
+    fn end_idle_set_by_clock(&mut self, now: Instant) -> Option<String> {
+        if !self.glint.in_set() {
+            self.set_seen = None;
+            return None;
+        }
+        let seen = *self.set_seen.get_or_insert(now);
+        if now.saturating_duration_since(seen).as_secs_f64() <= glint_pair::SET_IDLE_S || !self.glint.end_idle_set() {
+            return None;
+        }
+        self.set_sample = None;
+        self.set_seen = None;
+        Some(format!(
+            "Pupil slip: no capture for {} s and no eye samples, the re-center's set ended",
+            glint_pair::SET_IDLE_S
+        ))
+    }
+
+    /// Whether eyecam-rec is to look for the glints now: with gaze_source "pupil"; with the cameras' calibration
+    /// (`camera`), whatever the source, while a capture runs or a set of them goes on (a whole fit makes the pupil map
+    /// and the glint pair's calibration too); while the panel's gaze error check runs.
+    fn glints_wanted(&self, settings: &Settings, capturing: bool, camera: bool) -> bool {
+        settings.pupil_source || (camera && (capturing || self.glint.in_set())) || self.measuring
+    }
+
+    /// A gaze capture finished (with gaze_source "eyeball" or "pupil"): its eyeball filter medians, and each eye's
+    /// filter's epoch over the samples they are of (capture.rs Capture::eyeball_epochs; None: it started over or
+    /// re-took its angles among them), to the filter's store; its pupil medians to the pupil's (and the glint pair:
+    /// a centre taken or not, the end of a whole fit); the maps in use to `smoother`.
     fn capture_done(
         &mut self,
         target: &str,
         medians: [Option<([f32; 2], u32)>; 2],
         epochs: [Option<u32>; 2],
+        pupil_medians: [Option<([f32; 2], u32)>; 2],
         smoother: &mut Smoother,
     ) -> Vec<String> {
-        let Some(store) = &mut self.store else {
+        let (Some(store), Some(pupil)) = (&mut self.store, &mut self.pupil_store) else {
             return Vec::new();
         };
+        let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64());
         // Where each eye's centre stood (and whether it counted), then what the capture did to the map
         let mut lines = vec![smoother.eyeball.centre_line()];
+        // (an eye the filter's map can't count for want of its pupil is said to be so, not unsettled)
+        store.pupils_seen(pupil_medians.map(|m| m.map_or(0, |(_, n)| n)));
         lines.extend(store.capture_done_in(target, medians, epochs));
-        smoother.eyeball.maps = store.maps;
         if let Some(outcome) = store.outcome.take() {
-            let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64());
             self.map_outcome = Some((now, outcome));
         }
+        // The pupil's map from the same capture (its places never start over: one epoch)
+        let before = pupil.maps;
+        let said = pupil.capture_done_in(target, pupil_medians, [Some(0); 2]);
+        lines.extend(said.into_iter().map(|line| format!("(pupil) {line}")));
+        if target == eyeball_map::DOTS[0].0 {
+            // (a re-center moves both eyes' centres or neither; one refused, too far, keeps the map's centre, and the
+            // glint pair then takes no estimate up for it: a slip after that still steps)
+            let taken = pupil.centre_taken();
+            self.glint.centre_done([taken == [true; 2]; 2]);
+        } else if target == eyeball_map::END_TARGET {
+            let fitted = [0, 1].map(|eye| pupil.maps.is_some_and(|maps| before.is_none_or(|old| old[eye] != maps[eye])));
+            lines.extend(self.glint.end_set(fitted));
+        }
+        lines.extend(pupil.set_extra(self.glint.file_text()));
+        if let Some(outcome) = pupil.outcome.take() {
+            self.pupil_outcome = Some((now, outcome));
+        }
+        smoother.eyeball.maps = self.maps_for(smoother.eyeball.input());
         lines
     }
 
@@ -5280,13 +5538,22 @@ impl EyeballSetup {
     /// the last fit's outcome goes from status.json with them (eyeball_map.rs MapStore::forget_removed). The lines to
     /// log.
     fn forget_removed(&mut self, smoother: &mut Smoother) -> Vec<String> {
-        let Some(store) = &mut self.store else {
+        let (Some(store), Some(pupil)) = (&mut self.store, &mut self.pupil_store) else {
             return Vec::new();
         };
-        let lines = store.forget_removed();
+        let mut lines = store.forget_removed();
         if !lines.is_empty() {
-            smoother.eyeball.maps = store.maps;
             self.map_outcome = None;
+        }
+        let gone = pupil.forget_removed();
+        if !gone.is_empty() {
+            // (the glint pair's calibration was kept with that map)
+            self.pupil_outcome = None;
+            self.glint = glint_pair::GlintPair::default();
+            lines.extend(gone);
+        }
+        if !lines.is_empty() {
+            smoother.eyeball.maps = self.maps_for(smoother.eyeball.input());
         }
         lines
     }
@@ -5364,6 +5631,11 @@ struct Bridge {
     compare: Option<(Settings, Box<Smoother>)>,
     // The panel's gaze error check (only while it binds its socket): both sources' gaze each sample.
     measure: dots::DotStream,
+    // ...and the eye-camera sources not in use, each worked out again for it (measure_sources); none while it doesn't
+    // run.
+    measure_runs: Vec<MeasureRun>,
+    // The panel's guest eye test (only while it binds its socket): the owner's learning held (guest.rs).
+    guest: guest::GuestHold,
     // When the last neutral Live Link packet went out.
     livelink_neutral: Option<Instant>,
     // Keeps the Live Link samples at or below LIVELINK_MAX_HZ.
@@ -5403,6 +5675,14 @@ impl Bridge {
         } = reload;
         if let Some(request) = gaze_capture {
             eprintln!("Gaze capture {} ({}) asked for", request.id, request.target);
+            // (with the cameras' calibration, whatever gaze_source says: a centre capture re-zeroes the pupil map's slip
+            // correction; not for a guest's, which go into no map)
+            if self.smoother.eyeball.has_calibration()
+                && !self.guest.held()
+                && let Some(line) = self.eyeball.capture_started(&request.target)
+            {
+                eprintln!("{line}");
+            }
             let capture = Capture::new(request);
             self.capture_result = Some(capture.result(CaptureState::Running));
             self.capture = Some(capture);
@@ -5460,8 +5740,9 @@ impl Bridge {
             self.smoother.restart_smoothing();
         }
         self.smoother.configure(&settings);
-        // The extra dot's pipeline starts over with the new settings
+        // The extra dot's pipeline starts over with the new settings (and the check's other camera sources)
         self.compare = None;
+        self.measure_runs.clear();
         if reset_calibration {
             eprintln!("Starting eyelid calibration over");
             self.calibration.reset(settings.lid_open);
@@ -5486,7 +5767,11 @@ impl Bridge {
             }
         }
         let since = *self.active_since.get_or_insert(now);
-        let settled = since.elapsed() >= CAL_SETTLE;
+        // A guest test holds the eyelid calibration (guest.rs): nothing learned from the guest's eyes, nothing saved.
+        // (A gap in the samples long enough to be the headset taken off ends the wait after the test, here at once.)
+        self.guest.sample(now, previous);
+        self.check_guest(now);
+        let settled = since.elapsed() >= CAL_SETTLE && !self.guest.held();
         self.read_camera();
         for line in self.eyeball.prepare(&self.settings, &mut self.smoother) {
             eprintln!("{line}");
@@ -5600,21 +5885,48 @@ impl Bridge {
             if let Some(guard) = &guard {
                 self.measure.send_guard(guard);
             }
+            let sources = self.measure_sources(&data, &sample);
+            self.measure.send_sources(&sources);
             self.measure.send_measure(&measure);
+        } else {
+            self.measure_runs.clear();
         }
         let pupils = self.capture_pupils.update(data.sample_time, &data.extra);
+        let mut counted = false;
         if let Some(capture) = &mut self.capture {
             let gaze = [sample.raw_gaze[4], sample.raw_gaze[5]];
             let eye_x = [sample.raw_gaze[0], sample.raw_gaze[2]];
             let usable = sample.capture_usable();
             let open = sample.camera_open();
-            let eyes = sample.eyeball_eyes;
-            capture.note_epochs(self.smoother.eyeball.epochs());
-            if capture.add_with_eyes(data.sample_time, gaze, eye_x, data.openness, open, usable, pupils, eyes) {
+            // Each eye's filter direction and its pupil's place (less the slip correction), whichever eyeball_input
+            // is in use: a whole fit makes both maps, whatever gaze_source says (none without the eye cameras)
+            let gaze_eyes = &self.smoother.eyeball;
+            let (eyes, rays) = if !gaze_eyes.has_calibration() {
+                ([None; 2], [None; 2])
+            } else if gaze_eyes.input() == config::EyeballInput::Filter {
+                (sample.eyeball_eyes, gaze_eyes.pupil_rays(data.sample_time))
+            } else {
+                (gaze_eyes.filter_settled(data.sample_time), sample.eyeball_eyes)
+            };
+            capture.note_epochs(gaze_eyes.filter_epochs());
+            let done = capture.add_with_eyes(data.sample_time, gaze, eye_x, data.openness, open, usable, pupils, eyes, rays);
+            counted = capture.counted() && !self.guest.held();
+            if done {
                 self.finish_capture();
             }
         }
+        // The glint pair (gaze_source "pupil"'s slip correction) takes this sample's eye-camera frames, collecting them
+        // for its calibration while a capture of a fit counts them; none while a guest test holds the owner's maps
+        let guest_held = self.guest.held();
+        for line in self.eyeball.glint_sample(self.camera_live.as_ref(), counted, guest_held, data.sample_time) {
+            eprintln!("{line}");
+        }
+        self.eyeball.measuring = measuring;
+        let camera = self.smoother.eyeball.has_calibration();
+        let wanted = self.eyeball.glints_wanted(&self.settings, self.capture.is_some(), camera);
+        self.eyeball.glints.store(wanted, Ordering::Relaxed);
         let eyeball = self.settings.gaze_source == config::GazeSource::Eyeball;
+        self.source_log.note_fallback(self.smoother.pupil.stood_in(), self.smoother.pupil.turned());
         for line in self.source_log.note(data.sample_time, sample.gaze_in_use) {
             if eyeball {
                 eprintln!("{}", line.replacen("Gaze source", "Gaze source (eyeball)", 1));
@@ -5650,7 +5962,66 @@ impl Bridge {
         Some(process(other, smoother, lid_scales(other, &self.calibration), data, self.camera_live.as_ref()))
     }
 
+    /// The panel's gaze error check: both eye-camera sources' gaze for this sample (dots::SourcesMeasure), so it can
+    /// score all three on the same dots. The one in use is the sample's own; another with its maps (and the cameras'
+    /// calibration) is worked out again with a smoother of its own, its eyeball filters started from the bridge's as
+    /// they are when the check is first seen (they run with every source while the cameras' calibration is there, so
+    /// they are warm with gaze_source "valve" too); never for what is sent. None for a source without its maps.
+    fn measure_sources(&mut self, data: &EyeData, sample: &Sample) -> dots::SourcesMeasure {
+        let calibrated = self.smoother.eyeball.has_calibration();
+        let in_use = (self.settings.gaze_source == config::GazeSource::Eyeball).then(|| self.smoother.eyeball.input());
+        let mut out = [None; 2];
+        for (k, input) in [config::EyeballInput::Filter, config::EyeballInput::Pupil].into_iter().enumerate() {
+            let Some(maps) = self.eyeball.maps_for(input).filter(|_| calibrated) else {
+                self.measure_runs.retain(|run| run.input != input);
+                continue;
+            };
+            if in_use == Some(input) {
+                out[k] = Some(source_gaze(sample));
+                continue;
+            }
+            let index = match self.measure_runs.iter().position(|run| run.input == input) {
+                Some(index) => index,
+                None => {
+                    let settings = Settings {
+                        gaze_source: config::GazeSource::Eyeball,
+                        eyeball_input: input,
+                        pupil_source: input == config::EyeballInput::Pupil,
+                        ..self.settings.clone()
+                    };
+                    let mut smoother = Box::new(Smoother::new(&settings));
+                    smoother.eyeball = self.smoother.eyeball.clone();
+                    smoother.pupil.hold_turn(self.guest.held());
+                    self.measure_runs.push(MeasureRun { input, settings, smoother });
+                    self.measure_runs.len() - 1
+                }
+            };
+            let run = &mut self.measure_runs[index];
+            run.smoother.eyeball.set_input(input);
+            run.smoother.eyeball.maps = Some(maps);
+            run.smoother.eyeball.shift = self.smoother.eyeball.shift;
+            let scales = lid_scales(&run.settings, &self.calibration);
+            let other = process(&run.settings, &mut run.smoother, scales, data, self.camera_live.as_ref());
+            out[k] = Some(source_gaze(&other));
+        }
+        dots::SourcesMeasure { time: data.sample_time, eyeball: out[0], pupil: out[1] }
+    }
+
     /// End the running gaze capture, if it has waited too long for samples.
+    /// Look at the guest eye test's hold (guest.rs) when due: the panel's socket, and once the panel let go, the
+    /// headset taken off (no sample for guest::OFF_RELEASE).
+    fn check_guest(&mut self, now: Instant) {
+        if let Some(line) = self.guest.update(now, self.last_data) {
+            eprintln!("{line}");
+        }
+        // (nothing of how the eye server's gaze is turned goes from the owner to the guest, or back)
+        let held = self.guest.held();
+        self.smoother.pupil.hold_turn(held);
+        for run in &mut self.measure_runs {
+            run.smoother.pupil.hold_turn(held);
+        }
+    }
+
     fn check_capture(&mut self) {
         if self.capture.as_ref().is_some_and(Capture::timed_out) {
             self.finish_capture();
@@ -5661,11 +6032,18 @@ impl Bridge {
         if let Some(capture) = self.capture.take() {
             let result = capture.result(CaptureState::Done);
             eprintln!("{}", result.log_line());
-            // gaze_source "eyeball": the eyes' filter medians for its own map (a re-center, or a whole fit's dots)
-            if self.settings.gaze_source == config::GazeSource::Eyeball {
-                let epochs = capture.eyeball_epochs(self.smoother.eyeball.epochs());
+            // With the cameras' calibration (whatever gaze_source says): the eyes' filter medians and pupil places for
+            // the camera maps (a re-center, or a whole fit's dots); not while a guest test holds the owner's maps
+            // (guest.rs)
+            let camera = self.smoother.eyeball.has_calibration();
+            if camera && self.guest.held() {
+                eprintln!("Guest test: gaze capture {} not used for the eyeball map", capture.target());
+            } else if camera {
+                let epochs = capture.eyeball_epochs(self.smoother.eyeball.filter_epochs());
                 let medians = capture.eyeball_medians();
-                for line in self.eyeball.capture_done(capture.target(), medians, epochs, &mut self.smoother) {
+                let pupil_medians = capture.pupil_ray_medians();
+                let smoother = &mut self.smoother;
+                for line in self.eyeball.capture_done(capture.target(), medians, epochs, pupil_medians, smoother) {
                     eprintln!("{line}");
                 }
             }
@@ -5742,6 +6120,18 @@ impl Bridge {
         }
         self.brow_out = false;
         Ok(())
+    }
+
+    /// With the status file's pace, also while no eye samples come (the headset taken off): a re-center's set left with
+    /// no counted sample for glint_pair::SET_IDLE_S ends by the clock, and eyecam-rec is asked for the glints only as
+    /// glints_wanted says then.
+    fn check_glints(&mut self, now: Instant) {
+        if let Some(line) = self.eyeball.end_idle_set_by_clock(now) {
+            eprintln!("{line}");
+        }
+        let camera = self.smoother.eyeball.has_calibration();
+        let wanted = self.eyeball.glints_wanted(&self.settings, self.capture.is_some(), camera);
+        self.eyeball.glints.store(wanted, Ordering::Relaxed);
     }
 
     /// Check on eyecam-rec's live file when due (logging what changed), and read its newest values.
@@ -5882,6 +6272,12 @@ impl Bridge {
                 gaze_left: pair(sample.raw_gaze, 0),
                 gaze_right: pair(sample.raw_gaze, 2),
             }),
+            source_raw: self.latest.as_ref().map(|sample| SourceRawValues {
+                source: source_name(settings, sample.gaze_in_use.is_some()),
+                gaze: pair(sample.source_gaze, 4),
+                gaze_left: pair(sample.source_gaze, 0),
+                gaze_right: pair(sample.source_gaze, 2),
+            }),
             sent: self.latest.as_ref().map(|sample| SentValues {
                 lids: status::round(sample.lids),
                 lids_vrcft: status::round(sample.lids),
@@ -5899,6 +6295,7 @@ impl Bridge {
                 fitted: settings.lid_fit().map(|fit| fit.is_some()),
                 learning: settings.lid_calibration
                     && settings.lid_fit().iter().any(Option::is_none)
+                    && !self.guest.held()
                     && self
                         .active_since
                         .is_some_and(|since| since.elapsed() >= CAL_SETTLE),
@@ -5922,8 +6319,12 @@ impl Bridge {
             gaze_capture: self.capture_result.as_ref(),
             gaze_in_use: self.latest.as_ref().and_then(|sample| sample.gaze_in_use).map(pupil::InUse::name),
             eyeball: (settings.gaze_source == config::GazeSource::Eyeball).then(|| self.smoother.eyeball.state()),
-            eyeball_map: self.eyeball.map_outcome.map(|(at, outcome)| status::EyeballMapStatus::of(at, &outcome)),
+            eyeball_map: (self.eyeball.outcome_for(settings.eyeball_input))
+                .map(|(at, outcome)| status::EyeballMapStatus::of(at, &outcome)),
+            pupil_slip: settings.pupil_source.then(|| status::PupilSlipStatus::of(&self.eyeball.glint)),
             last_error: status::ERRORS.last(),
+            guest_hold: self.guest.held(),
+            guest_hold_until_off: self.guest.until_off(),
         }
     }
 }
@@ -6011,7 +6412,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let in_config_dir = |name: &str| Some(config::config_dir()?.join(name));
     let calibration_path = args.calibration_file.clone().or_else(|| in_config_dir("calibration"));
     let config_path = args.config.clone().or_else(|| in_config_dir("config.json"));
-    let replay = args.replay.clone().map(|input| (input, args.replay_out.clone()));
+    let replay = args.replay.clone().map(|input| (input, args.replay_out.clone(), args.replay_slip_from.clone()));
     let camera_path = args.eyecam_live.clone().unwrap_or_else(eyecam_live::live_path);
     let eyeball = EyeballSetup::new(
         args.eye_camera_calibration.clone().unwrap_or_else(|| PathBuf::from(eyeball::CALIBRATION_PATH)),
@@ -6022,17 +6423,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     // What the command line still asks for that was removed, before the file's, each line once
     config.log_removed(&removed);
     let settings = config.load()?;
-    if let Some((input, output)) = replay {
+    if let Some((input, output, slip_from)) = replay {
         // Starts from the saved calibration like a real run, but never writes it back (nor the eyeball maps).
         let mut calibration = LidCalibration::load(calibration_path, settings.lid_open);
         calibration.path = None;
-        return replay::run(&input, output.as_deref(), &settings, &calibration, eyeball.read_only());
+        let (output, slip_from) = (output.as_deref(), slip_from.as_deref());
+        return replay::run(&input, output, slip_from, &settings, &calibration, eyeball.read_only());
     }
-    // camera_lids for eyecam-rec too ("live off" / "live on" on its control socket, next to its live file), on a
-    // thread of its own
+    // camera_lids for eyecam-rec too ("live off" / "live on" on its control socket, next to its live file), and the
+    // glints near each pupil while gaze_source "pupil" wants them ("glints on"), on a thread of its own
     let live_wanted = Arc::new(AtomicBool::new(settings.camera_lids));
     if let Some(dir) = camera_path.parent() {
-        eyecam_ctl::LiveControl::new(dir.to_owned()).spawn(live_wanted.clone())?;
+        eyecam_ctl::LiveControl::new(dir.to_owned()).spawn(live_wanted.clone(), eyeball.glints.clone())?;
     }
     let mut pupil_output = Output::new(pupil_target(&settings));
     pupil_output.set_lan_only(settings.lan_only);
@@ -6062,6 +6464,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             status::status_path().parent().unwrap_or(Path::new("/tmp")),
             dots::MEASURE_SOCKET_NAME,
         ),
+        measure_runs: Vec::new(),
+        guest: guest::GuestHold::new(status::status_path().parent().unwrap_or(Path::new("/tmp"))),
         livelink_neutral: None,
         livelink_throttle: Throttle::default(),
         feo_session: feo::new_session(),
@@ -6126,6 +6530,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             // Nothing to wait on; the status file and the LiveLink keepalive keep their pace.
             None => std::thread::sleep(POLL),
         }
+        bridge.check_guest(Instant::now());
         bridge.check_capture();
         bridge.keep_livelink_alive();
         bridge.keep_feo_alive();
@@ -6138,6 +6543,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             // Also while there are no eye samples to read it with
             bridge.read_camera();
+            bridge.check_glints(Instant::now());
             status_file.write(&bridge.status(eye.error.as_deref(), eye.dominant_eye));
         }
     }
@@ -6940,6 +7346,73 @@ mod tests {
     }
 
     #[test]
+    fn the_sources_own_gaze_is_the_gaze_sent_with_smoothing_off_before_the_scale() {
+        // Each eye its own way, blinks, one eye read low for a while, one eye unreliable, a sample dropping out; with
+        // and without independent eyes (each eye's own share and the cross-eye share in it), the gaze scale on
+        let readings: Vec<EyeData> = (0..500)
+            .map(|i| {
+                let x = ((i as f32) / 25.0).sin() * 0.3;
+                let y = ((i as f32) / 40.0).cos() * 0.2;
+                let openness = if (100..108).contains(&i) {
+                    [0.05; 2]
+                } else if (200..300).contains(&i) {
+                    [0.8, 0.2]
+                } else if i == 350 {
+                    [0.8, 0.79]
+                } else {
+                    [0.9; 2]
+                };
+                let mut data = reading(i, [x, y], openness);
+                data.gaze = [[x + 0.06, y + 0.01, -1.0], [x - 0.05, y - 0.01, -1.0]];
+                if (400..420).contains(&i) {
+                    data.gaze_covariance[1] = [1.0; 3];
+                }
+                data
+            })
+            .collect();
+        let bits = |gaze: [f32; 6]| gaze.map(f32::to_bits);
+        for independent_eyes in [false, true] {
+            let base = Settings {
+                independent_eyes,
+                own_eye_gaze: 0.5,
+                despike: true,
+                gaze_scale_left: 1.3,
+                gaze_scale_up: 0.8,
+                ..settings()
+            };
+            let off = run(&Settings { raw: true, ..base.clone() }, &readings);
+            let on = run(&base, &readings);
+            for (i, (off, on)) in off.iter().zip(&on).enumerate() {
+                // Smoothing off: the gaze sent before the user's scale, bit for bit
+                assert_eq!(bits(off.source_gaze), bits(off.unscaled_gaze), "{independent_eyes} {i}");
+                // The same with smoothing on, and its combined pair the gaze error check's
+                assert_eq!(bits(on.source_gaze), bits(off.source_gaze), "{independent_eyes} {i}");
+                assert_eq!([on.source_gaze[4], on.source_gaze[5]].map(f32::to_bits), on.measure_gaze.map(f32::to_bits));
+            }
+            // Each eye its own (not the combined) with independent eyes; the combined one for both otherwise
+            let eyes_apart = off[50].source_gaze[0] != off[50].source_gaze[2];
+            assert_eq!(eyes_apart, independent_eyes);
+            // The scale is not in it
+            assert!(on[50].gaze != on[50].unscaled_gaze);
+        }
+    }
+
+    #[test]
+    fn source_raw_names_the_source_whose_gaze_runs() {
+        let named = |gaze_source, pupil_source, runs| {
+            source_name(&Settings { gaze_source, pupil_source, ..settings() }, runs)
+        };
+        assert_eq!(named(config::GazeSource::Valve, false, false), "valve");
+        // A camera source without its maps or calibration sends Valve's
+        assert_eq!(named(config::GazeSource::Eyeball, false, false), "valve");
+        assert_eq!(named(config::GazeSource::Eyeball, true, false), "valve");
+        assert_eq!(named(config::GazeSource::Eyeball, false, true), "eyeball");
+        // gaze_source "pupil" in config.json: the eyeball engine on the pupil
+        assert_eq!(named(config::GazeSource::Eyeball, true, true), "pupil");
+        assert_eq!(named(config::GazeSource::Pupil, false, true), "pupil");
+    }
+
+    #[test]
     fn turning_smoothing_back_on_starts_from_the_eyes_as_they_are() {
         // Smoothing on looking left, off (a blink held shut meanwhile) looking right, on again: the first smoothed
         // sample is where the eyes look now and the eyelid relaxed open, not a glide from the left or from shut
@@ -7131,6 +7604,63 @@ mod tests {
         assert!((last.gaze[5] - 0.1).abs() < 1e-3, "{:?}", last.gaze);
         let raw = run(&Settings { raw: true, ..fitted }, &readings);
         assert!((raw[0].gaze[5] - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_dots_raw_gaze_is_valves_own_whatever_frameeyeosc_does() {
+        // What the panel's Valve raw dot (gaze_debug_dots_valve_raw) shows: the sample datagram's gaze "before
+        // smoothing" (dots.rs, at 40; the combined pair at 56) is each eye's gaze_direction and the fixation point
+        // through gaze_angles, bit for bit, with an eye fit, its per-eye x, the roll, the gaze scale, each eye's own
+        // gaze, despike and smoothing all on; the gaze sent differs
+        let fitted = Settings {
+            gaze_offset_x: 0.04,
+            gaze_offset_y: -0.1,
+            gaze_gain_x: 1.3,
+            gaze_gain_up: 1.2,
+            gaze_gain_down: 0.8,
+            gaze_roll_deg: 4.0,
+            gaze_offset_x_left: Some(0.02),
+            gaze_gain_x_right: Some(1.1),
+            gaze_scale_left: 0.7,
+            gaze_scale_up: 1.4,
+            independent_eyes: true,
+            despike: true,
+            ..settings()
+        };
+        let readings: Vec<EyeData> = (0..300)
+            .map(|i| {
+                let t = i as f32 / 90.0;
+                let (x, y) = (0.3 * (t * 2.0).sin(), 0.2 * (t * 3.0).cos());
+                EyeData {
+                    gaze: [[x - 0.03, y + 0.01, -1.0], [x + 0.05, y - 0.02, -1.0]],
+                    fixation_point: [x * 0.6, y * 0.6 + 0.01, -0.6],
+                    ..reading(i, [x, y], [0.8; 2])
+                }
+            })
+            .collect();
+        let sent = run(&fitted, &readings);
+        let mut differ = 0;
+        for (data, sample) in readings.iter().zip(&sent) {
+            let [left, right] = data.gaze.map(gaze_angles);
+            let [x, y] = gaze_angles(data.fixation_point);
+            let valve = [left[0], left[1], right[0], right[1], x, y];
+            let dots = dots::decode(&dots::encode(&dot_sample(&fitted, data, sample, None))).unwrap();
+            assert_eq!(dots.raw_gaze.map(f32::to_bits), valve.map(f32::to_bits), "{:?}", dots.raw_gaze);
+            differ += usize::from((dots.gaze[4] - x).abs() > 0.01);
+        }
+        assert!(differ > 250, "{differ}");
+    }
+
+    #[test]
+    fn no_direction_from_the_eye_server_is_the_end_of_the_scale() {
+        // The panel's Valve raw dot hides a sample at the end of the scale (gaze_dots::valveRawDotPose): a fixation
+        // point of zero (as during a blink) or one not ahead comes out of gaze_angles there, so the dot isn't thrown
+        // into the corner; a direction ahead never reaches it below 45°
+        assert_eq!(gaze_angles([0.0, 0.0, 0.0]), [1.0, 1.0]);
+        assert_eq!(gaze_angles([0.2, 0.0, 0.0]), [1.0, 1.0]);
+        assert!(gaze_angles([0.0, -0.1, 0.5]).iter().any(|value| value.abs() == 1.0));
+        let ahead = gaze_angles([0.9, -0.9, -1.0]);
+        assert!(ahead.iter().all(|value| value.abs() < 1.0), "{ahead:?}");
     }
 
     fn fitted() -> Settings {
@@ -8099,6 +8629,58 @@ mod tests {
     }
 
     #[test]
+    fn without_the_pupil_source_the_glints_and_the_slip_shift_change_nothing_sent() {
+        // The same samples, eye-camera frames and maps through "valve" and "eyeball": once as before (no glint points,
+        // no shift), once with eyecam-rec's glint points in every frame and a slip shift on the pupil's place (as with
+        // a glint-pair correction learnt): every FrameEyeOSC packet and OSC message the same, byte for byte
+        let c = eyeball::tests::camera();
+        let map = pupil::EyeMap { input_center: [0.0; 2], yaw: [0.0, 1.0, 0.0], pitch: [0.0, 0.0, 1.0], center: [0.0; 2], quad: [[0.0; 3]; 2], bounds: None };
+        let run_with = |source: config::GazeSource, glints: bool, calibrated: bool| {
+            let settings = Settings { gaze_source: source, ..settings() };
+            let mut smoother = Smoother::new(&settings);
+            if calibrated {
+                smoother.eyeball.set_calibration(Some(eyeball::Calibration { eyes: [c.clone(), c.clone()] }));
+            }
+            smoother.eyeball.maps = Some([map, map]);
+            if glints {
+                smoother.eyeball.shift = [[5.0, -2.0], [-3.0, 7.0]];
+            }
+            let mut live = tests::camera(0.75, 0.0);
+            let mut out = Vec::new();
+            for k in 0..400usize {
+                let yaw = 8.0 * ((k / 60) % 3) as f64 - 8.0;
+                let (slip, shape) = eyeball::tests::live_frame(&c, 1_000_000_000 + k as u64 * 11_111_111, yaw);
+                live.slip = [Some(slip); 2];
+                live.shape = [Some(shape); 2];
+                live.frame_ns = [slip.time_ns; 2];
+                if glints {
+                    let mut points = eyecam_live::CamPoints { time_ns: slip.time_ns, r_used: 30.0, pupil_vis: 1.0, count: 2, ..Default::default() };
+                    points.points[0] = [200.0, 190.0, 12.0];
+                    points.points[1] = [200.0, 204.0, 11.0];
+                    live.points = [Some(points); 2];
+                }
+                let data = reading(k, [(yaw / 45.0) as f32, 0.0], [0.8; 2]);
+                let sample = process(&settings, &mut smoother, [1.0; 2], &data, Some(&live));
+                out.push((feo_packet(&sample, 1, k as u32, 0), format!("{:?}", osc_messages(&settings, &sample))));
+            }
+            (out, smoother.eyeball.frames)
+        };
+        let run = |source, glints| run_with(source, glints, true).0;
+        for source in [config::GazeSource::Valve, config::GazeSource::Eyeball] {
+            let before = run(source, false);
+            assert_eq!(before, run(source, true), "{source:?}");
+        }
+        // "valve" with the cameras' calibration runs the eyeball filters (for the eye fit's camera maps and the check),
+        // and sends exactly what it sends without them, where they don't run
+        let (with, frames) = run_with(config::GazeSource::Valve, true, true);
+        let (without, none) = run_with(config::GazeSource::Valve, true, false);
+        assert!(frames == [400, 400] && none == [0, 0], "{frames:?} {none:?}");
+        assert_eq!(with, without);
+        // (and the eyeball source did use its map here: not the same as Valve's)
+        assert_ne!(run(config::GazeSource::Eyeball, false), run(config::GazeSource::Valve, false));
+    }
+
+    #[test]
     fn the_eyeball_source_tries_its_calibration_again_while_it_cannot_be_read() {
         let dir = std::env::temp_dir().join(format!("frameeyeosc-eyeball-setup-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -8107,12 +8689,14 @@ mod tests {
         let eyeball = Settings { gaze_source: config::GazeSource::Eyeball, ..settings() };
         let mut setup = EyeballSetup::new(path.clone(), Some(dir.join("eyeball_map"))).read_only();
         let mut smoother = Smoother::new(&eyeball);
-        // Not chosen: nothing read, nothing said
-        assert!(setup.prepare(&settings(), &mut smoother).is_empty());
-        // Chosen, the file not there (yet): said once, with the maps' line; not tried again within the minute
-        let lines = setup.prepare(&eyeball, &mut smoother);
+        // Tried whatever the source (the eye fits make the camera maps with "valve" too): the file not there (yet):
+        // said once, with the maps' lines; not tried again within the minute, nor said again when the source changes
+        let lines = setup.prepare(&settings(), &mut smoother);
         assert!(lines[0].contains("no eye-camera calibration") && lines[0].contains("tried again every 60 s"), "{lines:?}");
+        assert!(lines[0].contains("the eye fits make no eye-camera maps"), "{lines:?}");
         assert!(lines[1].starts_with("Eyeball map: none yet"), "{lines:?}");
+        assert!(lines[2].starts_with("Eyeball map (pupil): none yet"), "{lines:?}");
+        assert!(setup.prepare(&eyeball, &mut smoother).is_empty());
         assert!(!smoother.eyeball.has_calibration());
         fs::write(&path, eyeball::tests::calibration_json()).unwrap();
         assert!(setup.prepare(&eyeball, &mut smoother).is_empty());
@@ -8127,10 +8711,260 @@ mod tests {
         setup.calibration_tried = Some(Instant::now() - EyeballSetup::CALIBRATION_RETRY);
         assert!(setup.prepare(&eyeball, &mut smoother).is_empty());
         // A capture says where each eye's centre stood
-        let lines = setup.capture_done("center", [None; 2], [Some(0); 2], &mut smoother);
+        let lines = setup.capture_done("center", [None; 2], [Some(0); 2], [None; 2], &mut smoother);
         assert_eq!(lines[0], "Eyeball centre: L not started; R not started");
         assert!(lines[1].starts_with("Eyeball map: neither eye counted at the center dot"), "{lines:?}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_whole_fit_makes_both_maps_and_the_pupil_source_takes_its_own_with_the_slip_lines() {
+        let dir = std::env::temp_dir().join(format!("frameeyeosc-both-maps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(eyeball_map::FILE_NAME);
+        let pupil_path = eyeball_map::path_for(&path, config::EyeballInput::Pupil);
+        let eyeball = Settings { gaze_source: config::GazeSource::Eyeball, ..settings() };
+        // (gaze_source "pupil" as config.rs reads it)
+        let pupil = Settings { eyeball_input: config::EyeballInput::Pupil, pupil_source: true, ..eyeball.clone() };
+        let mut setup = EyeballSetup::new(dir.join("eyetracking.json"), Some(path.clone()));
+        let mut smoother = Smoother::new(&eyeball);
+        setup.prepare(&eyeball, &mut smoother);
+        // A whole fit: the filter's angles and the pupil's places (another made-up eye) at each dot
+        let medians = |name: &str, scale: f64| {
+            let (_, yaw, pitch) = eyeball_map::DOTS.iter().find(|(n, ..)| *n == name).unwrap();
+            [0, 1].map(|eye| {
+                let [y, p] = eyeball_map::eye_direction(*yaw, *pitch, eye);
+                Some(([(scale * y) as f32, (scale * p) as f32], 120))
+            })
+        };
+        let lines = setup.capture_started("center");
+        assert!(lines.is_some_and(|line| line.contains("re-zeroed")));
+        for (name, ..) in &eyeball_map::DOTS[..eyeball_map::FIVE] {
+            setup.capture_done(name, medians(name, 0.8), [Some(0); 2], medians(name, 0.6), &mut smoother);
+        }
+        let lines = setup.capture_done(eyeball_map::END_TARGET, [None; 2], [Some(0); 2], [None; 2], &mut smoother);
+        // Both maps, each in its own file; no glints here, so no glint-pair calibration (said), and the slip lines
+        // (base and correction 0) kept with the pupil map
+        assert!(path.exists() && pupil_path.exists(), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("(pupil) ")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("no glint-pair calibration for the left eye")), "{lines:?}");
+        let text = fs::read_to_string(&pupil_path).unwrap();
+        assert!(text.contains("slip_shift_left=0 0 0 0") && text.contains("slip_shift_right=0 0 0 0"), "{text}");
+        let filter_maps = setup.maps_for(config::EyeballInput::Filter).unwrap();
+        let pupil_maps = setup.maps_for(config::EyeballInput::Pupil).unwrap();
+        assert_ne!(filter_maps, pupil_maps);
+        assert_eq!(smoother.eyeball.maps, Some(filter_maps));
+        // gaze_source "pupil": its own maps in use, and glints wanted
+        setup.prepare(&pupil, &mut smoother);
+        assert_eq!(smoother.eyeball.maps, Some(pupil_maps));
+        assert_eq!(smoother.eyeball.input(), config::EyeballInput::Pupil);
+        assert!(setup.glints_wanted(&pupil, false, true) && !setup.glints_wanted(&eyeball, false, true));
+        // While capturing with the eye cameras, whatever the source (the fit makes the pupil map and its glint
+        // calibration); without them, not
+        assert!(setup.glints_wanted(&settings(), true, true) && setup.glints_wanted(&eyeball, true, true));
+        assert!(!setup.glints_wanted(&settings(), true, false));
+        // A new start reads both back (the slip lines too)
+        let mut again = EyeballSetup::new(dir.join("eyetracking.json"), Some(path.clone()));
+        let mut fresh = Smoother::new(&pupil);
+        again.prepare(&pupil, &mut fresh);
+        assert_eq!(fresh.eyeball.maps, Some(pupil_maps));
+        assert_eq!(again.pupil_store.as_ref().unwrap().extra(), setup.glint.file_text());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_guest_test_leaves_the_owners_slip_correction_and_its_file_alone() {
+        let dir = std::env::temp_dir().join(format!("frameeyeosc-guest-slip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(eyeball_map::FILE_NAME);
+        let pupil_path = eyeball_map::path_for(&path, config::EyeballInput::Pupil);
+        let eyeball = Settings { gaze_source: config::GazeSource::Eyeball, ..settings() };
+        // The owner's whole fit (both maps and the pupil map's file), then a glint-pair calibration of their eyes
+        let mut setup = EyeballSetup::new(dir.join("eyetracking.json"), Some(path.clone()));
+        let mut smoother = Smoother::new(&eyeball);
+        setup.prepare(&eyeball, &mut smoother);
+        let medians = |name: &str| {
+            let (_, yaw, pitch) = eyeball_map::DOTS.iter().find(|(n, ..)| *n == name).unwrap();
+            [0, 1].map(|eye| {
+                let [y, p] = eyeball_map::eye_direction(*yaw, *pitch, eye);
+                Some(([(0.8 * y) as f32, (0.8 * p) as f32], 120))
+            })
+        };
+        setup.capture_started("center");
+        for (name, ..) in &eyeball_map::DOTS[..eyeball_map::FIVE] {
+            setup.capture_done(name, medians(name), [Some(0); 2], medians(name), &mut smoother);
+        }
+        setup.capture_done(eyeball_map::END_TARGET, [None; 2], [Some(0); 2], [None; 2], &mut smoother);
+        let cal = "0.5 13 200 180 205 175 0.5 0 0 0.5 1000";
+        let calibrated = || glint_pair::GlintPair::from_file(&format!("slip_cal_left={cal}\nslip_cal_right={cal}\n"));
+        // Eyes looking around a ring of places 15-25 px apart (0.3 s each) with the headset slipped 10 px sideways,
+        // their glint pair where the calibration puts it
+        let live = |k: usize| {
+            let places = [[0.0, 0.0], [20.0, 0.0], [0.0, 15.0], [-20.0, 0.0], [0.0, -15.0], [15.0, 12.0], [-15.0, -12.0]];
+            let pl = places[(k / 27) % places.len()];
+            let (p, s) = ([200.0 + pl[0], 180.0 + pl[1]], [10.0, 0.0]);
+            let mid = [205.0 + 0.5 * pl[0] + s[0], 175.0 + 0.5 * pl[1] + s[1]];
+            let time_ns = 1_000_000_000 + k as u64 * 11_111_111;
+            let slip = eyecam_live::CamSlip {
+                time_ns,
+                pupil: Some([(p[0] + s[0]) as f32, (p[1] + s[1]) as f32]),
+                tracked: true,
+                template: Some((1, 1)),
+                offset: [0.0; 2],
+                matches: 4,
+                since_good: 0,
+                glints: 2,
+            };
+            let mut points = eyecam_live::CamPoints { time_ns, r_used: 50.0, pupil_vis: 1.0, count: 2, ..Default::default() };
+            points.points[0] = [(mid[0] - 0.25) as f32, (mid[1] - 6.5) as f32, 8.0];
+            points.points[1] = [(mid[0] + 0.25) as f32, (mid[1] + 6.5) as f32, 6.0];
+            Live { slip: [Some(slip); 2], points: [Some(points); 2], ..tests::camera(0.75, 0.0) }
+        };
+        let run = |setup: &mut EyeballSetup, held: bool| -> Vec<String> {
+            (0..2700).flat_map(|k| setup.glint_sample(Some(&live(k)), false, held, k as f64 / 90.0)).collect()
+        };
+        // A guest wears it (their eyes read as a 10 px slip) for 30 s: no frame taken, no step, the file as it was
+        setup.glint = calibrated();
+        let before = fs::read_to_string(&pupil_path).unwrap();
+        let lines = run(&mut setup, true);
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(setup.glint.correction(), [[0.0; 2]; 2]);
+        assert_eq!(setup.glint.frames, [0; 2]);
+        assert_eq!(fs::read_to_string(&pupil_path).unwrap(), before);
+        // The same frames without the hold step the correction and save it with the pupil map
+        let lines = run(&mut setup, false);
+        assert!(lines.iter().any(|line| line.contains("the headset moved")), "{lines:?}");
+        assert!((setup.glint.correction()[0][0] - 10.0).abs() < 0.5, "{:?}", setup.glint.correction());
+        assert_ne!(fs::read_to_string(&pupil_path).unwrap(), before);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_re_center_the_pupil_map_refuses_takes_nothing_up_and_a_slip_still_steps() {
+        let eyeball = Settings { gaze_source: config::GazeSource::Eyeball, ..settings() };
+        let medians = |name: &str, add: f32| {
+            let (_, yaw, pitch) = eyeball_map::DOTS.iter().find(|(n, ..)| *n == name).unwrap();
+            [0, 1].map(|eye| {
+                let [y, p] = eyeball_map::eye_direction(*yaw, *pitch, eye);
+                Some(([(0.8 * y) as f32 + add, (0.8 * p) as f32], 120))
+            })
+        };
+        // The pupil at PM looking about, its glint pair where the calibration puts it, the headset slipped 10 px
+        let live = |k: usize| {
+            let places = [[0.0, 0.0], [20.0, 0.0], [0.0, 15.0], [-20.0, 0.0], [0.0, -15.0], [15.0, 12.0], [-15.0, -12.0]];
+            let pl = places[(k / 27) % places.len()];
+            let (p, s) = ([200.0 + pl[0], 180.0 + pl[1]], [10.0, 0.0]);
+            let mid = [205.0 + 0.5 * pl[0] + s[0], 175.0 + 0.5 * pl[1] + s[1]];
+            let time_ns = 1_000_000_000 + k as u64 * 11_111_111;
+            let slip = eyecam_live::CamSlip {
+                time_ns,
+                pupil: Some([(p[0] + s[0]) as f32, (p[1] + s[1]) as f32]),
+                tracked: true,
+                template: Some((1, 1)),
+                offset: [0.0; 2],
+                matches: 4,
+                since_good: 0,
+                glints: 2,
+            };
+            let mut points = eyecam_live::CamPoints { time_ns, r_used: 50.0, pupil_vis: 1.0, count: 2, ..Default::default() };
+            points.points[0] = [(mid[0] - 0.25) as f32, (mid[1] - 6.5) as f32, 8.0];
+            points.points[1] = [(mid[0] + 0.25) as f32, (mid[1] + 6.5) as f32, 6.0];
+            Live { slip: [Some(slip); 2], points: [Some(points); 2], ..tests::camera(0.75, 0.0) }
+        };
+        let cal = "0.5 13 200 180 205 175 0.5 0 0 0.5 1000";
+        // (far) the pupils 30 deg off at the centre dot: refused, the centre kept; (near) 2 deg: taken
+        for far in [true, false] {
+            let dir = std::env::temp_dir().join(format!("frameeyeosc-refused-{far}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let mut setup = EyeballSetup::new(dir.join("eyetracking.json"), Some(dir.join(eyeball_map::FILE_NAME)));
+            let mut smoother = Smoother::new(&eyeball);
+            setup.prepare(&eyeball, &mut smoother);
+            setup.capture_started("center");
+            for (name, ..) in &eyeball_map::DOTS[..eyeball_map::FIVE] {
+                setup.capture_done(name, medians(name, 0.0), [Some(0); 2], medians(name, 0.0), &mut smoother);
+            }
+            setup.capture_done(eyeball_map::END_TARGET, [None; 2], [Some(0); 2], [None; 2], &mut smoother);
+            setup.glint = glint_pair::GlintPair::from_file(&format!("slip_cal_left={cal}\nslip_cal_right={cal}\n"));
+            // The re-center, 1 s of counted samples, then 50 s of looking about
+            assert!(setup.capture_started("center").is_some());
+            for k in 0..90 {
+                setup.glint_sample(Some(&live(k)), true, false, k as f64 / 90.0);
+            }
+            let center = eyeball_map::DOTS[0].0;
+            let pupils = medians(center, if far { 30.0 } else { 2.0 });
+            let said = setup.capture_done(center, medians(center, 0.0), [Some(0); 2], pupils, &mut smoother);
+            let refused = said.iter().any(|line| line.contains("(pupil) Eyeball map (pupil): centre kept"));
+            assert_eq!(refused, far, "{said:?}");
+            assert_eq!(setup.pupil_store.as_ref().unwrap().centre_taken(), [!far; 2]);
+            let lines: Vec<String> =
+                (90..(51 * 90)).flat_map(|k| setup.glint_sample(Some(&live(k)), false, false, k as f64 / 90.0)).collect();
+            let stepped = lines.iter().any(|line| line.contains("the headset moved"));
+            let taken_up = lines.iter().any(|line| line.contains("taken up without moving the gaze"));
+            assert_eq!((stepped, taken_up), (far, !far), "far {far}: {lines:?}");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_re_centers_set_ends_by_the_samples_time_when_no_camera_frames_come() {
+        // gaze_source "valve" with the cameras: a re-center starts a set (glints wanted), then the headset is taken
+        // off; the eye server's samples go on (no eye-camera values), and the set ends SET_IDLE_S after the capture
+        let valve = settings();
+        let mut setup = EyeballSetup::new(PathBuf::from("/nonexistent"), None);
+        setup.glint_sample(None, false, false, 100.0);
+        assert!(setup.capture_started("center").is_some());
+        for k in 0..90 {
+            assert!(setup.glint_sample(None, true, false, 100.0 + k as f64 / 90.0).is_empty());
+        }
+        setup.glint.centre_done([true; 2]);
+        let mut lines = Vec::new();
+        let mut ended = None;
+        for k in 0..(30 * 90) {
+            let t = 101.0 + k as f64 / 90.0;
+            lines.extend(setup.glint_sample(None, false, false, t));
+            if ended.is_none() && !setup.glint.in_set() {
+                ended = Some(t);
+            }
+        }
+        let ended = ended.expect("the set ended");
+        assert!(ended > 100.5 + glint_pair::SET_IDLE_S && ended < 101.5 + glint_pair::SET_IDLE_S, "{ended}");
+        assert!(lines.len() == 1 && lines[0].contains("the re-center's set ended"), "{lines:?}");
+        assert!(!setup.glints_wanted(&valve, false, true));
+        // A guest's samples count for nothing, so they end it the same way
+        setup.capture_started("center");
+        for k in 0..(30 * 90) {
+            setup.glint_sample(None, true, true, 200.0 + k as f64 / 90.0);
+        }
+        assert!(!setup.glint.in_set());
+    }
+
+    #[test]
+    fn a_re_centers_set_ends_by_the_clock_when_no_samples_come_either() {
+        // gaze_source "valve" with the cameras: a re-center, then the headset taken off, which stops the eye tracker's
+        // samples with the eye-camera frames: only the clock (looked at with the status file's pace) ends the set
+        let valve = settings();
+        let mut setup = EyeballSetup::new(PathBuf::from("/nonexistent"), None);
+        assert!(setup.capture_started("center").is_some());
+        for k in 0..90 {
+            setup.glint_sample(None, true, false, 100.0 + k as f64 / 90.0);
+        }
+        setup.glint.centre_done([true; 2]);
+        let start = Instant::now();
+        assert!(setup.glints_wanted(&valve, false, true));
+        assert_eq!(setup.end_idle_set_by_clock(start + Duration::from_secs(10)), None);
+        assert!(setup.glint.in_set());
+        let line = setup.end_idle_set_by_clock(start + Duration::from_secs(16)).expect("the set ended");
+        assert!(line.contains("no eye samples"), "{line}");
+        assert!(!setup.glint.in_set() && !setup.glints_wanted(&valve, false, true));
+        // A set that no sample saw at all: timed from the first look at it
+        setup.capture_started("center");
+        let later = start + Duration::from_secs(100);
+        assert_eq!(setup.end_idle_set_by_clock(later), None);
+        assert!(setup.end_idle_set_by_clock(later + Duration::from_secs(16)).is_some());
+        assert!(!setup.glint.in_set());
     }
 
     #[test]
@@ -8153,9 +8987,9 @@ mod tests {
                     let [y, p] = eyeball_map::eye_direction(*yaw, *pitch, eye);
                     Some(([(0.8 * y + 1.0 + shift) as f32, (0.8 * p - 2.0) as f32], 120))
                 });
-                setup.capture_done(name, medians, [Some(0); 2], smoother);
+                setup.capture_done(name, medians, [Some(0); 2], [None; 2], smoother);
             }
-            setup.capture_done(eyeball_map::END_TARGET, [None; 2], [Some(0); 2], smoother);
+            setup.capture_done(eyeball_map::END_TARGET, [None; 2], [Some(0); 2], [None; 2], smoother);
         };
         fit(&mut setup, &mut smoother, 0.0);
         let first = smoother.eyeball.maps.expect("the first fit's maps in use");
@@ -8232,6 +9066,7 @@ mod tests {
             eyeball_eyes: [None; 2],
             measure_gaze: [0.0; 2],
             measure_held: false,
+            source_gaze: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
             guard: None,
         }
     }
@@ -8363,6 +9198,8 @@ mod tests {
             dots: dots::DotStream::new(Path::new("/nonexistent")),
             compare: None,
             measure: dots::DotStream::named(Path::new("/nonexistent"), dots::MEASURE_SOCKET_NAME),
+            measure_runs: Vec::new(),
+            guest: guest::GuestHold::new(Path::new("/nonexistent")),
             livelink_neutral: None,
             livelink_throttle: Throttle::default(),
             feo_session: 7,
@@ -8396,6 +9233,283 @@ mod tests {
         let mut buffer = [0u8; 1024];
         listener.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
         listener.recv(&mut buffer).ok().map(|size| buffer[..size].to_vec())
+    }
+
+    #[test]
+    fn a_guest_test_holds_the_eyelid_calibration_and_its_file() {
+        use std::os::unix::net::UnixDatagram;
+        let base = std::env::temp_dir().join(format!("frameeyeosc-guest-hold-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // The same eyes (open less than the default relaxed openness, above its learning gate) with the panel's guest
+        // socket bound or not
+        let run = |hold: bool| {
+            let dir = base.join(if hold { "held" } else { "free" });
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("calibration");
+            let settings = Settings {
+                lid_calibration: true,
+                sending: false,
+                ..Settings::default()
+            };
+            let lid_open = settings.lid_open;
+            let mut bridge = test_bridge(settings);
+            bridge.calibration = LidCalibration::load(Some(path.clone()), lid_open);
+            bridge.active_since = Some(Instant::now().checked_sub(CAL_SETTLE + Duration::from_secs(1)).unwrap());
+            bridge.guest = guest::GuestHold::new(&dir);
+            let panel = hold.then(|| UnixDatagram::bind(dir.join(guest::HOLD_SOCKET_NAME)).unwrap());
+            let before = bridge.calibration.relaxed;
+            for i in 0..3000 {
+                // (a save due with the last sample: the interval is a minute)
+                if i == 2999 {
+                    bridge.calibration.last_save = Instant::now().checked_sub(CAL_SAVE_INTERVAL * 2).unwrap();
+                }
+                bridge.on_sample(reading(i, [0.0, 0.0], [0.7, 0.66])).unwrap();
+            }
+            let status = serde_json::to_value(bridge.status(None, None)).unwrap();
+            drop(panel);
+            (before, bridge.calibration.relaxed, path.exists(), status)
+        };
+        // Without the hold the calibration learns these eyes and saves them...
+        let (before, after, saved, status) = run(false);
+        assert!(after.iter().zip(before).all(|(now, was)| (now - was).abs() > 0.05), "{before:?} -> {after:?}");
+        assert!(saved);
+        assert_eq!(status["guest_hold"], false);
+        assert_eq!(status["calibration"]["learning"], true);
+        // ...with it, nothing is learned and no file is written, and the status says so
+        let (before, after, saved, status) = run(true);
+        assert_eq!(before, after);
+        assert!(!saved);
+        assert_eq!(status["guest_hold"], true);
+        assert_eq!(status["calibration"]["learning"], false);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_guest_hold_lasts_until_the_headset_is_off_and_the_next_wear_settles_again() {
+        use std::os::unix::net::UnixDatagram;
+        let dir = std::env::temp_dir().join(format!("frameeyeosc-guest-off-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("calibration");
+        let settings = Settings {
+            lid_calibration: true,
+            sending: false,
+            ..Settings::default()
+        };
+        let lid_open = settings.lid_open;
+        let mut bridge = test_bridge(settings);
+        bridge.calibration = LidCalibration::load(Some(path.clone()), lid_open);
+        bridge.active_since = Some(Instant::now().checked_sub(CAL_SETTLE + Duration::from_secs(1)).unwrap());
+        bridge.guest = guest::GuestHold::new(&dir);
+        let before = bridge.calibration.relaxed;
+        // The panel holds it, then lets go (the test ended): looked at on a made-up clock ahead of the samples' own
+        let start = Instant::now();
+        let panel = UnixDatagram::bind(dir.join(guest::HOLD_SOCKET_NAME)).unwrap();
+        bridge.last_data = Some(start);
+        bridge.check_guest(start);
+        assert!(bridge.guest.held() && !bridge.guest.until_off());
+        drop(panel);
+        fs::remove_file(dir.join(guest::HOLD_SOCKET_NAME)).unwrap();
+        let let_go = start + Duration::from_secs(600);
+        bridge.last_data = Some(let_go);
+        bridge.check_guest(let_go);
+        assert!(bridge.guest.until_off());
+        let status = serde_json::to_value(bridge.status(None, None)).unwrap();
+        assert_eq!(status["guest_hold"], true);
+        assert_eq!(status["guest_hold_until_off"], true);
+        // The guest still wears it after the test (the result on the panel, a minute's samples, a save due): nothing
+        // learned or saved
+        for i in 0..3000 {
+            if i == 2999 {
+                bridge.calibration.last_save = Instant::now().checked_sub(CAL_SAVE_INTERVAL * 2).unwrap();
+            }
+            bridge.on_sample(reading(i, [0.0, 0.0], [0.7, 0.66])).unwrap();
+        }
+        assert_eq!(bridge.calibration.relaxed, before);
+        assert!(!path.exists());
+        // The headset off for 5 s: tracking lost a second after the last sample, the hold over
+        let last = let_go + Duration::from_secs(1);
+        bridge.on_lost("headset off").unwrap();
+        bridge.last_data = Some(last);
+        bridge.check_guest(last + guest::OFF_RELEASE - Duration::from_millis(100));
+        assert!(bridge.guest.held());
+        bridge.check_guest(last + guest::OFF_RELEASE + Duration::from_secs(1));
+        assert!(!bridge.guest.held());
+        let status = serde_json::to_value(bridge.status(None, None)).unwrap();
+        assert_eq!(status["guest_hold"], false);
+        assert_eq!(status["guest_hold_until_off"], false);
+        assert!(!dir.join(guest::UNTIL_OFF_MARKER).exists());
+        // The owner puts it on: a new wear, the eyelid calibration settles CAL_SETTLE again before it learns
+        for i in 0..300 {
+            bridge.on_sample(reading(3000 + i, [0.0, 0.0], [0.7, 0.66])).unwrap();
+        }
+        assert!(bridge.active_since.is_some_and(|since| since.elapsed() < CAL_SETTLE));
+        assert_eq!(bridge.calibration.relaxed, before);
+        let status = serde_json::to_value(bridge.status(None, None)).unwrap();
+        assert_eq!(status["calibration"]["learning"], false);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_guest_hold_ends_on_a_gap_between_two_looks_once_the_samples_come_back() {
+        // As on the headset on 2026-12-10: the last look 4.9 s into a 5.7 s gap, the samples back before the next one
+        use std::os::unix::net::UnixDatagram;
+        let dir = std::env::temp_dir().join(format!("frameeyeosc-guest-gap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut bridge = test_bridge(Settings {
+            sending: false,
+            ..Settings::default()
+        });
+        bridge.guest = guest::GuestHold::new(&dir);
+        let start = Instant::now().checked_sub(Duration::from_secs(30)).unwrap();
+        let panel = UnixDatagram::bind(dir.join(guest::HOLD_SOCKET_NAME)).unwrap();
+        bridge.last_data = Some(start);
+        bridge.check_guest(start);
+        drop(panel);
+        fs::remove_file(dir.join(guest::HOLD_SOCKET_NAME)).unwrap();
+        let let_go = start + Duration::from_secs(1);
+        bridge.last_data = Some(let_go);
+        bridge.check_guest(let_go);
+        assert!(bridge.guest.until_off());
+        bridge.on_lost("headset off").unwrap();
+        let now = Instant::now();
+        bridge.last_data = Some(now.checked_sub(Duration::from_millis(5700)).unwrap());
+        bridge.check_guest(now.checked_sub(Duration::from_millis(800)).unwrap());
+        assert!(bridge.guest.until_off());
+        bridge.on_sample(reading(0, [0.0, 0.0], [1.0, 1.0])).unwrap();
+        assert!(!bridge.guest.held());
+        assert!(!dir.join(guest::UNTIL_OFF_MARKER).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A wear for `a_guest_test_leaves_nothing_of_the_eye_servers_turn_either_way`: eyes looking around, the pupils seen
+    /// for `seen` samples from `*index` on, then gone for a second, with the eye server's gaze turned by `turn` degrees.
+    /// The gaze (degrees) while they are gone.
+    fn wear_with_turn(bridge: &mut Bridge, live: &Path, index: &mut usize, turn: f64, seen: usize) -> Vec<[f32; 2]> {
+        let mut out = Vec::new();
+        for i in 0..seen + 90 {
+            let a = i as f64 / 90.0;
+            let (du, dv) = (50.0 * (2.0 * a).sin(), 35.0 * (3.1 * a).cos());
+            let pupil = (i < seen).then_some([(200.0 + du) as f32, (200.0 + dv) as f32]);
+            eyecam_live::tests::write_pupils(live, eyecam_live::monotonic_ns(), pupil);
+            let (s, c) = turn.to_radians().sin_cos();
+            let look = [0.25 * (c * du - s * dv) + 4.0, 0.25 * (s * du + c * dv) - 3.0].map(|v| v.to_radians().tan() as f32);
+            bridge.on_sample(reading(*index, look, [0.8; 2])).unwrap();
+            *index += 1;
+            // (past the hold and the easing)
+            if i >= seen + 55 {
+                out.push(bridge.latest.as_ref().unwrap().measure_gaze.map(|v| 45.0 * v));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_guest_test_leaves_nothing_of_the_eye_servers_turn_either_way() {
+        use std::os::unix::net::UnixDatagram;
+        let folder = eyecam_live::tests::TempDir::new("guest-turn");
+        let made = std::cell::Cell::new(0);
+        let worn = || {
+            // gaze_source "pupil" with the owner's whole fit, its dots' pupil places around where the picture's middle is
+            made.set(made.get() + 1);
+            let dir = folder.0.join(made.get().to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("eyetracking.json"), eyeball::tests::calibration_json()).unwrap();
+            let mut bridge = test_bridge(Settings {
+                gaze_source: config::GazeSource::Eyeball,
+                eyeball_input: config::EyeballInput::Pupil,
+                pupil_source: true,
+                sending: false,
+                ..settings()
+            });
+            bridge.guest = guest::GuestHold::new(&dir);
+            bridge.eyeball = EyeballSetup::new(dir.join("eyetracking.json"), Some(dir.join(eyeball_map::FILE_NAME)));
+            let live = dir.join("live");
+            eyecam_live::tests::write_pupils(&live, eyecam_live::monotonic_ns(), Some([200.0; 2]));
+            bridge.camera = LiveReader::new(live.clone(), Instant::now());
+            bridge.on_sample(reading(0, [0.0; 2], [0.8; 2])).unwrap();
+            let middle = bridge.smoother.eyeball.pupil_rays(0.0).map(|ray| ray.expect("a pupil place"));
+            let places = |name: &str| {
+                let (_, yaw, pitch) = eyeball_map::DOTS.iter().find(|(n, ..)| *n == name).unwrap();
+                [0, 1].map(|eye| {
+                    let [y, p] = eyeball_map::eye_direction(*yaw, *pitch, eye);
+                    Some(([middle[eye][0] + (0.8 * y) as f32, middle[eye][1] + (0.8 * p) as f32], 120))
+                })
+            };
+            bridge.eyeball.capture_started("center");
+            for (name, ..) in &eyeball_map::DOTS[..eyeball_map::FIVE] {
+                bridge.eyeball.capture_done(name, places(name), [Some(0); 2], places(name), &mut bridge.smoother);
+            }
+            bridge.eyeball.capture_done(eyeball_map::END_TARGET, [None; 2], [Some(0); 2], [None; 2], &mut bridge.smoother);
+            (bridge, dir, live)
+        };
+        // The panel's socket seen, as when it starts a guest test
+        let hold = |bridge: &mut Bridge, dir: &Path| {
+            let panel = UnixDatagram::bind(dir.join(guest::HOLD_SOCKET_NAME)).unwrap();
+            let now = Instant::now() + Duration::from_secs(2);
+            bridge.last_data = Some(now);
+            bridge.check_guest(now);
+            assert!(bridge.guest.held());
+            bridge.last_data = Some(Instant::now());
+            panel
+        };
+        // The panel lets go, the guest takes the headset off, and the owner has it on 5.7 s later
+        let give_back = |bridge: &mut Bridge, dir: &Path, panel: UnixDatagram, index: &mut usize| {
+            drop(panel);
+            fs::remove_file(dir.join(guest::HOLD_SOCKET_NAME)).unwrap();
+            let now = Instant::now() + Duration::from_secs(4);
+            bridge.last_data = Some(now);
+            bridge.check_guest(now);
+            assert!(bridge.guest.until_off());
+            bridge.on_lost("headset off").unwrap();
+            bridge.last_data = Some(Instant::now().checked_sub(Duration::from_millis(5700)).unwrap());
+            *index += 513;
+        };
+        let apart = |a: &[[f32; 2]], b: &[[f32; 2]]| {
+            assert_eq!(a.len(), b.len());
+            a.iter().zip(b).map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1])).fold(0f32, f32::max)
+        };
+        let (long, short) = (1800, 60);
+
+        // The owner (their gaze turned by 25 degrees) after another who wore it for 20 s with the eye server's gaze turned
+        // by `turn`, in a guest test or not
+        let owner_after = |turn: f64, test: bool| {
+            let (mut bridge, dir, live) = worn();
+            let mut index = 1;
+            let panel = test.then(|| hold(&mut bridge, &dir));
+            wear_with_turn(&mut bridge, &live, &mut index, turn, long);
+            assert_eq!((bridge.guest.held(), bridge.smoother.pupil.turned().is_some()), (test, !test));
+            match panel {
+                Some(panel) => give_back(&mut bridge, &dir, panel, &mut index),
+                None => index += 513,
+            }
+            let gaze = wear_with_turn(&mut bridge, &live, &mut index, 25.0, short);
+            assert!(!bridge.guest.held() && bridge.smoother.pupil.turned().is_some());
+            gaze
+        };
+        // Whatever the guest's turn was, the same to the bit; without the guest test the other's turn shows
+        assert_eq!(owner_after(-25.0, true), owner_after(0.0, true));
+        let shown = apart(&owner_after(-25.0, false), &owner_after(0.0, false));
+        assert!(shown > 1.0, "{shown}");
+        // ...and as if nobody had worn it before (but for a few hundredths of a degree that don't come from the turn)
+        let (mut alone, _, live) = worn();
+        let want = wear_with_turn(&mut alone, &live, &mut 514, 25.0, short);
+        assert!(apart(&owner_after(-25.0, true), &want) < 0.2);
+
+        // The guest after the owner: nothing of the owner's turn, and none of their own
+        let guest_after = |turn: f64| {
+            let (mut bridge, dir, live) = worn();
+            let mut index = 1;
+            wear_with_turn(&mut bridge, &live, &mut index, turn, long);
+            assert!(bridge.smoother.pupil.turned().is_some());
+            let _panel = hold(&mut bridge, &dir);
+            index += 513;
+            let gaze = wear_with_turn(&mut bridge, &live, &mut index, -25.0, short);
+            assert!(bridge.guest.held() && bridge.smoother.pupil.turned().is_none());
+            gaze
+        };
+        assert_eq!(guest_after(25.0), guest_after(0.0));
     }
 
     #[test]
@@ -8473,6 +9587,10 @@ mod tests {
                     // Each sample's raw values just before it: the pupil pair as read (no eye camera here)
                     let raw = dots::decode_raw(&buffer[..size]).unwrap();
                     assert_eq!((raw.pair, raw.cam), ([data.extra[0], data.extra[1], data.extra[2], data.extra[3]], [None; 2]));
+                    // ...then the camera sources' (none here: no eye-camera maps)
+                    let size = panel.recv(&mut buffer).unwrap();
+                    let sources = dots::decode_sources(&buffer[..size]).unwrap();
+                    assert!(sources.time.to_bits() == raw.time.to_bits() && sources.eyeball.is_none() && sources.pupil.is_none());
                     let size = panel.recv(&mut buffer).unwrap();
                     let measured = dots::decode_measure(&buffer[..size]).unwrap();
                     assert_eq!(measured.time.to_bits(), raw.time.to_bits());
@@ -8816,19 +9934,23 @@ mod tests {
             }
             // What is sent doesn't change (no glints here, so nothing is added)
             assert!(sent[0] == sent[1], "{source:?}");
-            // Off: each measure datagram preceded only by its raw values (FEOR); on: the raw values, then the guard's,
-            // then the sample's, all of the same time
-            assert_eq!(received[0].len(), 2 * readings.len());
-            for (pair, data) in received[0].chunks(2).zip(readings) {
-                let raw = dots::decode_raw(&pair[0]).expect("the raw values first");
-                let measure = dots::decode_measure(&pair[1]).expect("then the sample's");
-                assert!(raw.time == data.sample_time && measure.time == data.sample_time);
-            }
-            assert_eq!(received[1].len(), 3 * readings.len());
-            for (three, data) in received[1].chunks(3).zip(readings) {
+            // Off: each measure datagram preceded only by its raw values (FEOR) and the camera sources' (FEOS, none
+            // here: no eye-camera maps); on: the raw values, then the guard's, the sources', then the sample's, all of
+            // the same time
+            assert_eq!(received[0].len(), 3 * readings.len());
+            for (three, data) in received[0].chunks(3).zip(readings) {
                 let raw = dots::decode_raw(&three[0]).expect("the raw values first");
-                let guard = dots::decode_guard(&three[1]).expect("then the guard's");
+                let sources = dots::decode_sources(&three[1]).expect("then the camera sources'");
                 let measure = dots::decode_measure(&three[2]).expect("then the sample's");
+                assert!(raw.time == data.sample_time && measure.time == data.sample_time);
+                assert!(sources.time == data.sample_time && sources.eyeball.is_none() && sources.pupil.is_none());
+            }
+            assert_eq!(received[1].len(), 4 * readings.len());
+            for (four, data) in received[1].chunks(4).zip(readings) {
+                let raw = dots::decode_raw(&four[0]).expect("the raw values first");
+                let guard = dots::decode_guard(&four[1]).expect("then the guard's");
+                assert!(dots::decode_sources(&four[2]).is_some(), "then the camera sources'");
+                let measure = dots::decode_measure(&four[3]).expect("then the sample's");
                 assert!(raw.time == data.sample_time && guard.time == data.sample_time && measure.time == data.sample_time);
                 // Valve's as it was; the guarded one the same, with nothing added
                 assert_eq!(guard.guarded, measure.valve);
@@ -8839,9 +9961,9 @@ mod tests {
             let raws = |datagrams: &[Vec<u8>], every: usize| -> Vec<Vec<u8>> {
                 datagrams.chunks(every).map(|group| group[0].clone()).collect()
             };
-            assert_eq!(raws(&received[0], 2), raws(&received[1], 3), "{source:?}");
-            let unchanged: Vec<_> = received[0].chunks(2).map(|pair| dots::decode_measure(&pair[1]).unwrap()).collect();
-            let with: Vec<_> = received[1].chunks(3).map(|three| dots::decode_measure(&three[2]).unwrap()).collect();
+            assert_eq!(raws(&received[0], 3), raws(&received[1], 4), "{source:?}");
+            let unchanged: Vec<_> = received[0].chunks(3).map(|three| dots::decode_measure(&three[2]).unwrap()).collect();
+            let with: Vec<_> = received[1].chunks(4).map(|four| dots::decode_measure(&four[3]).unwrap()).collect();
             assert_eq!(unchanged, with, "{source:?}");
         }
         drop(panel);
@@ -10310,6 +11432,7 @@ mod tests {
             slip: [None; 2],
             shape: [None; 2],
             lower_lid: [None; 2],
+            points: [None; 2],
         }
     }
 

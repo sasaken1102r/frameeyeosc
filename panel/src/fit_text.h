@@ -60,10 +60,21 @@ const char* fitCardLine(const UiText& t, bool gaze, const bool lids[2]);
  * none, or kept one eye's ("partial": "右目の眼球の写し方は前のままだよ（点からずれてたので）。..."): why, with the eye ("眼球の写し方は前のままだよ（右目が点からずれてたので）。\nもう一度合わせてね": the card
  * starts a line at the line break, the record has a space there).
  * @param t texts
- * @param map what the last whole fit did to the eyeball's maps (status.json "eyeball_map")
+ * @param map what the last whole fit did to the maps of the camera source in use (status.json "eyeball_map")
+ * @param pupil the source in use is the pupil position ("pupil"; its map is said as 瞳の位置's), not the eyeball
  * @return the line ("" when it fitted one, or nothing is known)
  */
-std::string eyeballMapLine(const UiText& t, const EyeballMapStatus& map);
+std::string eyeballMapLine(const UiText& t, const EyeballMapStatus& map, bool pupil = false);
+
+/**
+ * The Eye fit tab's line with gaze_source "pupil" when an eye's last whole fit saw its glint pair too little to
+ * calibrate the slip correction (status.json pupil_slip.short): that the correction is off, and that re-seating the
+ * headset and a whole fit again may help.
+ * @param t texts
+ * @param shortEyes each eye (left, right) short of glint pairs
+ * @return the line ("" when neither eye is)
+ */
+const char* pupilSlipShortLine(const UiText& t, const bool shortEyes[2]);
 
 /**
  * Whether a fit was stopped rather than failed: "Stop", another tab or page, the dashboard opened. Nothing went

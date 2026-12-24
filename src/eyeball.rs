@@ -25,7 +25,7 @@
 
 use crate::config::EyeballInput;
 use crate::eyecam_live::{CamShape, CamSlip, Live};
-use crate::pupil::EyeMap;
+use crate::pupil::{EyeMap, Fresh};
 use std::f64::consts::PI;
 use std::path::Path;
 
@@ -115,6 +115,40 @@ pub const CAMERA_GONE_S: f64 = 2.0;
 /// upper-left corner and went out 22-23 degrees off as "both eyes"; the eye log at 14:51 has pupil-only stretches of a
 /// median 3 frames (p90 18-21) away from the corners and 45-233+ frames at them.
 pub const FROZEN_S: f64 = 0.4;
+/// A frozen eye (FROZEN_S) is continued from its pupil instead (EyeballGaze::step): its direction at its last ellipse
+/// frame plus the change of its pupil ray since, times the gain learnt from its ellipse frames (CONT_KEEP), but only
+/// while the pupil ray has moved at most this far since that frame (degrees); further it counts as frozen as before.
+/// (The developer's runs: in the 25-minute run of 2026-11-29 an eye was frozen, and the gaze the eye server's, 20% of
+/// the time, mostly with the outline partly hidden while looking about, the pupil seen; continued without a limit,
+/// the gaze checks of 2026-11-15..18 went 7-15 degrees off at corners an eye jumped to while frozen, against 3.4-10
+/// before. With this limit, CONT_MIN_APERTURE and the other eye preferred (step), the worst corner of each of the 8
+/// checks is 3.7-8.9 degrees better on three, 0.2-2.9 worse on three (the most, 8.5 -> 11.4, the other eye alone on a
+/// run whose map of it was poor) and the same on two; the 2026-11-29 run, replayed, sends the eye server's 14.4% of the
+/// time instead of 23.6%.)
+pub const CONT_MAX_RAY_DEG: f64 = 2.0;
+/// ...and once it has gone past that, only again when it is back within this (degrees; or at the next ellipse frame), so
+/// an eye near the limit doesn't go in and out.
+pub const CONT_RESUME_RAY_DEG: f64 = 1.0;
+/// The gain from the pupil ray to an eye's direction is fitted over its ellipse frames, each frame's weight kept by this
+/// factor per later ellipse frame. It counts ellipse frames, not time: about 30 s of them at 90 frames a second, 3 min
+/// at 15 (SteamOS's default eye-camera rate when nothing asks for more)...
+const CONT_KEEP: f64 = 1.0 - 1.0 / 2700.0;
+/// ...and used once the frames' weight is at least this (about 3 s of ellipse frames at 90 frames a second, 20 s at 15)...
+const CONT_MIN_WEIGHT: f64 = 300.0;
+/// ...with the pupil ray spread at least this much over them, each way (degrees, standard deviation): a gain fitted
+/// while the eye hardly moved says nothing (in the developer's runs 30 s of ellipse frames spread 1.2-3.6 degrees)...
+const CONT_MIN_RAY_SD_DEG: f64 = 0.75;
+/// ...and only while it is plausible against the gain the filter's own eye model gives at its centre and direction (the
+/// pupil R_PUPIL in front of the centre, seen through the camera): the learnt gain, taken relative to that, must have
+/// both its stretches (singular values) within these and keep its orientation (a positive determinant). In the
+/// developer's runs of 2026-11-15..29 (30 s windows) the smaller stretch was a median 1.9-3.1 times the model's and the
+/// larger 3.1-5.1, 0.55 and 8.4 at the extremes, and mirrored in at most 4% of the windows.
+const CONT_GAIN_MIN: f64 = 0.5;
+const CONT_GAIN_MAX: f64 = 8.0;
+/// A frozen eye is continued only while its last frame's lids are at least this far apart (eyecam-rec's aperture): with
+/// them nearer, the pupil's centre is read off what the lids leave of it. (The 2026-11-29 run, the continued eye
+/// against the other eye's ellipse reading: a median 22 degrees off below an aperture of 1.18, 6-18 above.)
+pub const CONT_MIN_APERTURE: f64 = 1.2;
 /// An eye's directions count for the eye fit's captures (the map and the centre, eyeball_map.rs) once its filter has
 /// updated with the ellipse this many frames since it started or last re-took its angles (about a second at 90 frames
 /// a second)...
@@ -129,6 +163,10 @@ pub const SETTLED_CENTRE_SD: f64 = 0.0005;
 /// this (m, each axis) or what it was before, if more, so the next ellipse cannot throw the centre millimetres in one
 /// frame.
 pub const CENTRE_SD_CAP: f64 = 0.002;
+/// The journal's centre line says how long ago an eye's last ellipse frame was once it is at least this long (s): its
+/// centre then stands where that frame left it (on the headset 2026-12-15 23:09-23:12 eyecam-rec found no pupil at all
+/// for minutes, and the line said "9205 ellipse frames ... not settled" with nothing to tell the frames were long gone).
+pub const CENTRE_STALE_S: f64 = 5.0;
 /// While an eye holds still, the direction given out is not the filter's own angles but the angles that put the pupil
 /// where the filter has it about a centre held from when the eye came to rest. With the pupil still, the filter keeps
 /// trading its centre against its angles on the ellipse alone, whose shape drifts with the pupil's size and the fit by
@@ -257,6 +295,16 @@ impl Camera {
             y = (y0 - dy) / radial;
         }
         [x, y]
+    }
+
+    /// The pixel of the sensor's picture a point in undistorted normalised coordinates is seen at (undistort's inverse).
+    pub fn distort(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        let [k1, k2, p1, p2, k3] = self.dist;
+        let r2 = x * x + y * y;
+        let radial = 1.0 + ((k3 * r2 + k2) * r2 + k1) * r2;
+        let dx = 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
+        let dy = p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+        [(x * radial + dx) * self.fx + self.cx, (y * radial + dy) * self.fy + self.cy]
     }
 
     /// The head's forward direction in the camera's frame.
@@ -1049,6 +1097,60 @@ pub fn raw_frame(slip: &CamSlip, shape: &CamShape) -> RawFrame {
     }
 }
 
+/// One eye's ellipse frame (its direction in degrees and its pupil ray) into the sums of the fit of direction on 1 and the
+/// pupil ray that continues a frozen eye (EyeballGaze::continuation): x x^T, x y^T and the weight, each kept by CONT_KEEP.
+fn learn_continuation(s: &mut [[f64; 3]; 3], t: &mut [[f64; 2]; 3], w: &mut f64, direction: [f64; 2], ray: [f64; 2]) {
+    let x = [1.0, ray[0], ray[1]];
+    for i in 0..3 {
+        for j in 0..3 {
+            s[i][j] = s[i][j] * CONT_KEEP + x[i] * x[j];
+        }
+        for k in 0..2 {
+            t[i][k] = t[i][k] * CONT_KEEP + x[i] * direction[k];
+        }
+    }
+    *w = *w * CONT_KEEP + 1.0;
+}
+
+/// The gain from the pupil ray to the eye's direction (degrees per degree, as continuation_gain) that the filter's own
+/// eye model gives at a direction (radians) and centre (camera frame, m): the pupil R_PUPIL in front of the centre,
+/// seen through the camera. None where the pupil would be behind the camera or the ray doesn't turn.
+fn model_gain(camera: &Camera, direction: [f64; 2], centre: V3) -> Option<[[f64; 2]; 2]> {
+    let ray = |yaw: f64, pitch: f64| -> Option<[f64; 2]> {
+        let p = add(centre, scale(camera.to_camera(gaze_head(yaw, pitch)), R_PUPIL));
+        (p[2] > 1e-4).then(|| pupil_ray(camera, [p[0] / p[2], p[1] / p[2]]))
+    };
+    let h = 0.5f64.to_radians();
+    let mut d = [[0.0; 2]; 2];
+    for (k, (dy, dp)) in [(h, 0.0), (0.0, h)].into_iter().enumerate() {
+        let (plus, minus) = (ray(direction[0] + dy, direction[1] + dp)?, ray(direction[0] - dy, direction[1] - dp)?);
+        for i in 0..2 {
+            d[i][k] = (plus[i] - minus[i]) / (2.0 * h.to_degrees());
+        }
+    }
+    inverse2(d)
+}
+
+/// A 2x2 matrix's inverse; None when (nearly) singular.
+fn inverse2(m: [[f64; 2]; 2]) -> Option<[[f64; 2]; 2]> {
+    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    (det.abs() > 1e-9).then(|| [[m[1][1] / det, -m[0][1] / det], [-m[1][0] / det, m[0][0] / det]])
+}
+
+/// Whether a learnt gain is plausible against the model's (CONT_GAIN_MIN..CONT_GAIN_MAX): the learnt one taken relative
+/// to the model's (model^-1 learnt) has both singular values within the band and a positive determinant.
+fn plausible_gain(gain: [[f64; 2]; 2], model: [[f64; 2]; 2]) -> bool {
+    let Some(inv) = inverse2(model) else {
+        return false;
+    };
+    let r = [0, 1].map(|i| [0, 1].map(|j| inv[i][0] * gain[0][j] + inv[i][1] * gain[1][j]));
+    let det = r[0][0] * r[1][1] - r[0][1] * r[1][0];
+    let sum = r.iter().flatten().map(|v| v * v).sum::<f64>();
+    let root = (sum * sum - 4.0 * det * det).max(0.0).sqrt();
+    let (small, large) = (((sum - root) / 2.0).max(0.0).sqrt(), ((sum + root) / 2.0).sqrt());
+    det > 0.0 && small >= CONT_GAIN_MIN && large <= CONT_GAIN_MAX
+}
+
 /// Both eyes' filters between samples, fed from eyecam-rec's live values (each new frame once).
 #[derive(Clone, Debug, Default)]
 pub struct EyeballGaze {
@@ -1074,10 +1176,32 @@ pub struct EyeballGaze {
     // What each eye's direction is (eyeball_input), and each eye's last pupil place (pupil_ray, degrees)
     input: EyeballInput,
     ray: [Option<[f64; 2]>; 2],
+    /// Each eye's pupil centre is taken this much less (px, the live file's picture) for eyeball_input "pupil"'s
+    /// direction and its captures (gaze_source "pupil"'s glint-pair correction, glint_pair.rs; zero otherwise). The
+    /// filter and its continuation never see it.
+    pub shift: [[f64; 2]; 2],
+    // Each eye's last pupil place with `shift` taken off (the same as `ray` with no shift)
+    ray_shifted: [Option<[f64; 2]>; 2],
     /// Frames taken per eye, how they went (Update order), and the time they took (ns), for the journal.
     pub frames: [u64; 2],
     pub updates: [[u64; 6]; 2],
     pub busy_ns: u64,
+    // Per eye, for continuing a frozen eye (CONT_MAX_RAY_DEG): the sums of the fit of its direction (degrees) on 1 and
+    // its pupil ray (x x^T, x y^T and the weight, each kept by CONT_KEEP), its last ellipse frame's direction and pupil
+    // ray, and whether it is being continued now
+    cont_s: [[[f64; 3]; 3]; 2],
+    cont_t: [[[f64; 2]; 3]; 2],
+    cont_w: [f64; 2],
+    cont_anchor: [Option<([f64; 2], [f64; 2])>; 2],
+    continued: [bool; 2],
+    // ...and whether its pupil ray went past CONT_MAX_RAY_DEG since its last ellipse frame (not again until it is back
+    // within CONT_RESUME_RAY_DEG), and its last frame's aperture (CONT_MIN_APERTURE)
+    cont_out: [bool; 2],
+    aperture: [f64; 2],
+    // For the eye server's own pupils (stand_in): when each eye's pair last changed, and whether eyecam-rec's pictures
+    // of the eye are turned upright (its last frame's)
+    pairs: Fresh,
+    flipped: [bool; 2],
 }
 
 impl EyeballGaze {
@@ -1096,6 +1220,11 @@ impl EyeballGaze {
         self.input = input;
     }
 
+    /// What each eye's direction is (eyeball_input).
+    pub fn input(&self) -> EyeballInput {
+        self.input
+    }
+
     /// The filters start over (a gap in the samples, the source turned off).
     pub fn restart(&mut self) {
         for filter in &mut self.filters {
@@ -1106,6 +1235,20 @@ impl EyeballGaze {
         self.saccade_at = None;
         self.last_time = None;
         self.used = false;
+        for eye in 0..2 {
+            self.forget_continuation(eye);
+        }
+    }
+
+    /// An eye's continuation state starts over (a restart, or its filter started or re-took its angles: its angles can
+    /// come out another way after that, so neither the gain nor the anchor of before holds).
+    fn forget_continuation(&mut self, eye: usize) {
+        self.cont_s[eye] = [[0.0; 3]; 3];
+        self.cont_t[eye] = [[0.0; 2]; 3];
+        self.cont_w[eye] = 0.0;
+        self.cont_anchor[eye] = None;
+        self.continued[eye] = false;
+        self.cont_out[eye] = false;
     }
 
     /// Not in use: start over if it was.
@@ -1121,6 +1264,7 @@ impl EyeballGaze {
     /// ACCEPTED_FRESH_S); None for both without the calibration.
     pub fn step(&mut self, time: f64, live: Option<&Live>) -> [Option<[f32; 2]>; 2] {
         if self.calibration.is_none() {
+            self.continued = [false; 2];
             return [None; 2];
         }
         if self.last_time.is_some_and(|last| time < last) {
@@ -1137,26 +1281,54 @@ impl EyeballGaze {
         }
         let started = std::time::Instant::now();
         let mut out = [None; 2];
+        let mut normals = [None; 2];
         for eye in 0..2 {
             let camera = &calibration.eyes[eye];
             if let Some((slip, shape)) = live.and_then(|live| live.slip[eye].zip(live.shape[eye]))
                 && self.frame_ns[eye] != Some(slip.time_ns)
             {
                 self.frame_ns[eye] = Some(slip.time_ns);
-                let o = observe(camera, &raw_frame(&slip, &shape));
+                self.aperture[eye] = f64::from(shape.aperture);
+                self.flipped[eye] = shape.flipped;
+                let frame = raw_frame(&slip, &shape);
+                let o = observe(camera, &frame);
                 if let Some(pos) = o.pos {
                     self.ray[eye] = Some(pupil_ray(camera, pos));
+                    // (the pupil centre less the glint-pair shift, in the picture the glints are in: before the flip and
+                    // the lens are undone; with none, the same ray)
+                    let shift = self.shift[eye];
+                    self.ray_shifted[eye] = if shift == [0.0; 2] {
+                        self.ray[eye]
+                    } else {
+                        let moved = RawFrame { pupil: frame.pupil.map(|p| [p[0] - shift[0], p[1] - shift[1]]), ..frame };
+                        observe(camera, &moved).pos.map(|pos| pupil_ray(camera, pos))
+                    };
                 }
                 let retakes = self.filters[eye].retakes;
                 let estimate = self.filters[eye].step(camera, &o);
                 self.frames[eye] += 1;
                 if estimate.is_some_and(|e| e.update == Update::Start) || self.filters[eye].retakes != retakes {
                     self.epochs[eye] = self.epochs[eye].wrapping_add(1);
+                    // (its angles can come out another way now: the continuation's gain and anchor start over)
+                    self.cont_s[eye] = [[0.0; 3]; 3];
+                    self.cont_t[eye] = [[0.0; 2]; 3];
+                    self.cont_w[eye] = 0.0;
+                    self.cont_anchor[eye] = None;
+                    self.cont_out[eye] = false;
                 }
                 if let Some(estimate) = estimate {
                     self.updates[eye][estimate.update as usize] += 1;
                     if matches!(estimate.update, Update::Start | Update::Ellipse) {
                         self.ellipse_at[eye] = Some(time);
+                        // (the frame's own pupil ray, set just above)
+                        let ray = self.ray[eye].filter(|_| o.pos.is_some());
+                        if let (Some(ray), Some([yaw, pitch])) = (ray, self.filters[eye].direction()) {
+                            let direction = [yaw.to_degrees(), pitch.to_degrees()];
+                            let (s, t, w) = (&mut self.cont_s[eye], &mut self.cont_t[eye], &mut self.cont_w[eye]);
+                            learn_continuation(s, t, w, direction, ray);
+                            self.cont_anchor[eye] = Some((direction, ray));
+                            self.cont_out[eye] = false;
+                        }
                     }
                 }
                 self.fresh[eye].note(time, &o, estimate.as_ref());
@@ -1165,18 +1337,86 @@ impl EyeballGaze {
                 }
             }
             out[eye] = match self.input {
-                EyeballInput::Filter => self.filters[eye]
-                    .direction()
-                    .filter(|_| self.fresh[eye].fresh(time))
-                    .map(|[yaw, pitch]| [yaw.to_degrees() as f32, pitch.to_degrees() as f32]),
-                // (the pupil seen within EYE_FRESH_S: its place then, whatever the filter made of the frame)
-                EyeballInput::Pupil => self.ray[eye]
-                    .filter(|_| self.seen(eye, time))
-                    .map(|[yaw, pitch]| [yaw as f32, pitch as f32]),
+                EyeballInput::Filter => {
+                    self.continued[eye] = false;
+                    let normal = self.filters[eye]
+                        .direction()
+                        .filter(|_| self.fresh[eye].fresh(time))
+                        .map(|[yaw, pitch]| [yaw.to_degrees() as f32, pitch.to_degrees() as f32]);
+                    normals[eye] = normal;
+                    // (a frozen eye whose pupil is seen and has moved little since its last ellipse: continued;
+                    // past CONT_MAX_RAY_DEG not again until back within CONT_RESUME_RAY_DEG)
+                    if let Some(moved) = self.ray_moved(eye) {
+                        if moved > CONT_MAX_RAY_DEG {
+                            self.cont_out[eye] = true;
+                        } else if moved <= CONT_RESUME_RAY_DEG {
+                            self.cont_out[eye] = false;
+                        }
+                    }
+                    match self.continuation(eye, time, camera) {
+                        Some(direction) => {
+                            self.continued[eye] = true;
+                            Some(direction.map(|v| v as f32))
+                        }
+                        None => normal,
+                    }
+                }
+                // (the pupil seen within EYE_FRESH_S: its place then, less the shift, whatever the filter made of the
+                // frame)
+                EyeballInput::Pupil => {
+                    self.continued[eye] = false;
+                    self.ray_shifted[eye].filter(|_| self.seen(eye, time)).map(|[yaw, pitch]| [yaw as f32, pitch as f32])
+                }
             };
+        }
+        // A continued eye only stands in where the other eye has no ellipse reading of its own: with the other one going
+        // by its ellipse, it is left out (frozen, as before), and pupil.rs takes the other eye with the difference. (The
+        // 2026-11-29 run: a continued eye was a median 10 degrees off the other eye's ellipse reading plus the
+        // difference, where two eyes by their ellipse are 1.9 off each other.)
+        if self.input == EyeballInput::Filter {
+            let trusted = self.trusted(time);
+            for eye in 0..2 {
+                let other = 1 - eye;
+                let other_own = out[other].is_some() && !self.continued[other] && !self.filters[other].frozen();
+                if self.continued[eye] && other_own && trusted[other] {
+                    self.continued[eye] = false;
+                    out[eye] = normals[eye];
+                }
+            }
         }
         self.busy_ns += started.elapsed().as_nanos() as u64;
         out
+    }
+
+    /// With eyeball_input "pupil", after `step` for the same sample: the pupil place (degrees, `shift` taken off, as
+    /// step's) from the eye server's own pupil for each eye whose pupil eyecam-rec hasn't seen within EYE_FRESH_S; None
+    /// for the others. `extra` is the eye server's estimate_extra: its 0/1 (left) and 2/3 (right) are the pupil centre in
+    /// the same camera's undistorted normalised coordinates (within a few pixels of eyecam-rec's in recordings, through
+    /// the factory calibration as it is), so an eye whose pupil eyecam-rec's own checks turn down (in the dark, at the
+    /// picture's edge, partly hidden) goes on by the map, the centre and the slip correction it has. Only while
+    /// eyecam-rec runs and doesn't read the eye closed, and while the pair is fresh (pupil.rs FRESH_S).
+    pub fn stand_in(&mut self, time: f64, extra: &[f32; 8], live: Option<&Live>) -> [Option<[f32; 2]>; 2] {
+        let pairs = self.pairs.update(time, extra);
+        let (Some(calibration), Some(live), EyeballInput::Pupil) = (&self.calibration, live.filter(|live| live.live), self.input)
+        else {
+            return [None; 2];
+        };
+        [0, 1].map(|eye| {
+            let closed = live.fresh[eye] && live.eyes[eye].closed;
+            let pair = pairs[eye].filter(|_| !closed && !self.seen(eye, time))?;
+            let camera = &calibration.eyes[eye];
+            let mut pos = pair.map(f64::from);
+            let shift = self.shift[eye];
+            if shift != [0.0; 2] {
+                // (to the picture the glints are in, the shift off, and back, as step's)
+                let [u, v] = camera.distort(pos);
+                let v = if self.flipped[eye] { camera.rows - 1.0 - v } else { v };
+                let (u, v) = (u - shift[0], v - shift[1]);
+                pos = camera.undistort(u, if self.flipped[eye] { camera.rows - 1.0 - v } else { v });
+            }
+            let ray = pupil_ray(camera, pos);
+            ray.iter().all(|v| v.is_finite()).then_some(ray.map(|v| v as f32))
+        })
     }
 
     /// What the eyeball source does now, for status.json's "eyeball" (with gaze_source "eyeball"): "in_use", or why it
@@ -1211,16 +1451,63 @@ impl EyeballGaze {
         }
     }
 
+    /// The learnt gain from the pupil ray to the eye's direction ([[d yaw / d ray yaw, d yaw / d ray pitch], [d pitch /
+    /// ...]]) once there are CONT_MIN_WEIGHT of ellipse frames spread CONT_MIN_RAY_SD_DEG, and only while it is plausible
+    /// against the filter's own model (CONT_GAIN_MIN..CONT_GAIN_MAX); None otherwise.
+    fn continuation_gain(&self, eye: usize, camera: &Camera) -> Option<[[f64; 2]; 2]> {
+        let (a, t, w) = (self.cont_s[eye], self.cont_t[eye], self.cont_w[eye]);
+        if w < CONT_MIN_WEIGHT {
+            return None;
+        }
+        let spread = |k: usize| (a[k][k] / w - (a[0][k] / w).powi(2)).max(0.0).sqrt();
+        if spread(1) < CONT_MIN_RAY_SD_DEG || spread(2) < CONT_MIN_RAY_SD_DEG {
+            return None;
+        }
+        let yaw = crate::eyeball_map::solve3(a, [t[0][0], t[1][0], t[2][0]])?;
+        let pitch = crate::eyeball_map::solve3(a, [t[0][1], t[1][1], t[2][1]])?;
+        let gain = [[yaw[1], yaw[2]], [pitch[1], pitch[2]]];
+        let filter = &self.filters[eye];
+        let model = model_gain(camera, filter.direction()?, scale(filter.centre_mm()?.0, 1e-3))?;
+        plausible_gain(gain, model).then_some(gain)
+    }
+
+    /// How far the eye's pupil ray is from its last ellipse frame's (degrees), when both are known.
+    fn ray_moved(&self, eye: usize) -> Option<f64> {
+        let ((_, ray0), ray) = (self.cont_anchor[eye]?, self.ray[eye]?);
+        Some((ray[0] - ray0[0]).hypot(ray[1] - ray0[1]))
+    }
+
+    /// A frozen eye's direction continued from its pupil (degrees; CONT_MAX_RAY_DEG): None unless the eye is frozen, its
+    /// pupil seen, its lids apart (CONT_MIN_APERTURE; an unknown aperture doesn't stop it), the gain learnt and
+    /// plausible, and the pupil ray within CONT_MAX_RAY_DEG of its last ellipse frame's (CONT_RESUME_RAY_DEG once it
+    /// has gone past). `step` still leaves it out while the other eye goes by its ellipse.
+    fn continuation(&self, eye: usize, time: f64, camera: &Camera) -> Option<[f64; 2]> {
+        if !self.filters[eye].frozen() || !self.seen(eye, time) || self.cont_out[eye] {
+            return None;
+        }
+        if self.aperture[eye] < CONT_MIN_APERTURE {
+            return None;
+        }
+        let ((direction, ray0), ray) = (self.cont_anchor[eye]?, self.ray[eye]?);
+        let gain = self.continuation_gain(eye, camera)?;
+        let d = [ray[0] - ray0[0], ray[1] - ray0[1]];
+        if d[0].hypot(d[1]) > CONT_MAX_RAY_DEG {
+            return None;
+        }
+        Some([0, 1].map(|k| direction[k] + gain[k][0] * d[0] + gain[k][1] * d[1]))
+    }
+
     /// Whether an eye's pupil was seen within EYE_FRESH_S of `time`.
     fn seen(&self, eye: usize, time: f64) -> bool {
         self.fresh[eye].seen.is_some_and(|seen| time - seen <= EYE_FRESH_S)
     }
 
-    /// Whether each eye is frozen (EyeFilter::frozen): not to be used for the sent gaze (pupil.rs step_eyes). Never with
-    /// eyeball_input "pupil": its place is the frame's own.
+    /// Whether each eye is frozen (EyeFilter::frozen) and not continued from its pupil (CONT_MAX_RAY_DEG): not to be used
+    /// for the sent gaze (pupil.rs step_eyes). A continued eye stays untrusted (trusted: no ellipse lately), so neither
+    /// difference is learnt from it. Never with eyeball_input "pupil": its place is the frame's own.
     pub fn frozen(&self) -> [bool; 2] {
         match self.input {
-            EyeballInput::Filter => self.filters.each_ref().map(EyeFilter::frozen),
+            EyeballInput::Filter => [0, 1].map(|e| self.filters[e].frozen() && !self.continued[e]),
             EyeballInput::Pupil => [false; 2],
         }
     }
@@ -1233,6 +1520,7 @@ impl EyeballGaze {
     /// before and after) moved 3.3 degrees across a start mid-fit. The eye fit's dots must not mix them
     /// (eyeball_map.rs MapStore::capture_done).
     /// With eyeball_input "pupil" always 0: the filter's runs don't come into the direction.
+    #[cfg(test)]
     pub fn epochs(&self) -> [u32; 2] {
         match self.input {
             EyeballInput::Filter => self.epochs,
@@ -1240,29 +1528,69 @@ impl EyeballGaze {
         }
     }
 
+    /// Each eye's filter's starts and re-takes so far, whatever eyeball_input says (epochs is for the input in use):
+    /// for the filter's own map, which a whole fit makes with either input.
+    pub fn filter_epochs(&self) -> [u32; 2] {
+        self.epochs
+    }
+
+    /// Each eye's direction from its filter as the filter's map takes it, whatever eyeball_input says: while fresh,
+    /// settled, and neither frozen nor continued (settled_only with eyeball_input "filter", without the continuation).
+    /// None for both without the calibration.
+    pub fn filter_settled(&self, time: f64) -> [Option<[f32; 2]>; 2] {
+        if self.calibration.is_none() {
+            return [None; 2];
+        }
+        [0, 1].map(|eye| {
+            let filter = &self.filters[eye];
+            let own = filter.settled() && !filter.frozen() && !self.continued[eye] && self.fresh[eye].fresh(time);
+            filter.direction().filter(|_| own).map(|[yaw, pitch]| [yaw.to_degrees() as f32, pitch.to_degrees() as f32])
+        })
+    }
+
+    /// Each eye's pupil place less `shift` (degrees) as the pupil's map takes it, whatever eyeball_input says: while its
+    /// pupil was seen within EYE_FRESH_S. None for both without the calibration.
+    pub fn pupil_rays(&self, time: f64) -> [Option<[f32; 2]>; 2] {
+        if self.calibration.is_none() {
+            return [None; 2];
+        }
+        [0, 1].map(|eye| {
+            self.ray_shifted[eye].filter(|_| self.seen(eye, time)).map(|[yaw, pitch]| [yaw as f32, pitch as f32])
+        })
+    }
+
     /// Each filter's re-takes (for the journal).
     pub fn retakes(&self) -> [u32; 2] {
         self.filters.each_ref().map(|filter| filter.retakes)
     }
 
-    /// The directions `step` gave, kept only for eyes whose filter has settled (EyeFilter::settled): what the eye
-    /// fit's captures may count.
-    /// With eyeball_input "pupil" every one: there is nothing to settle.
+    /// The directions `step` gave, kept only for eyes whose filter has settled (EyeFilter::settled) and that go by the
+    /// filter itself (neither frozen nor continued from the pupil, CONT_MAX_RAY_DEG): what the eye fit's captures may
+    /// count. With eyeball_input "pupil" every one: there is nothing to settle.
     pub fn settled_only(&self, eyes: [Option<[f32; 2]>; 2]) -> [Option<[f32; 2]>; 2] {
         match self.input {
-            EyeballInput::Filter => [0, 1].map(|eye| eyes[eye].filter(|_| self.filters[eye].settled())),
+            EyeballInput::Filter => [0, 1].map(|eye| {
+                let own = self.filters[eye].settled() && !self.filters[eye].frozen() && !self.continued[eye];
+                eyes[eye].filter(|_| own)
+            }),
             EyeballInput::Pupil => eyes,
         }
     }
 
     /// Each eye's centre now, for the journal: where it is (mm, camera frame), how sure (standard deviations, mm),
-    /// how many ellipse updates since the start or last re-take, and whether it counts for the eye fit.
+    /// how many ellipse updates since the start or last re-take (and how long ago the last one was, from
+    /// CENTRE_STALE_S on: without the pupil's ellipse the centre stands where it was and cannot settle), and whether it
+    /// counts for the eye fit.
     pub fn centre_line(&self) -> String {
         let eye = |e: usize| {
             let filter = &self.filters[e];
+            let stale = match (self.now, self.ellipse_at[e]) {
+                (Some(now), Some(at)) if now - at >= CENTRE_STALE_S => format!(", the last {:.0} s ago", now - at),
+                _ => String::new(),
+            };
             match filter.centre_mm() {
                 Some((c, sd)) => format!(
-                    "{} ({:.1}, {:.1}, {:.1}) mm, sd ({:.2}, {:.2}, {:.2}), {} ellipse frames{}",
+                    "{} ({:.1}, {:.1}, {:.1}) mm, sd ({:.2}, {:.2}, {:.2}), {} ellipse frames{stale}{}",
                     ["L", "R"][e],
                     c[0],
                     c[1],
@@ -2108,7 +2436,7 @@ pub mod tests {
     }
 
     /// A live file's values for one eye frame (glint and shape parts).
-    fn live_frame(c: &Camera, time_ns: u64, yaw: f64) -> (CamSlip, CamShape) {
+    pub(crate) fn live_frame(c: &Camera, time_ns: u64, yaw: f64) -> (CamSlip, CamShape) {
         let f = seen(c, eye_at(c), yaw, 0.0, time_ns as f64 / 1e9);
         let slip = CamSlip { time_ns, pupil: f.pupil.map(|p| p.map(|v| v as f32)), ..CamSlip::default() };
         let shape = CamShape {
@@ -2140,7 +2468,7 @@ pub mod tests {
         live.shape = [Some(shape), None];
         gaze.step(0.1, Some(&live));
         assert_eq!(gaze.state(), "no_map");
-        let map = EyeMap { yaw: [0.0, 1.0, 0.0], pitch: [0.0, 0.0, 1.0], center: [0.0; 2], quad: [[0.0; 3]; 2], bounds: None };
+        let map = EyeMap { input_center: [0.0; 2], yaw: [0.0, 1.0, 0.0], pitch: [0.0, 0.0, 1.0], center: [0.0; 2], quad: [[0.0; 3]; 2], bounds: None };
         gaze.maps = Some([map, map]);
         assert_eq!(gaze.state(), "in_use");
         // The shape gone (eyecam-rec stopped, or one without the shape part): in use for CAMERA_GONE_S, then no camera
@@ -2187,6 +2515,326 @@ pub mod tests {
         // Back to the filter: its angles (a turn of the eye seen as the filter reads it, not the ray)
         gaze.set_input(EyeballInput::Filter);
         assert!(gaze.epochs()[0] >= 1);
+    }
+
+    #[test]
+    fn distort_undoes_undistort() {
+        let c = camera();
+        for (u, v) in [(200.0, 200.0), (120.0, 260.0), (300.0, 90.0), (60.0, 340.0)] {
+            let [a, b] = c.distort(c.undistort(u, v));
+            assert!((a - u).abs() < 0.05 && (b - v).abs() < 0.05, "{u} {v}: {a} {b}");
+        }
+    }
+
+    #[test]
+    fn the_eye_servers_own_pupil_gives_the_same_place_while_eyecam_rec_sees_none() {
+        let c = camera();
+        // (the right eye's picture turned upright, as the left's is on the headset; each with a slip correction)
+        let upright = |v: f32| (c.rows - 1.0) as f32 - v;
+        let run = |extra_of: &dyn Fn([f64; 2], u64) -> [f32; 2], change: &dyn Fn(u64, &mut Live), input: EyeballInput| {
+            let mut gaze = EyeballGaze::default();
+            gaze.set_calibration(Some(Calibration { eyes: [c.clone(), c.clone()] }));
+            gaze.set_input(input);
+            gaze.shift = [[6.0, -9.0], [-4.0, 25.0]];
+            let mut out = Vec::new();
+            for k in 0..60u64 {
+                let time = k as f64 / 90.0;
+                let yaw = 6.0 + 0.02 * k as f64;
+                let (mut slip, shape) = live_frame(&c, 1_000_000_000 + k * 11_111_111, yaw);
+                let place = slip.pupil.map(|p| c.undistort(f64::from(p[0]), f64::from(p[1]))).unwrap();
+                let mut live = crate::tests::camera(0.75, 0.0);
+                live.slip[0] = Some(slip);
+                live.shape[0] = Some(shape);
+                slip.pupil = slip.pupil.map(|p| [p[0], upright(p[1])]);
+                live.slip[1] = Some(slip);
+                live.shape[1] = Some(CamShape { flipped: true, ..shape });
+                change(k, &mut live);
+                let own = gaze.step(time, Some(&live));
+                let pair = extra_of(place, k);
+                let extra = [pair[0], pair[1], pair[0], pair[1], 0.0, 0.0, 0.0, 0.0];
+                out.push((own, gaze.stand_in(time, &extra, Some(&live)), gaze.pupil_rays(time)));
+            }
+            out
+        };
+        let same = |place: [f64; 2], _: u64| place.map(|v| v as f32);
+        let blind = |k: u64, live: &mut Live| {
+            if k >= 30 {
+                live.slip = live.slip.map(|slip| slip.map(|slip| CamSlip { pupil: None, ..slip }));
+            }
+        };
+        // Seen: never (nor for EYE_FRESH_S after)
+        let seen = run(&same, &|_, _| {}, EyeballInput::Pupil);
+        assert!(seen.iter().all(|(own, stand_in, _)| own.iter().all(Option::is_some) && *stand_in == [None; 2]));
+        // Not seen from frame 30 on: the place eyecam-rec's own pupil would have given, slip correction and all
+        let out = run(&same, &blind, EyeballInput::Pupil);
+        assert!(out[..43].iter().all(|(_, stand_in, _)| *stand_in == [None; 2]));
+        for k in 45..60 {
+            let (own, stand_in, _) = out[k];
+            assert_eq!(own, [None; 2]);
+            for eye in 0..2 {
+                let (got, want) = (stand_in[eye].expect("a place"), seen[k].0[eye].unwrap());
+                assert!((got[0] - want[0]).abs() < 0.02 && (got[1] - want[1]).abs() < 0.02, "{k} {eye}: {got:?} {want:?}");
+            }
+        }
+        let none = |out: Vec<([Option<[f32; 2]>; 2], [Option<[f32; 2]>; 2], [Option<[f32; 2]>; 2])>| {
+            out.iter().all(|(_, stand_in, _)| *stand_in == [None; 2])
+        };
+        // Not with a pair the eye server only repeats, an eye eyecam-rec reads closed, eyecam-rec stopped, or the filter
+        assert!(none(run(&|_, _| [0.1, 0.1], &blind, EyeballInput::Pupil)));
+        let closed = |k: u64, live: &mut Live| {
+            blind(k, live);
+            live.eyes.iter_mut().for_each(|eye| eye.closed = k >= 30);
+        };
+        assert!(none(run(&same, &closed, EyeballInput::Pupil)));
+        let stopped = |k: u64, live: &mut Live| {
+            blind(k, live);
+            live.live = k < 30;
+        };
+        assert!(none(run(&same, &stopped, EyeballInput::Pupil)));
+        assert!(none(run(&same, &blind, EyeballInput::Filter)));
+    }
+
+    #[test]
+    fn a_frozen_eye_is_continued_from_its_pupil_while_it_has_moved_little_and_stays_untrusted() {
+        let c = camera();
+        let mut gaze = EyeballGaze::default();
+        gaze.set_calibration(Some(Calibration { eyes: [c.clone(), c.clone()] }));
+        let mut live = crate::tests::camera(0.75, 0.0);
+        let mut k = 0u64;
+        // One frame of the left eye looking (yaw, pitch) degrees, its outline `vis` seen (below VIS_MIN: no ellipse)
+        let mut feed = |gaze: &mut EyeballGaze, yaw: f64, pitch: f64, vis: f32| {
+            k += 1;
+            let t = k as f64 / 90.0;
+            let f = seen(&c, eye_at(&c), yaw, pitch, t);
+            let slip = CamSlip { time_ns: (t * 1e9) as u64, pupil: f.pupil.map(|p| p.map(|v| v as f32)), ..CamSlip::default() };
+            let shape = CamShape { a: f.a as f32, b: f.b as f32, angle_deg: f.angle_deg as f32, vis, aperture: 2.0, flipped: false };
+            live.slip = [Some(slip), None];
+            live.shape = [Some(shape), None];
+            (t, gaze.step(t, Some(&live))[0])
+        };
+        // Looking about by the ellipse for 10 s: the filter settles and the gain is learnt
+        for i in 0..900 {
+            let a = i as f64 / 90.0;
+            feed(&mut gaze, 12.0 * (0.7 * a).sin(), 9.0 * (1.1 * a).cos(), 1.0);
+        }
+        for _ in 0..90 {
+            feed(&mut gaze, 4.0, 2.0, 1.0);
+        }
+        let (_, stuck) = feed(&mut gaze, 4.0, 2.0, 1.0);
+        let stuck = stuck.unwrap();
+        // The outline hidden (85% seen): frozen after FROZEN_S; meanwhile the eye turns 1.5 degrees right, the pupil ray
+        // moving well within CONT_MAX_RAY_DEG: continued from the pupil, not frozen, not trusted
+        let n = (FROZEN_S * 90.0).ceil() as usize + 30;
+        let mut last = (0.0, None);
+        for i in 0..n {
+            last = feed(&mut gaze, 4.0 + 1.5 * (i as f64 / n as f64).min(1.0), 2.0, 0.85);
+        }
+        for _ in 0..20 {
+            last = feed(&mut gaze, 5.5, 2.0, 0.85);
+        }
+        assert!(gaze.filters[0].frozen(), "the filter itself is frozen");
+        assert!(gaze.continued[0]);
+        assert_eq!(gaze.frozen(), [false, false]);
+        assert_eq!(gaze.trusted(last.0), [false, false]);
+        let continued = last.1.unwrap();
+        // ...and it doesn't count for the eye fit's captures, even with its filter's centre settled
+        gaze.filters[0].ellipse_frames = SETTLED_ELLIPSE_FRAMES;
+        (gaze.filters[0].p[4][4], gaze.filters[0].p[5][5]) = (0.0, 0.0);
+        assert!(gaze.filters[0].settled());
+        assert_eq!(gaze.settled_only([last.1, None]), [None, None]);
+        // ...where the eye looks: the filter's own reading there once the outline is back, not where it froze
+        let mut back = None;
+        for _ in 0..90 {
+            back = feed(&mut gaze, 5.5, 2.0, 1.0).1;
+        }
+        let back = back.unwrap();
+        let off = |a: [f32; 2], b: [f32; 2]| f64::from((a[0] - b[0]).hypot(a[1] - b[1]));
+        assert!(off(continued, back) < 0.5, "continued {continued:?}, by the ellipse {back:?}");
+        assert!(off(stuck, back) > 1.0, "stuck {stuck:?}, by the ellipse {back:?}");
+        // Hidden again, and the eye goes 12 degrees right (to a corner): past CONT_MAX_RAY_DEG it counts as frozen as
+        // before (pupil.rs then uses the other eye, or the eye server's)
+        for i in 0..n + 60 {
+            feed(&mut gaze, 5.5 + 12.0 * (i as f64 / 30.0).min(1.0), 2.0, 0.85);
+        }
+        assert!(gaze.filters[0].frozen());
+        assert!(!gaze.continued[0]);
+        assert_eq!(gaze.frozen(), [true, false]);
+        // (a frozen eye doesn't count for the captures either, settled or not)
+        let (_, frozen_out) = feed(&mut gaze, 17.5, 2.0, 0.85);
+        gaze.filters[0].ellipse_frames = SETTLED_ELLIPSE_FRAMES;
+        (gaze.filters[0].p[4][4], gaze.filters[0].p[5][5]) = (0.0, 0.0);
+        assert!(gaze.filters[0].settled() && gaze.filters[0].frozen());
+        assert_eq!(gaze.settled_only([frozen_out.or(Some([0.0; 2])), None]), [None, None]);
+    }
+
+    /// One sample with each eye's frame (yaw, pitch, outline vis, aperture), or none for that eye; frame k.
+    fn feed_eyes(gaze: &mut EyeballGaze, c: &Camera, k: u64, eyes: [Option<(f64, f64, f32, f32)>; 2]) -> (f64, [Option<[f32; 2]>; 2]) {
+        let t = k as f64 / 90.0;
+        let mut live = crate::tests::camera(0.75, 0.0);
+        for (eye, frame) in eyes.iter().enumerate() {
+            if let Some((yaw, pitch, vis, aperture)) = *frame {
+                let f = seen(c, eye_at(c), yaw, pitch, t);
+                let pupil = f.pupil.map(|p| p.map(|v| v as f32));
+                live.slip[eye] = Some(CamSlip { time_ns: (t * 1e9) as u64, pupil, ..CamSlip::default() });
+                let (a, b, angle_deg) = (f.a as f32, f.b as f32, f.angle_deg as f32);
+                live.shape[eye] = Some(CamShape { a, b, angle_deg, vis, aperture, flipped: false });
+            } else {
+                live.slip[eye] = None;
+                live.shape[eye] = None;
+            }
+        }
+        (t, gaze.step(t, Some(&live)))
+    }
+
+    /// An eyeball source whose left eye (and the right with `both`) looked about by its ellipse for 10 s and rests at
+    /// 4 / 2 degrees; returns it and the next frame number.
+    fn looked_about(c: &Camera, both: bool) -> (EyeballGaze, u64) {
+        let mut gaze = EyeballGaze::default();
+        gaze.set_calibration(Some(Calibration { eyes: [c.clone(), c.clone()] }));
+        let mut k = 0;
+        for i in 0..990u64 {
+            let a = i as f64 / 90.0;
+            let (yaw, pitch) = if i < 900 { (12.0 * (0.7 * a).sin(), 9.0 * (1.1 * a).cos()) } else { (4.0, 2.0) };
+            k += 1;
+            feed_eyes(&mut gaze, c, k, [Some((yaw, pitch, 1.0, 2.0)), both.then_some((yaw, pitch, 1.0, 2.0))]);
+        }
+        (gaze, k)
+    }
+
+    /// Frames of the left eye with its outline hidden (85% seen) at `yaw`, `n` of them; the right eye as given.
+    fn hidden_for(gaze: &mut EyeballGaze, c: &Camera, k: &mut u64, n: usize, yaw: f64, aperture: f32, right: Option<(f64, f64, f32, f32)>) {
+        for _ in 0..n {
+            *k += 1;
+            feed_eyes(gaze, c, *k, [Some((yaw, 2.0, 0.85, aperture)), right]);
+        }
+    }
+
+    #[test]
+    fn the_continuation_starts_over_on_a_restart_and_when_its_eyes_filter_starts_or_re_takes() {
+        let c = camera();
+        let (mut gaze, mut k) = looked_about(&c, false);
+        assert!(gaze.cont_w[0] > CONT_MIN_WEIGHT && gaze.cont_anchor[0].is_some());
+        // A restart: nothing kept, so a freeze right after is not continued from the gain of before
+        gaze.restart();
+        assert_eq!((gaze.cont_w, gaze.cont_anchor, gaze.continued, gaze.cont_out), ([0.0; 2], [None; 2], [false; 2], [false; 2]));
+        assert!(gaze.cont_s[0].iter().flatten().all(|v| *v == 0.0) && gaze.cont_t[0].iter().flatten().all(|v| *v == 0.0));
+        // The eye's filter starting over (a new epoch): its sums start again from that frame
+        let (mut gaze, _) = looked_about(&c, false);
+        let epoch = gaze.epochs()[0];
+        gaze.filters[0].reset();
+        k += 1;
+        feed_eyes(&mut gaze, &c, k + 2000, [Some((4.0, 2.0, 1.0, 2.0)), None]);
+        assert_eq!(gaze.epochs()[0], epoch + 1);
+        assert_eq!(gaze.cont_w[0], 1.0);
+        // ...so a freeze soon after is not continued (too few ellipse frames for a gain)
+        let mut k = k + 2000;
+        hidden_for(&mut gaze, &c, &mut k, (FROZEN_S * 90.0) as usize + 30, 4.5, 2.0, None);
+        assert!(gaze.filters[0].frozen() && !gaze.continued[0]);
+    }
+
+    #[test]
+    fn a_continuation_gain_needs_the_pupil_spread_and_a_size_near_the_eye_models() {
+        let c = camera();
+        // Learnt while the eye hardly moved: no gain, no continuation
+        let mut gaze = EyeballGaze::default();
+        gaze.set_calibration(Some(Calibration { eyes: [c.clone(), c.clone()] }));
+        let mut k = 0;
+        for _ in 0..900 {
+            k += 1;
+            feed_eyes(&mut gaze, &c, k, [Some((4.0, 2.0, 1.0, 2.0)), None]);
+        }
+        assert!(gaze.cont_w[0] > CONT_MIN_WEIGHT);
+        assert_eq!(gaze.continuation_gain(0, &c), None);
+        hidden_for(&mut gaze, &c, &mut k, (FROZEN_S * 90.0) as usize + 30, 4.5, 2.0, None);
+        assert!(gaze.filters[0].frozen() && !gaze.continued[0]);
+        // A gain just like the model's but learnt over a pupil ray spread 0.3 degrees (below CONT_MIN_RAY_SD_DEG): none;
+        // the same spread 3 degrees: that gain
+        let (mut gaze, _) = looked_about(&c, false);
+        let filter = &gaze.filters[0];
+        let model = model_gain(&c, filter.direction().unwrap(), scale(filter.centre_mm().unwrap().0, 1e-3)).unwrap();
+        for (spread, wanted) in [(0.3, false), (3.0, true)] {
+            let (mut sums, mut cross, mut weight) = ([[0.0; 3]; 3], [[0.0; 2]; 3], 0.0);
+            for i in 0..600 {
+                let a = i as f64 * 0.37;
+                let ray = [10.0 + spread * a.sin(), -5.0 + spread * (1.3 * a).cos()];
+                let direction = [0, 1].map(|r| model[r][0] * ray[0] + model[r][1] * ray[1]);
+                learn_continuation(&mut sums, &mut cross, &mut weight, direction, ray);
+            }
+            (gaze.cont_s[0], gaze.cont_t[0], gaze.cont_w[0]) = (sums, cross, weight);
+            assert_eq!(gaze.continuation_gain(0, &c).is_some(), wanted, "spread {spread}");
+        }
+        // Learnt looking about: a gain near the model's
+        let (gaze, _) = looked_about(&c, false);
+        let gain = gaze.continuation_gain(0, &c).expect("a gain");
+        let filter = &gaze.filters[0];
+        let model = model_gain(&c, filter.direction().unwrap(), scale(filter.centre_mm().unwrap().0, 1e-3)).unwrap();
+        assert!(plausible_gain(gain, model), "{gain:?} {model:?}");
+        // ...but not one 20 times the model's, nor a mirrored one, nor one far below it
+        let times = |m: [[f64; 2]; 2], f: [f64; 2]| [[m[0][0] * f[0], m[0][1] * f[1]], [m[1][0] * f[0], m[1][1] * f[1]]];
+        assert!(!plausible_gain(times(model, [20.0, 20.0]), model));
+        assert!(!plausible_gain(times(model, [-1.0, 1.0]), model));
+        assert!(!plausible_gain(times(model, [0.2, 0.2]), model));
+        assert!(plausible_gain(times(model, [2.5, 2.5]), model));
+    }
+
+    #[test]
+    fn a_continued_eye_stays_out_once_past_the_limit_until_back_well_within_it() {
+        let c = camera();
+        let (mut gaze, mut k) = looked_about(&c, false);
+        hidden_for(&mut gaze, &c, &mut k, (FROZEN_S * 90.0) as usize + 10, 4.0, 2.0, None);
+        assert!(gaze.continued[0]);
+        // Out past CONT_MAX_RAY_DEG...
+        let mut yaw = 4.0;
+        while gaze.ray_moved(0).unwrap() <= CONT_MAX_RAY_DEG + 0.2 {
+            yaw += 0.05;
+            hidden_for(&mut gaze, &c, &mut k, 1, yaw, 2.0, None);
+        }
+        assert!(!gaze.continued[0] && gaze.cont_out[0]);
+        // ...back just within it: still out (no going in and out at the limit)...
+        while gaze.ray_moved(0).unwrap() > (CONT_MAX_RAY_DEG + CONT_RESUME_RAY_DEG) / 2.0 {
+            yaw -= 0.05;
+            hidden_for(&mut gaze, &c, &mut k, 1, yaw, 2.0, None);
+        }
+        hidden_for(&mut gaze, &c, &mut k, 10, yaw, 2.0, None);
+        assert!(!gaze.continued[0], "moved {:?}", gaze.ray_moved(0));
+        // ...and continued again only within CONT_RESUME_RAY_DEG
+        while gaze.ray_moved(0).unwrap() > CONT_RESUME_RAY_DEG - 0.2 {
+            yaw -= 0.05;
+            hidden_for(&mut gaze, &c, &mut k, 1, yaw, 2.0, None);
+        }
+        hidden_for(&mut gaze, &c, &mut k, 2, yaw, 2.0, None);
+        assert!(gaze.continued[0], "moved {:?}", gaze.ray_moved(0));
+    }
+
+    #[test]
+    fn a_frozen_eye_is_continued_only_with_its_lids_apart_and_the_other_eye_without_its_own_ellipse() {
+        let c = camera();
+        let n = (FROZEN_S * 90.0) as usize + 30;
+        // The lids near together (1.0, below CONT_MIN_APERTURE): frozen, not continued
+        let (mut gaze, mut k) = looked_about(&c, false);
+        hidden_for(&mut gaze, &c, &mut k, n, 4.5, 1.0, None);
+        assert!(gaze.filters[0].frozen() && !gaze.continued[0]);
+        assert_eq!(gaze.frozen(), [true, false]);
+        // The other eye by its ellipse: the frozen one is left out (pupil.rs then takes the other eye)...
+        let (mut gaze, mut k) = looked_about(&c, true);
+        hidden_for(&mut gaze, &c, &mut k, n, 4.5, 2.0, Some((4.5, 2.0, 1.0, 2.0)));
+        assert!(gaze.filters[0].frozen() && !gaze.continued[0]);
+        assert_eq!(gaze.frozen(), [true, false]);
+        // ...and continued once the other eye has no ellipse either (gone, or frozen itself; past its freshness)
+        hidden_for(&mut gaze, &c, &mut k, 30, 4.5, 2.0, None);
+        assert!(gaze.continued[0]);
+        assert_eq!(gaze.frozen(), [false, false]);
+    }
+
+    #[test]
+    fn without_a_calibration_no_eye_counts_as_continued() {
+        let c = camera();
+        let (mut gaze, mut k) = looked_about(&c, false);
+        hidden_for(&mut gaze, &c, &mut k, (FROZEN_S * 90.0) as usize + 10, 4.0, 2.0, None);
+        assert!(gaze.continued[0]);
+        gaze.calibration = None;
+        assert_eq!(gaze.step(k as f64 / 90.0 + 0.01, None), [None; 2]);
+        assert_eq!(gaze.continued, [false; 2]);
     }
 
     #[test]
@@ -2248,6 +2896,63 @@ pub mod tests {
         // Time going back starts over
         gaze.step(0.0, Some(&live));
         assert!(!gaze.filters[0].started());
+    }
+
+    #[test]
+    fn the_centre_line_says_when_the_last_ellipse_frame_was_long_ago() {
+        let mut gaze = EyeballGaze::default();
+        gaze.filters[0].x = Some([0.0; N]);
+        gaze.ellipse_at[0] = Some(100.0);
+        gaze.now = Some(100.0 + CENTRE_STALE_S - 0.1);
+        let line = gaze.centre_line();
+        assert!(line.starts_with("Eyeball centre: L (0.0, 0.0, 0.0) mm, sd (0.00, 0.00, 0.00), 0 ellipse frames (not"), "{line}");
+        assert!(line.ends_with("; R not started"), "{line}");
+        // No ellipse frame for minutes (eyecam-rec finding no pupil): said, so the count isn't taken for a live one
+        gaze.now = Some(712.4);
+        let line = gaze.centre_line();
+        assert!(line.starts_with("Eyeball centre: L (0.0, 0.0, 0.0) mm, sd (0.00, 0.00, 0.00), 0 ellipse frames, the last \
+                                  612 s ago (not settled"), "{line}");
+    }
+
+    #[test]
+    fn the_slip_shift_moves_only_the_pupils_place_never_the_filter() {
+        // The same frames through three: no shift, and a shift (gaze_source "pupil"'s glint-pair correction) with the
+        // filter as the input, then with the pupil
+        let c = camera();
+        let run = |shift: [[f64; 2]; 2], input: EyeballInput| {
+            let mut gaze = EyeballGaze::default();
+            gaze.set_calibration(Some(Calibration { eyes: [c.clone(), c.clone()] }));
+            gaze.set_input(input);
+            gaze.shift = shift;
+            let mut live = crate::tests::camera(0.75, 0.0);
+            let mut outs = Vec::new();
+            for k in 0..200u64 {
+                let time = k as f64 / 90.0;
+                let (slip, shape) = live_frame(&c, 1_000_000_000 + k * 11_111_111, 10.0 + (k % 20) as f64 * 0.5);
+                live.slip = [Some(slip), Some(slip)];
+                live.shape = [Some(shape), Some(shape)];
+                let out = gaze.step(time, Some(&live));
+                outs.push((out, gaze.filter_settled(time), gaze.pupil_rays(time), gaze.trusted(time)));
+            }
+            (outs, gaze.epochs(), gaze.filter_epochs(), gaze.state())
+        };
+        let shift = [[4.0, -3.0], [0.0, 6.0]];
+        let plain = run([[0.0; 2]; 2], EyeballInput::Filter);
+        let shifted = run(shift, EyeballInput::Filter);
+        // The filter's directions, settled or not, its trust, epochs and state: exactly the same
+        let filter_side = |r: &(Vec<_>, [u32; 2], [u32; 2], &str)| {
+            (r.0.iter().map(|(out, settled, _, trusted)| (*out, *settled, *trusted)).collect::<Vec<_>>(), r.1, r.2, r.3.to_owned())
+        };
+        assert_eq!(filter_side(&plain), filter_side(&shifted));
+        // The pupil's places: moved by the shift (the left eye's whole picture moved 4 px right, 3 up; the right one 6 down)
+        let (_, _, rays, _) = plain.0[199];
+        let (_, _, moved, _) = shifted.0[199];
+        let [Some(a), Some(b)] = [rays[0], moved[0]] else { panic!("{rays:?} {moved:?}") };
+        assert!((a[0] - b[0]).abs() > 0.5, "{a:?} {b:?}");
+        assert!(rays[1].unwrap() != moved[1].unwrap());
+        // With the pupil as the input, its output is its shifted place
+        let pupil = run(shift, EyeballInput::Pupil);
+        assert_eq!(pupil.0[199].0, moved);
     }
 
     #[test]

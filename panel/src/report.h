@@ -248,7 +248,17 @@ std::string logsText(const std::vector<LogLine>& lines, size_t maxBytes = kMaxLo
 bool keyLine(const LogLine& line);
 
 /**
- * The key lines of a log, at most max: the first few and the last ones (where it ended) when there are more.
+ * Whether a key line stays in the flow even from the middle of a long log: frameeyeosc's line that an eye got no
+ * glint-pair calibration at a whole fit (why its slip correction is off; the pupil cells listed after it can push it
+ * out of the last lines).
+ * @param line the line
+ * @return true if it is kept
+ */
+bool pinnedLine(const LogLine& line);
+
+/**
+ * The key lines of a log, at most max: the first few, the pinned ones (pinnedLine) and the last ones (where it ended)
+ * when there are more.
  * @param lines the merged log
  * @param max how many at most
  * @return them, oldest first

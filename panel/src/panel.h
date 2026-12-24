@@ -67,6 +67,10 @@ enum class PanelAction {
     FitDetails,        ///< open / close "Fine-tune" (handled inside the panel)
     FitDetailsPage,    ///< show arg (0 gaze, 1 eyelids) under "Fine-tune" (handled inside the panel)
     FitHelp,           ///< the Eye fit tab's help page: arg 1 open ("What each button does"), 0 back (inside the panel)
+    FitMenu,           ///< the Eye fit tab's "..." menu: arg 1 open, 0 closed (handled inside the panel)
+    GazeSourcePick,    ///< show "Gaze source"'s row arg (GazeSource) in the detail panel (handled inside the panel)
+    IpdOpen,           ///< "Measure IPD" beside "Fit again", and "Measure again" on its page (the caller runs it)
+    IpdClose,          ///< ...its page's "Close"
     LidsPage,          ///< show the Eyelids tab's sub-tab arg (LidsPage; handled inside the panel, which opens the tab;
                        ///< the caller remembers it, see lidsPage)
     GazePage,          ///< show the Gaze tab's sub-tab arg (GazePage; handled inside the panel, which opens the tab;
@@ -184,8 +188,8 @@ enum class PanelAction {
                        ///< eyeTrackingRateMin 90 and tells eye_rate::pressed
     EyeRateChoose,     ///< "Having trouble"'s eye camera speed: arg = eye_rate::Choice (the caller writes 90, or removes
                        ///< the key for SteamVR's default)
-    SetGazeSource,     ///< gaze_source = kGazeSources[arg] (the Eye fit tab's "Gaze source" row, under "When put on";
-                       ///< 0 or 2: "pupil" is no longer offered)
+    SetGazeSource,     ///< gaze_source = kGazeSources[arg] (the button in the Eye fit tab's "Gaze source" detail
+                       ///< panel: 0 Valve, 2 eyeball, 1 pupil position)
     MeasureStart,      ///< the gaze error check: start (or "Again" on its result)
     MeasureStop,       ///< ...stop it while it runs
     MeasureClose,      ///< ...close its result
@@ -195,6 +199,19 @@ enum class PanelAction {
     ReseatStart,       ///< the headset re-seat test: start (or "Again" on its result)
     ReseatStop,        ///< ...stop it while it runs
     ReseatClose,       ///< ...close its result
+    GuestOpen,         ///< the guest eye test (guest_test.h): open its sheet, arg 0 the setup, 1 the sessions' list
+    GuestClose,        ///< ...its cross, "Close" on its result or list (before the hand-over, or after the test)
+    GuestReseat,       ///< ...(setup) the re-seat round: arg 1 on, 0 off
+    GuestHandOver,     ///< ...(setup) "Hand it over": the owner's learning held, the consent shown
+    GuestAgree,        ///< ...(consent) "Agree and start"
+    GuestDecline,      ///< ...(consent) "No thanks": nothing written, the hold off
+    GuestStop,         ///< ...stop it while it runs
+    GuestDelete,       ///< ...(list) a session's "Delete": its confirmation, arg = its index
+    GuestDeleteCancel, ///< ...closed without deleting
+    GuestDeleteConfirm,  ///< ...confirmed
+    GuestReleaseAsk,     ///< ...(left column, frameeyeosc waiting for the headset to come off) "the owner wears it"
+    GuestReleaseCancel,  ///< ...not after all
+    GuestReleaseConfirm, ///< ...confirmed (owner only): frameeyeosc ends the hold
     PromptNever,       ///< the recommendation prompt's "Don't ask again": it closes and outputPrompt goes off (handled
                        ///< inside; the caller saves it to panel.json)
     OutputPromptSet,   ///< the "Having trouble" page's "Ask when changing output": arg 1 on, 0 off (the panel keeps it,
@@ -550,6 +567,31 @@ public:
 
     /** @return true while the Eye fit tab shows its help page */
     bool fitHelp() const { return fitHelp_; }
+
+    /** @return true while "Fine-tune" is open on the Eye fit tab */
+    bool fitDetails() const { return fitDetails_; }
+
+    /**
+     * Open or close the Eye fit tab's "..." menu (Reset, Clear center correction, Fine-tune, sounds).
+     * @param open whether it is open
+     */
+    void setFitMenu(bool open) { fitMenu_ = open; }
+
+    /** @return true while the Eye fit tab's "..." menu is open */
+    bool fitMenu() const { return fitMenu_; }
+
+    /**
+     * Show a "Gaze source" row in the Eye fit tab's detail panel (only that: it doesn't choose the source).
+     * @param source gaze_measure::GazeSource as an int; -1 for the one in use
+     */
+    void setGazeRow(int source) { gazeRow_ = source; }
+
+    /** @return the row the detail panel shows as last drawn (gaze_measure::GazeSource as an int) */
+    int gazeRowShown() const { return gazeRowShown_; }
+
+    /** @return the height left over under "Gaze source"'s rows (at their smallest) or its detail panel's texts, the
+     *  smaller of the two, as last drawn; below 0 they ran into what is under them (for the tests) */
+    double gazeRoomLeft() const { return gazeRoomLeft_; }
 
     /** @return where the help page's last box ended as last drawn, and which of its text sizes it took (0 = the
      *  largest; a test sees that it fits the card) */
@@ -960,6 +1002,11 @@ private:
     bool fitHelp_ = false;     ///< the Eye fit tab shows its help page instead of its content
     double fitHelpBottom_ = 0.0;  ///< (drawEyeFitHelp, for the tests)
     int fitHelpSizeStep_ = -1;
+    bool fitMenu_ = false;     ///< the Eye fit tab's "..." menu is open
+    int gazeRow_ = -1;         ///< the "Gaze source" row tapped for the detail panel (GazeSource; -1: the one in use)
+    int gazeRowChosen_ = -1;   ///< the source in use when it was tapped (another one in use: back to that one)
+    int gazeRowShown_ = -1;    ///< (drawEyeFit: the row the detail panel showed, for the tests)
+    double gazeRoomLeft_ = 0.0;  ///< (drawGazeSources: the height left over, for the tests)
     bool quitArmed_ = false;
     double quitArmedUntil_ = 0.0;
     bool resetArmed_ = false;
@@ -1427,8 +1474,8 @@ private:
     void drawGazeGlitch(const Pen& pen, const UiText& t, const SettingsView& view, double top);
 
     /**
-     * The Eye fit tab: one button for the whole fit (gaze and eyelids), re-centering, the result, and the values
-     * by hand under "Fine-tune".
+     * The Eye fit tab: the fit's box (the whole fit, re-centering, how it stands), "Gaze source" (or "Fine-tune"'s
+     * values by hand while that is open) and the footer ("Measure IPD", re-centering when put on, the "..." menu).
      * @param pen drawing tools
      * @param t texts
      * @param model the model
@@ -1445,6 +1492,56 @@ private:
     void drawEyeFitRunning(const Pen& pen, const UiText& t, const gaze_fit::View& fit);
 
     /**
+     * The Eye fit tab's box at the top: its title and how the fit stands (fitted with the date, not fitted, or why it
+     * failed or can't run, in short), the whole fit, "Center only" and "?" in one row; under the row, when there is more
+     * to say (a failure's text and numbers, its record and "Reset", the eyeball map kept), the box grows.
+     * @param pen drawing tools
+     * @param t texts
+     * @param m the model
+     * @param v the settings shown
+     * @param y top
+     * @return its height
+     */
+    double drawFitBox(const Pen& pen, const UiText& t, const PanelModel& m, const SettingsView& v, double y);
+
+    /**
+     * The Eye fit tab's "Gaze source": its header (when the numbers were measured, and the gaze error check's button),
+     * a row per source as a bar of the wearer's error from the last check (sorted by it; tapped to show the source in
+     * the detail panel), and the detail panel: the source's good and weak points, whether it needs an eye fit, and the
+     * button that switches to it (PanelAction::SetGazeSource).
+     * @param pen drawing tools
+     * @param t texts
+     * @param m the model
+     * @param v the settings shown
+     * @param y top
+     * @param bottom the lowest it may reach
+     */
+    void drawGazeSources(const Pen& pen, const UiText& t, const PanelModel& m, const SettingsView& v, double y,
+                         double bottom);
+
+    /**
+     * The Eye fit tab's footer: "Measure IPD", the re-center-when-put-on switch (auto_recenter) and the "..." button.
+     * @param pen drawing tools
+     * @param t texts
+     * @param m the model
+     * @param y top of its buttons
+     */
+    void drawFitFooter(const Pen& pen, const UiText& t, const PanelModel& m, double y);
+
+    /**
+     * The Eye fit tab's "..." menu over the footer: Reset, Clear center correction, Fine-tune and the sounds; while it
+     * is open nothing else on the tab can be pressed, and a press beside it closes it.
+     * @param pen drawing tools
+     * @param t texts
+     * @param m the model
+     * @param v the settings shown
+     * @param footerY top of the footer's buttons
+     * @param firstButton the first of the tab's buttons (they are made unusable)
+     */
+    void drawFitMenu(const Pen& pen, const UiText& t, const PanelModel& m, const SettingsView& v, double footerY,
+                     size_t firstButton);
+
+    /**
      * "Fine-tune" on the Eye fit tab, gaze page: the zero point, the gains and the far-down hold.
      * @param pen drawing tools
      * @param t texts
@@ -1456,31 +1553,13 @@ private:
     void drawEyeFitGaze(const Pen& pen, const UiText& t, const SettingsView& view, bool eyeball, bool busy, double y);
 
     /**
-     * The Eye fit tab's box under "Fine-tune" while that is folded: why fit (it works without; fitting makes the gaze
-     * and eyelids exact; each wear only the middle dot). Left out when there is no room.
+     * The Eye fit tab's round "?" (the help page "What each button does").
      * @param pen drawing tools
-     * @param t texts
-     * @param y top
-     * @param bottom the lowest it may reach
-     */
-    void drawEyeFitInfo(const Pen& pen, const UiText& t, double y, double bottom);
-
-    /**
-     * The Eye fit tab's "? What each button does" (a small ringed "?" before the words), which opens its help page.
-     * @param pen drawing tools
-     * @param t texts
      * @param x left
      * @param y top
-     * @param h height
+     * @param size its width and height
      */
-    void drawFitHelpButton(const Pen& pen, const UiText& t, double x, double y, double h);
-
-    /**
-     * @param pen drawing tools
-     * @param t texts
-     * @return how wide drawFitHelpButton draws it
-     */
-    double fitHelpButtonW(const Pen& pen, const UiText& t) const;
+    void drawFitHelpButton(const Pen& pen, double x, double y, double size);
 
     /**
      * The Eye fit tab's help page ("What each button does"): "Back" at the top left, then a box per button.
@@ -1488,6 +1567,15 @@ private:
      * @param t texts
      */
     void drawEyeFitHelp(const Pen& pen, const UiText& t);
+
+    /**
+     * "Measure IPD"'s page (ipd_screen.h) in place of the Eye fit tab's: what to do while it measures, the IPD to set
+     * with what it rests on and the setting now under it, or why it couldn't measure; "Measure again" and "Close" at the bottom right.
+     * @param pen where to draw
+     * @param t texts
+     * @param v the screen
+     */
+    void drawIpd(const Pen& pen, const UiText& t, const ipd_screen::View& v);
 
     /**
      * "Fine-tune" on the Eye fit tab, eyelid page: each eye's four lid readings.
@@ -1809,20 +1897,19 @@ private:
     void drawRecordsAll(const Pen& pen, const UiText& t, const PanelModel& model);
 
     /**
-     * The bar on a failed fit or calibration: its log was saved, where to find it, and "View record". Measured
-     * (draw false) or drawn.
+     * The bar on a failed calibration: its log was saved, where to find it, and "View record". Measured (draw false)
+     * or drawn.
      * @param pen drawing tools
      * @param t texts
      * @param folder the record
-     * @param calib a calibration's (else a fit's)
      * @param x0 left
      * @param x1 right
      * @param y top
      * @param draw draw it (else only measure)
      * @return its height
      */
-    double drawRecordBar(const Pen& pen, const UiText& t, const std::string& folder, bool calib, double x0, double x1,
-                         double y, bool draw = true);
+    double drawRecordBar(const Pen& pen, const UiText& t, const std::string& folder, double x0, double x1, double y,
+                         bool draw = true);
 
     /**
      * ▲ / ▼ at the right edge of a scrolled view (a third of the view per press) and a thin bar between them with
@@ -1982,6 +2069,15 @@ private:
     double drawContribRow(const Pen& pen, const UiText& t, const PanelModel& model, double y, double right);
 
     /**
+     * The guest eye test's sheet in the Advanced tab's place (guest_test.h): the setup, the consent, the run, the
+     * result or the sessions' list, as model.guest says.
+     * @param pen drawing tools
+     * @param t texts
+     * @param model the model
+     */
+    void drawGuest(const Pen& pen, const UiText& t, const PanelModel& model);
+
+    /**
      * The setup checklist: (1) a password, (2) the tool, (3) the eye movements, (4) done. Steps done in a row each
      * (green), the current one in a card (setupCard), those to come muted under it.
      * @param pen drawing tools
@@ -2134,6 +2230,17 @@ private:
      */
     void drawSetupNotice(const Pen& pen, const UiText& t, const PanelModel& model, eyecam::SetupScreen screen,
                          double x0, double x1);
+
+    /**
+     * The left column's card while frameeyeosc holds the owner's learning after a guest eye test until the headset has
+     * been off: what is held, the owner's "the owner wears it" (two presses), or that it is being ended.
+     * @param pen drawing tools
+     * @param t the texts
+     * @param model the model
+     * @param x0 left
+     * @param x1 right
+     */
+    void drawGuestReleaseCard(const Pen& pen, const UiText& t, const PanelModel& model, double x0, double x1);
 
 
 
@@ -2323,6 +2430,15 @@ struct StatusLayout {
  * @return the places
  */
 StatusLayout statusLayout(int more, bool slow, bool perEye, bool setupCard);
+
+/**
+ * Whether the left column shows the guest eye test's card for the owner: frameeyeosc holds the owner's learning after
+ * the test until the headset has been off (its status, or its marker while frameeyeosc is down), the panel no longer
+ * holding it itself.
+ * @param m the model
+ * @return true if it does
+ */
+bool guestReleaseCardShown(const PanelModel& m);
 
 /**
  * The add / change flow's last button: "Add and send" while adding; while changing, "Save and send" for an entry that

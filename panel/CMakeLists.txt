@@ -58,6 +58,8 @@ add_executable(frameeyeosc-panel
   src/i18n.cpp
   src/icons.cpp
   src/intro.cpp
+  src/ipd_estimate.cpp
+  src/ipd_screen.cpp
   src/json.cpp
   src/model.cpp
   src/panel.cpp
@@ -66,6 +68,7 @@ add_executable(frameeyeosc-panel
   src/setup_tools.cpp
   src/slip_check.cpp
   src/reseat_check.cpp
+  src/guest_test.cpp
   src/sounds.cpp
   src/status.cpp
   src/stored.cpp
@@ -131,6 +134,15 @@ target_include_directories(reseat-test PRIVATE src)
 target_compile_options(reseat-test PRIVATE -Wall -Wextra)
 add_test(NAME reseat COMMAND reseat-test)
 
+# The guest eye test without OpenVR: its plan, a whole run on a made-up clock, its scores and files, and a whole session
+# on real folders under /tmp proving the owner's files stay byte for byte as they were: panel/build/guest-test
+add_executable(guest-test tests/guest_test_test.cpp src/guest_test.cpp src/gaze_measure.cpp src/json.cpp
+  src/i18n.cpp src/icons.cpp src/status.cpp)
+# (guest_test.cpp reads panel.h for the presses refused while the owner's learning is held; its headers only)
+target_include_directories(guest-test PRIVATE src ${FRAME_UPDATER_DIR}/cpp ${FRAME_APPS_DIR}/cpp)
+target_compile_options(guest-test PRIVATE -Wall -Wextra)
+add_test(NAME guest COMMAND guest-test)
+
 # The eye preview without cairo or OpenVR: which values drive the drawn eyes, the lids' and pupil's geometry, eyecam-rec's
 # preview file (made-up pictures in a folder under /tmp: its checks, the seqlock, a replaced or removed file), when the
 # pictures can show and "preview on" / "off": panel/build/eye-preview-test
@@ -146,6 +158,21 @@ add_executable(sounds-test tests/sounds_test.cpp src/sounds.cpp src/gaze_fit.cpp
 target_include_directories(sounds-test PRIVATE src)
 target_compile_options(sounds-test PRIVATE -Wall -Wextra)
 add_test(NAME sounds COMMAND sounds-test)
+
+# The IPD estimate (the factory calibration's geometry, a pupil's place, the gates, what the guide says, eyecam-rec's
+# live file), without OpenVR: panel/build/ipd-test
+add_executable(ipd-test tests/ipd_estimate_test.cpp src/ipd_estimate.cpp src/json.cpp)
+target_include_directories(ipd-test PRIVATE src)
+target_compile_options(ipd-test PRIVATE -Wall -Wextra)
+add_test(NAME ipd COMMAND ipd-test)
+
+# "Measure IPD"'s screen without OpenVR or cairo (ipd_screen.h): the dot, the target said once, the setting followed,
+# couldn't measure, again and close, on a made-up clock: panel/build/ipd-screen-test
+add_executable(ipd-screen-test tests/ipd_screen_test.cpp src/ipd_screen.cpp src/ipd_estimate.cpp src/json.cpp
+  src/i18n.cpp src/icons.cpp)
+target_include_directories(ipd-screen-test PRIVATE src)
+target_compile_options(ipd-screen-test PRIVATE -Wall -Wextra)
+add_test(NAME ipd-screen COMMAND ipd-screen-test)
 
 # Re-centering by itself when the headset is put on (when it arms and fires), without OpenVR:
 # panel/build/auto-recenter-test
@@ -206,6 +233,8 @@ add_executable(panel-test tests/panel_test.cpp
   src/i18n.cpp
   src/icons.cpp
   src/intro.cpp
+  src/ipd_estimate.cpp
+  src/ipd_screen.cpp
   src/json.cpp
   src/model.cpp
   src/panel.cpp
@@ -214,6 +243,7 @@ add_executable(panel-test tests/panel_test.cpp
   src/setup_tools.cpp
   src/slip_check.cpp
   src/reseat_check.cpp
+  src/guest_test.cpp
   src/status.cpp
   src/target.cpp
   src/text_layout.cpp

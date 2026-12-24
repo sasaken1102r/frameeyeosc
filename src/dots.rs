@@ -8,7 +8,12 @@
 //! the sample time (f64), the six gaze values as sent and the six before smoothing (f32 each: left x/y, right x/y,
 //! combined x/y; 1.0 = 45°), each eye's values (EYE_SIZE bytes; the left eye first, anatomical; below), then at
 //! UNSCALED_AT the six gaze values as sent but before the user's gaze scale (the same as the gaze as sent while bit 1
-//! is clear). Each eye's values:
+//! is clear). The six "before smoothing" (at 40) are Valve's own gaze exactly as the eye server gives it, before
+//! anything of frameeyeosc's (Sample::raw_gaze: each eye's gaze_direction and, for the combined pair at 56, the
+//! fixation point, through gaze_angles): no eye fit (offsets, gains, roll, maps), far-down hold, gaze guard, other
+//! gaze source, despike, smoothing, hold while shut or gaze scale. The panel's Valve raw dot
+//! (gaze_debug_dots_valve_raw, the panel's own setting) shows their combined pair; nothing more is sent for it.
+//! Each eye's values:
 //!   0  f32  eyelid as sent (VRCFT scale: 0 closed, 0.75 relaxed open, 1 widened)
 //!   4  f32  Valve's openness as read       8  f32  ...after the eye's scale (what the panel's raw bar shows)
 //!   12 f32  the eye camera's eyelid (eyecam-rec's, VRCFT scale; NaN without fresh camera values for the eye)
@@ -66,6 +71,18 @@
 //! (px), 40 u32 glints matched, 44 u32 frames since worked out, 48 u32 glints found, 52 u32 zero. A datagram of its
 //! own, so the sample's stays as it was: a panel from before reads its size as not a sample's and ignores it. The
 //! panel reads the three by magic and size, in any order, each kept until the next FEOM with the same time.
+//!
+//! So the check can score all three gaze sources on the same dots, each sample's datagram is also preceded by one with
+//! the two eye-camera sources' gaze (gaze_source "eyeball" and "pupil"), whichever is in use: SOURCES_SIZE bytes,
+//! little-endian: b"FEOS", version 1, flags (bit 0: the eyeball source has its maps and the cameras' calibration, so
+//! its gaze below is its own; bit 1: the same for the pupil source; bit 2: the eyeball's gaze is still easing from the
+//! source before, as FEOM's bit 3; bit 3: the same for the pupil's), the eyeball's state and the pupil's (as FEOM's
+//! pupils' state: 0 without its maps, then 1 both eyes, 2 the left only, 3 the right only, 4 held, 5 Valve's standing
+//! in), the sample time (f64, the same as in the sample's datagram), the eyeball's x and y, the pupil's x and y (f32,
+//! 1.0 = 45°, before any smoothing and the user's gaze scale, as FEOM's; 0 without its maps). The one in use is the
+//! sample's own; the other (or both, with gaze_source "valve") worked out again with a smoother of its own while the
+//! check runs (main.rs Bridge::measure_runs), from when the check is first seen. Valve's stays in FEOM. A datagram of
+//! its own, read by magic and size: a panel from before ignores it.
 
 use std::io::ErrorKind;
 use std::os::unix::fs::FileTypeExt;
@@ -89,6 +106,14 @@ const GUARD_VERSION: u8 = 1;
 pub const GUARD_SIZE: usize = 48;
 const GUARD_TRUSTED: u8 = 1;
 const GUARD_WITNESS: u8 = 2;
+// The camera sources' gaze before each measure sample.
+const SOURCES_MAGIC: &[u8; 4] = b"FEOS";
+const SOURCES_VERSION: u8 = 1;
+pub const SOURCES_SIZE: usize = 32;
+const SOURCES_EYEBALL: u8 = 1;
+const SOURCES_PUPIL: u8 = 2;
+const SOURCES_EYEBALL_BLENDING: u8 = 4;
+const SOURCES_PUPIL_BLENDING: u8 = 8;
 // The raw values before each measure sample.
 const RAW_MAGIC: &[u8; 4] = b"FEOR";
 const RAW_VERSION: u8 = 1;
@@ -240,6 +265,69 @@ pub fn decode_measure(packet: &[u8]) -> Option<MeasureSample> {
         valve: [f32_at(16), f32_at(20)],
         pupil: [f32_at(24), f32_at(28)],
         openness: [f32_at(32), f32_at(36)],
+    })
+}
+
+/// One eye-camera source's gaze for a sample of the panel's gaze error check: its combined gaze before any smoothing and
+/// the user's gaze scale (1.0 = 45°), whether it is still easing from the source before, and its state (as
+/// MeasureSample's pupil_state, from 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourceGaze {
+    pub gaze: [f32; 2],
+    pub blending: bool,
+    pub state: u8,
+}
+
+/// Both eye-camera sources' gaze for a sample of the check (see the module comment); None for a source without its
+/// maps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourcesMeasure {
+    pub time: f64,
+    pub eyeball: Option<SourceGaze>,
+    pub pupil: Option<SourceGaze>,
+}
+
+pub fn encode_sources(sources: &SourcesMeasure) -> [u8; SOURCES_SIZE] {
+    let mut packet = [0u8; SOURCES_SIZE];
+    packet[..4].copy_from_slice(SOURCES_MAGIC);
+    packet[4] = SOURCES_VERSION;
+    let (eyeball, pupil) = (sources.eyeball, sources.pupil);
+    packet[5] = [
+        (eyeball.is_some(), SOURCES_EYEBALL),
+        (pupil.is_some(), SOURCES_PUPIL),
+        (eyeball.is_some_and(|source| source.blending), SOURCES_EYEBALL_BLENDING),
+        (pupil.is_some_and(|source| source.blending), SOURCES_PUPIL_BLENDING),
+    ]
+    .iter()
+    .filter(|(on, _)| *on)
+    .fold(0, |flags, (_, bit)| flags | bit);
+    packet[6] = eyeball.map_or(0, |source| source.state);
+    packet[7] = pupil.map_or(0, |source| source.state);
+    packet[8..16].copy_from_slice(&sources.time.to_le_bytes());
+    let gaze = |source: Option<SourceGaze>| source.map_or([0.0; 2], |source| source.gaze);
+    for (i, value) in gaze(eyeball).iter().chain(&gaze(pupil)).enumerate() {
+        packet[16 + i * 4..20 + i * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    packet
+}
+
+#[cfg(test)]
+pub fn decode_sources(packet: &[u8]) -> Option<SourcesMeasure> {
+    if packet.len() != SOURCES_SIZE || &packet[..4] != SOURCES_MAGIC || packet[4] != SOURCES_VERSION {
+        return None;
+    }
+    let f32_at = |at: usize| f32::from_le_bytes(packet[at..at + 4].try_into().unwrap());
+    let source = |present: u8, blending: u8, state: usize, at: usize| {
+        (packet[5] & present != 0).then(|| SourceGaze {
+            gaze: [f32_at(at), f32_at(at + 4)],
+            blending: packet[5] & blending != 0,
+            state: packet[state],
+        })
+    };
+    Some(SourcesMeasure {
+        time: f64::from_le_bytes(packet[8..16].try_into().ok()?),
+        eyeball: source(SOURCES_EYEBALL, SOURCES_EYEBALL_BLENDING, 6, 16),
+        pupil: source(SOURCES_PUPIL, SOURCES_PUPIL_BLENDING, 7, 24),
     })
 }
 
@@ -504,6 +592,11 @@ impl DotStream {
         self.send_bytes(&encode_guard(guard));
     }
 
+    /// The next measure sample's eye-camera sources (SourcesMeasure): sent just before it, on the same socket.
+    pub fn send_sources(&mut self, sources: &SourcesMeasure) {
+        self.send_bytes(&encode_sources(sources));
+    }
+
     /// The next measure sample's raw values (RawSample): sent just before it, on the same socket.
     pub fn send_raw(&mut self, raw: &RawSample) {
         self.send_bytes(&encode_raw(raw));
@@ -709,6 +802,30 @@ mod tests {
         wrong[4] = 2;
         assert_eq!(decode_measure(&wrong), None);
         assert_eq!(decode_measure(&packet[..39]), None);
+    }
+
+    #[test]
+    fn the_sources_datagram_reads_back_and_is_no_other() {
+        let sources = SourcesMeasure {
+            time: 19892.729813125,
+            eyeball: Some(SourceGaze { gaze: [0.1, -0.2], blending: false, state: 1 }),
+            pupil: Some(SourceGaze { gaze: [-0.05, 0.3], blending: true, state: 3 }),
+        };
+        let packet = encode_sources(&sources);
+        assert_eq!(packet.len(), SOURCES_SIZE);
+        assert_eq!(&packet[..8], b"FEOS\x01\x0b\x01\x03");
+        assert_eq!(decode_sources(&packet), Some(sources));
+        // Without the pupil's maps: its flag, state and gaze 0
+        let one = SourcesMeasure { pupil: None, ..sources };
+        let packet = encode_sources(&one);
+        assert_eq!(&packet[..8], b"FEOS\x01\x01\x01\x00");
+        assert!(packet[24..32].iter().all(|&b| b == 0));
+        assert_eq!(decode_sources(&packet), Some(one));
+        // Not read as any other, nor they as it
+        assert_eq!(decode_measure(&packet), None);
+        assert_eq!(decode_guard(&packet), None);
+        assert_eq!(decode_sources(&encode(&sample_for_measure())[..SOURCES_SIZE]), None);
+        assert_eq!(decode_sources(&encode_other(&OtherSample { time: 1.0, valve: true, gaze: Some([0.1, 0.2]) })), None);
     }
 
     #[test]

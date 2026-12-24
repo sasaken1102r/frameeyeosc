@@ -35,6 +35,8 @@ constexpr const char* kOutputPromptKey = "output_prompt";
 constexpr const char* kIntrosSeenKey = "intros_seen";
 /** The developer's gaze checks on Debug tools (true / false; missing: hidden). Set by hand. */
 constexpr const char* kDevToolsKey = "dev_tools";
+/** The last gaze error check's numbers for the "Gaze source" cards (gaze_measure::sourceErrorsJson). */
+constexpr const char* kGazeSourcesKey = "gaze_sources_measured";
 
 /**
  * Make a folder and the ones above it.
@@ -352,6 +354,16 @@ bool writeIntrosSeen(const std::string& path, const std::vector<std::string>& id
     list.type = JsonValue::Type::Array;
     for (const std::string& id : ids) list.items.push_back(JsonValue::makeString(id));
     return writeMembers(path, {{kIntrosSeenKey, list}}, error);
+}
+
+JsonValue readGazeSources(const std::string& path) {
+    const JsonValue root = readObject(path);
+    const JsonValue* value = root.get(kGazeSourcesKey);
+    return value != nullptr && value->isObject() ? *value : JsonValue::makeNull();
+}
+
+bool writeGazeSources(const std::string& path, const JsonValue& value, std::string& error) {
+    return writeMembers(path, {{kGazeSourcesKey, value}}, error);
 }
 
 }  // namespace ui_state

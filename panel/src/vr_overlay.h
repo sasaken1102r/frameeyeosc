@@ -34,9 +34,9 @@ struct VrEvents {
  */
 class VrOverlay {
 public:
-    /** How many debug gaze dot overlays: two dots (the gaze as sent), two rings (before the user's gaze scale) and
-     *  the other gaze source's dot (gaze_debug_dots_compare). */
-    static constexpr int kDots = 5;
+    /** How many debug gaze dot overlays: two dots (the gaze as sent), two rings (before the user's gaze scale), the
+     *  other gaze source's dot (gaze_debug_dots_compare) and Valve's raw gaze (gaze_debug_dots_valve_raw). */
+    static constexpr int kDots = 6;
 
     /** Result of connect(). */
     enum class ConnectResult {
@@ -91,6 +91,7 @@ public:
      */
     void showPanel();
 
+
     /**
      * Ask for the controller's scroll events on the panel (VROverlayFlags_SendVRSmoothScrollEvents), only while
      * something on it scrolls, so the other tabs get the dashboard's usual input. Logged when it changes.
@@ -112,6 +113,12 @@ public:
      * @return meters, or gaze_fit::kDefaultIpdM when SteamVR doesn't say or the value looks wrong
      */
     double userIpdMeters() const;
+
+    /**
+     * The same, quietly, for reading every frame (the IPD estimate follows the dial while it is turned).
+     * @return millimetres, or NaN when SteamVR doesn't say or the value looks wrong (nothing logged)
+     */
+    double userIpdMm() const;
 
     /**
      * SteamVR's slowest eye camera rate (steamvr / eyeTrackingRateMin, eye_rate::kSection / kKey), set or its default.
@@ -175,7 +182,8 @@ public:
     void hideCaption();
 
     /**
-     * Show debug gaze dot `index` (0 or 1 the dots, 2 or 3 the rings, 4 the other gaze's dot; below kDots): an overlay
+     * Show debug gaze dot `index` (0 or 1 the dots, 2 or 3 the rings, 4 the other gaze's dot, 5 Valve's raw
+     * gaze; below kDots): an overlay
      * of its own, fixed to the
      * headset at a pose (head space, m and degrees). Created the first time it is needed. Only the transform changes
      * from frame to frame; the image is sent when `newImage` is true (or the dot is new).

@@ -207,8 +207,6 @@ void testFailureTexts() {
             CHECK(s.find("ダッシュボード") == std::string::npos && s.find("dashboard") == std::string::npos);
         }
     }
-    SAME(ja.fitIntro, "［目を合わせる］を押すと、すぐに点が出ます（ダッシュボードは開いたままで大丈夫）");
-    SAME(en.fitIntro, "Press \"Fit my eyes\" and a dot shows right away (the dashboard can stay open).");
 }
 
 /**
@@ -328,9 +326,19 @@ void testEyeballMapLine() {
     SAME(eyeballMapLine(en, map), "The eyeball mapping stayed as before (the right eye missed the dots).\nPlease fit again");
     map.reason = "not_settled";
     map.eye = "left";
-    SAME(eyeballMapLine(ja, map), "眼球の写し方は前のままだよ（左目が落ち着いてなかったので）。\nもう一度合わせてね");
+    // (said as the camera's model not having settled, never as the wearer's eyes being restless)
+    SAME(eyeballMapLine(ja, map), "眼球の写し方は前のままだよ（左目の形をカメラがまだつかめてなかったので）。\nもう一度合わせてね");
     map.eye = "both";
-    SAME(eyeballMapLine(en, map), "The eyeball mapping stayed as before (the eyes hadn't settled).\nPlease fit again");
+    SAME(eyeballMapLine(en, map),
+         "The eyeball mapping stayed as before (the camera's model of the eyes hadn't settled yet).\nPlease fit again");
+    // The eye camera saw no pupil at a dot (eyecam-rec finding none): said as that
+    map.reason = "no_pupil";
+    SAME(eyeballMapLine(ja, map), "眼球の写し方は前のままだよ（カメラに両目の瞳が映ってなかったので）。\nもう一度合わせてね");
+    SAME(eyeballMapLine(en, map), "The eyeball mapping stayed as before (the eye camera saw no pupil in the eyes).\nPlease fit again");
+    map.eye = "right";
+    SAME(eyeballMapLine(ja, map, true), "瞳の位置の写し方は前のままだよ（カメラに右目の瞳が映ってなかったので）。\nもう一度合わせてね");
+    map.reason = "not_settled";
+    map.eye = "both";
     // Not one eye's, or another reason: in general words
     map.reason = "other";
     map.eye.clear();
@@ -344,7 +352,22 @@ void testEyeballMapLine() {
     SAME(eyeballMapLine(ja, map), "右目の眼球の写し方は前のままだよ（点からずれてたので）。\nもう一度合わせてね");
     map.reason = "not_settled";
     map.eye = "left";
-    SAME(eyeballMapLine(en, map), "The left eye's eyeball mapping stayed as before (it hadn't settled).\nPlease fit again");
+    SAME(eyeballMapLine(en, map),
+         "The left eye's eyeball mapping stayed as before (the camera's model of it hadn't settled yet).\nPlease fit again");
+    // With the pupil position chosen, its map is said as that source's
+    SAME(eyeballMapLine(ja, map, true),
+         "左目の瞳の位置の写し方は前のままだよ（目の形をカメラがまだつかめてなかったので）。\nもう一度合わせてね");
+    SAME(eyeballMapLine(en, map, true),
+         "The left eye's pupil position mapping stayed as before (the camera's model of it hadn't settled yet).\nPlease fit again");
+    map.reason = "no_pupil";
+    SAME(eyeballMapLine(ja, map, true), "左目の瞳の位置の写し方は前のままだよ（カメラに瞳が映ってなかったので）。\nもう一度合わせてね");
+    SAME(eyeballMapLine(en, map, true),
+         "The left eye's pupil position mapping stayed as before (the eye camera saw no pupil in it).\nPlease fit again");
+    map.result = "kept";
+    map.eye = "right";
+    map.reason = "misses";
+    SAME(eyeballMapLine(ja, map, true), "瞳の位置の写し方は前のままだよ（右目が点からずれてたので）。\nもう一度合わせてね");
+    map.result = "partial";
     map.eye = "both";
     CHECK(eyeballMapLine(ja, map).empty());
     // None made (there was no map yet)
@@ -352,6 +375,21 @@ void testEyeballMapLine() {
     map.reason = "misses";
     map.eye = "right";
     SAME(eyeballMapLine(ja, map), "眼球の写し方はできなかったよ（右目が点からずれてたので）。\nもう一度合わせてね");
+    // An eye's glint pair seen too little at the last whole fit (the pupil position's slip correction): which eye
+    const bool neither[2] = {false, false};
+    const bool left[2] = {true, false};
+    const bool right[2] = {false, true};
+    const bool both[2] = {true, true};
+    SAME(pupilSlipShortLine(ja, neither), "");
+    SAME(pupilSlipShortLine(ja, left),
+         "左目の光の点があまり見えなかったので、ずれ直しはお休み中だよ。かぶり直して［全体を合わせ直す］をすると直ることがあるよ");
+    SAME(pupilSlipShortLine(en, left),
+         "The left eye's light dots were hard to see, so slip correction is off. Re-seating the headset and running a "
+         "full fit again may fix it.");
+    CHECK(std::string(pupilSlipShortLine(ja, right)).rfind("右目", 0) == 0);
+    CHECK(std::string(pupilSlipShortLine(en, right)).rfind("The right eye's", 0) == 0);
+    CHECK(std::string(pupilSlipShortLine(ja, both)).rfind("両目", 0) == 0);
+    CHECK(std::string(pupilSlipShortLine(en, both)).rfind("Both eyes'", 0) == 0);
 }
 
 void testNoSymbolGlyphs() {

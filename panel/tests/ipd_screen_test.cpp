@@ -802,7 +802,7 @@ void takenOffTheResultsAreForgotten() {
     for (int t = 118; t <= 3600; ++t) s.worn(t, true);
     steadyAt(s, 63.0, 62.0, 1.0, rng, 3601.0);
     CHECK(s.view().phase == ipd_screen::Phase::Result && s.view().fromBefore && s.view().results.size() == 2);
-    // Lost for kForgetSec: gone (the value on the page stays until it is measured again)
+    // Lost for kForgetSec: gone (the value stays on the page until the eyes are back: aResultClosesWhenPutOnAgain)
     s.worn(3700.0, false);
     s.worn(3700.0 + ipd_screen::kForgetSec, false);
     CHECK(s.results().empty() && s.view().phase == ipd_screen::Phase::Result);
@@ -900,8 +900,7 @@ void aSleepCountsAsTakenOff() {
         wornFor(s, 61.0, 64.0, 60.0, 5.0, nap, rng);
         CHECK(std::fabs(wornFor(s, 61.0, 64.0, 65.0, 7.0, nap + 4.0, rng) - (60.0 + usual)) < 0.1);
     }
-    // Asleep with a result on the page: forgotten, the page says it is from before, its line not in the view; the next
-    // one is alone again
+    // Asleep with a result on the page: forgotten, and it closes; the next one is alone again
     {
         ipd_screen::Screen s;
         s.open(10.0);
@@ -909,10 +908,8 @@ void aSleepCountsAsTakenOff() {
         CHECK(s.tick(22.0, 64.0).showCaption && ipd_screen::basisLine(en, s.view()).empty());
         s.worn(22.1 + nap, true);
         const ipd_screen::Tick tick = s.tick(22.1, 64.0);
-        CHECK(!tick.showCaption && !tick.showDot && tick.cue.empty() && !tick.changed);
-        CHECK(s.results().empty() && s.view().phase == ipd_screen::Phase::Result && s.view().fromBefore);
-        CHECK(ipd_screen::basisLine(en, s.view()) == en.ipdBefore);
-        CHECK(!s.tick(23.0, 64.0).showCaption && s.tick(24.0, 64.5).showCaption);
+        CHECK(tick.hide && !tick.showCaption && !tick.showDot && tick.cue.empty());
+        CHECK(s.results().empty() && !s.active());
         s.open(30.0);
         wornFor(s, 61.0, 64.0, 30.0, 12.0, nap, rng);
         CHECK(s.results().size() == 1 && s.view().target == 62 && !s.view().fromBefore);
@@ -938,6 +935,69 @@ void aSleepCountsAsTakenOff() {
         s.worn(1107.0 + ahead, true);
         s.tick(1107.0, 64.0);
         CHECK(s.view().failure == ipd_screen::Failure::NoCameras);
+    }
+}
+
+void aResultClosesWhenPutOnAgain() {
+    std::mt19937 rng(26);
+    const double off = ipd_screen::kForgetSec + 1.0;
+    // Its own result, from before at once on the narrow side, and from before as it couldn't measure this time: taken
+    // off and put on again, it closes as with "Close"
+    for (const int kind : {0, 1, 2}) {
+        ipd_screen::Screen s;
+        s.open(10.0);
+        wornFor(s, 66.0, 64.0, 10.0, 12.0, 0.0, rng);
+        double t = 22.0;
+        if (kind == 1) {
+            s.open(t);
+            wornFor(s, 66.0, 62.0, t, 1.0, 0.0, rng);
+            t += 1.0;
+        } else if (kind == 2) {
+            s.open(t);
+            wornFor(s, 66.0, NAN, t, 2.0, 0.0, rng);
+            t += 2.0;
+        }
+        const ipd_screen::View& v = s.view();
+        CHECK(v.phase == ipd_screen::Phase::Result && v.target == 67 && v.fromBefore == (kind > 0));
+        CHECK((v.failure == ipd_screen::Failure::None) == (kind < 2));
+        // While it is off the page stays (nobody is there to read it)
+        for (double a = 0.0; a < off; a += 0.25) {
+            s.worn(t + a, false);
+            CHECK(!s.tick(t + a, 64.0).hide && s.active());
+        }
+        CHECK(s.results().empty());
+        s.worn(t + off, true);
+        const ipd_screen::Tick tick = s.tick(t + off, 64.0);
+        CHECK(tick.hide && !tick.showCaption && !tick.showDot && !tick.changed && tick.cue.empty());
+        CHECK(!s.active() && v.target == 0 && std::isnan(v.estimateMm) && v.results.empty());
+        CHECK(ipd_screen::caption(uiText(Language::En), v).empty());
+        // The dial turned to what was said then: no line, no "that's it"
+        const ipd_screen::Tick turned = s.tick(t + off + 1.0, 67.0);
+        CHECK(!turned.hide && !turned.showCaption && turned.cue.empty() && !v.matched);
+        // Opened again on the narrow side there is nothing from before
+        s.open(t + off + 2.0);
+        s.tick(t + off + 2.0, 62.0);
+        CHECK(v.phase == ipd_screen::Phase::Failed && v.failure == ipd_screen::Failure::MiddleFirst);
+    }
+    // Back sooner than kForgetSec: the result as it was, the dial followed, "that's it" said
+    {
+        ipd_screen::Screen s;
+        s.open(10.0);
+        wornFor(s, 66.0, 64.0, 10.0, 12.0, 0.0, rng);
+        s.worn(22.0, false);
+        s.worn(22.0 + ipd_screen::kForgetSec - 1.0, true);
+        CHECK(!s.tick(27.0, 64.0).hide && s.view().phase == ipd_screen::Phase::Result && s.results().size() == 1);
+        CHECK(s.tick(28.0, 67.0).cue == ipd::kCueMatched);
+    }
+    // A failure without a value stays
+    {
+        ipd_screen::Screen s;
+        s.worn(10.0, true);
+        s.open(10.0);
+        s.tick(10.0, 62.0);
+        s.worn(11.0 + off, true);
+        CHECK(!s.tick(11.0 + off, 62.0).hide && s.view().phase == ipd_screen::Phase::Failed);
+        CHECK(s.view().failure == ipd_screen::Failure::MiddleFirst);
     }
 }
 
@@ -1086,6 +1146,7 @@ int main() {
     couldNotMeasureThisTimeShowsTheAverage();
     takenOffTheResultsAreForgotten();
     aSleepCountsAsTakenOff();
+    aResultClosesWhenPutOnAgain();
     withoutTheSettingItSaysSoAtOnce();
     theCamerasFramesArePlacedFromTheirIrises();
     pastTheUsualTimeItSaysItIsStillMeasuring();

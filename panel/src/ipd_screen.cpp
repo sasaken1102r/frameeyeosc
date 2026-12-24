@@ -157,22 +157,23 @@ std::string Screen::showAverage(double settingMm) {
 
 Tick Screen::tick(double now, double settingMm) {
     Tick tick;
+    const bool back = backDue_;
+    backDue_ = false;
+    if (back && view_.phase == Phase::Result) {
+        // (somebody else may be wearing it: no value on the page, nor its line or "that's it" as the dial turns)
+        std::fprintf(stderr, "[ipd] closed: the eyes back after the headset was taken off\n");
+        close();
+    }
     if (hideDue_) {
         tick.hide = true;
         hideDue_ = false;
     }
     view_.settingMm = settingMm;
-    const bool back = backDue_;
-    backDue_ = false;
     if (view_.phase == Phase::Closed) return tick;
     if (back && view_.phase == Phase::Measuring && failNext_ == Failure::None) {
         std::fprintf(stderr, "[ipd] the eyes back while measuring: starting over\n");
         open(now, gatherAtEnds_);
         view_.settingMm = settingMm;
-    } else if (back && view_.phase == Phase::Result) {
-        // (nor its line in the view, until the dial turns)
-        view_.fromBefore = true;
-        captionSince_ = -INFINITY;
     }
     const Phase before = view_.phase;
     // Couldn't measure: with results from before, their average (the results as they were); else why

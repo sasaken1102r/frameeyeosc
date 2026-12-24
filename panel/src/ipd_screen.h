@@ -137,7 +137,7 @@ struct View {
     double estimateMm = NAN;   ///< (Result) the average of the results since the headset was put on
     std::vector<double> results;  ///< ...those results, oldest first (mm; this one's last unless fromBefore)
     bool fromBefore = false;   ///< ...nothing new in it: the dial on the narrow side (failure None: not measured), or
-                               ///< it couldn't measure this time (failure: why); or the headset was taken off since
+                               ///< it couldn't measure this time (failure: why)
     int target = 0;            ///< ...the IPD to set (whole mm, kept to the dial's ends)
     bool okAsIs = false;       ///< ...the setting was already within ipd::kOkMm of the estimate
     bool matched = false;      ///< ...the setting is on the target now
@@ -228,9 +228,9 @@ public:
     /**
      * Whether the headset is worn now (the eyes tracked), every frame of the loop. Not seen for kForgetSec, the results
      * are forgotten: also when the first look after a sleep already says "tracked" and the last one before it did too
-     * (the Frame put to sleep while worn). Seen again after that long, somebody else may be wearing it: a measurement
-     * under way starts over at the next tick (no frame from before in it), and a result still on the page is from before
-     * (View::fromBefore).
+     * (the Frame put to sleep while worn). Seen again after that long, somebody else may be wearing it: at the next tick
+     * a measurement under way starts over (no frame from before in it), and with a value on the page (Result, its own or
+     * from before) it closes. A failure without a value stays.
      * @param bootNow seconds on a clock that runs on while the Frame sleeps (CLOCK_BOOTTIME). Not the panel's clock that
      *        everything else here takes, which stops then; the two are never compared
      * @param worn the eyes are tracked

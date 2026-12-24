@@ -3111,6 +3111,10 @@ void testIpdPage(const FontSet& fonts) {
             m.ipd.failure = ipd_screen::Failure::NoCameras;
             page("failed_cameras");
             const std::vector<uint8_t> cameras = panel.toRgba();
+            // SteamVR doesn't say the setting
+            m.ipd.failure = ipd_screen::Failure::NoSetting;
+            page("failed_no_setting");
+            CHECK(panel.toRgba() != cameras);
             // The dial near its narrow end: why, and the middle first
             m.ipd.failure = ipd_screen::Failure::DialEnd;
             m.ipd.settingMm = 57.8;

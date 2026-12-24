@@ -273,6 +273,7 @@ struct UiText {
     const char* ipdFailedCaption;    ///< ...the line under the dot
     const char* ipdFailNoGeometry;   ///< ...why: no factory eye-camera calibration
     const char* ipdFailNoCameras;    ///< ...no frames from the eye cameras
+    const char* ipdFailNoSetting;    ///< ...SteamVR doesn't say the headset's IPD setting
     const char* ipdFailTooFew;       ///< ...too few frames with a pupil
     const char* ipdFailUnsteady;     ///< ...never steady
     const char* ipdFailImplausible;  ///< ...the pupils where no eye sits

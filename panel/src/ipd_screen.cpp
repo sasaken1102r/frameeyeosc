@@ -33,6 +33,7 @@ const char* failureName(Failure failure) {
         case Failure::None: return "none";
         case Failure::NoGeometry: return "no factory eye-camera calibration";
         case Failure::NoCameras: return "no frames from the eye cameras";
+        case Failure::NoSetting: return "SteamVR doesn't say the IPD setting";
         case Failure::TooFew: return "too few frames with a pupil and an iris";
         case Failure::Unsteady: return "never steady";
         case Failure::Implausible: return "pupils where no eye sits";
@@ -60,17 +61,19 @@ double averageMm(const std::vector<double>& results) {
 
 }  // namespace
 
-void Screen::worn(double now, bool worn) {
-    if (worn) {
-        offSince_ = NAN;
-        return;
+void Screen::worn(double bootNow, bool worn) {
+    if (!std::isfinite(wornAt_)) wornAt_ = bootNow;
+    const double unseen = bootNow - wornAt_;
+    if (unseen >= kForgetSec) {
+        if (!results_.empty()) {
+            std::fprintf(stderr, "[ipd] the eyes not seen for %.0f s (taken off, or the Frame slept): its %zu result(s) "
+                                 "forgotten\n",
+                         unseen, results_.size());
+            results_.clear();
+        }
+        if (worn) backDue_ = true;
     }
-    if (!std::isfinite(offSince_)) offSince_ = now;
-    if (now - offSince_ >= kForgetSec && !results_.empty()) {
-        std::fprintf(stderr, "[ipd] the eyes lost %.0f s (taken off): its %zu result(s) forgotten\n", now - offSince_,
-                     results_.size());
-        results_.clear();
-    }
+    if (worn) wornAt_ = bootNow;
 }
 
 void Screen::open(double now, bool gatherAtEnds) {
@@ -85,6 +88,7 @@ void Screen::open(double now, bool gatherAtEnds) {
     view_.settingMm = setting;
     start_ = now;
     seenAt_ = now;
+    settingAt_ = now;
     gatherAtEnds_ = gatherAtEnds;
     endSeen_ = false;
     irisOffSince_ = NAN;
@@ -158,7 +162,18 @@ Tick Screen::tick(double now, double settingMm) {
         hideDue_ = false;
     }
     view_.settingMm = settingMm;
+    const bool back = backDue_;
+    backDue_ = false;
     if (view_.phase == Phase::Closed) return tick;
+    if (back && view_.phase == Phase::Measuring && failNext_ == Failure::None) {
+        std::fprintf(stderr, "[ipd] the eyes back while measuring: starting over\n");
+        open(now, gatherAtEnds_);
+        view_.settingMm = settingMm;
+    } else if (back && view_.phase == Phase::Result) {
+        // (nor its line in the view, until the dial turns)
+        view_.fromBefore = true;
+        captionSince_ = -INFINITY;
+    }
     const Phase before = view_.phase;
     // Couldn't measure: with results from before, their average (the results as they were); else why
     const auto failed = [&](Failure failure, const std::string& detail) {
@@ -178,6 +193,7 @@ Tick Screen::tick(double now, double settingMm) {
     };
     if (view_.phase == Phase::Measuring) {
         const double elapsed = now - start_;
+        if (std::isfinite(settingMm)) settingAt_ = now;
         const double usual = kSkipSec + kWindowSec;
         // The usual time running down; past it, still measuring, the time left until kTimeoutSec
         view_.overtime = elapsed >= usual;
@@ -190,6 +206,8 @@ Tick Screen::tick(double now, double settingMm) {
             view_.fromBefore = true;
         } else if (failNext_ != Failure::None) {
             failed(failNext_, failDetail_);
+        } else if (now - settingAt_ >= kNoSettingSec) {
+            failed(Failure::NoSetting, "");
         } else if (dialAtEnd(settingMm) && !gatherAtEnds_) {
             failed(Failure::DialEnd, "set " + settingText(settingMm) + " mm");
         } else if (narrowSide(settingMm) && !(gatherAtEnds_ && dialAtEnd(settingMm))) {
@@ -321,6 +339,7 @@ std::string failureText(const UiText& t, const View& v) {
     switch (v.failure) {
         case Failure::NoGeometry: why = t.ipdFailNoGeometry; break;
         case Failure::NoCameras: why = t.ipdFailNoCameras; break;
+        case Failure::NoSetting: why = t.ipdFailNoSetting; break;
         case Failure::TooFew: why = t.ipdFailTooFew; break;
         case Failure::Implausible: why = t.ipdFailImplausible; break;
         case Failure::DialEnd: why = t.ipdFailDialEnd; break;

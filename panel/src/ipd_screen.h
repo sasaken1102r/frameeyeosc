@@ -43,6 +43,9 @@ constexpr double kTimeoutSec = 25.0;
 constexpr double kAwaySec = 3.0;
 /** No new frame from the eye cameras this long (s): "couldn't measure" at once. */
 constexpr double kNoFramesSec = 3.0;
+/** SteamVR not saying the headset's IPD setting for this long (s): "couldn't measure" at once (the cameras' places come
+ *  from the setting, so no frame counts without it). */
+constexpr double kNoSettingSec = 1.0;
 /** A result's or a failure's line in the view goes this long (s) after what it says last changed (the phase, the IPD
  *  to set, the setting to 0.1 mm, on it or not): it stays on the panel's page, and comes back as the dial turns or a
  *  measurement starts. (On the Frame, 2026-12-21, a failure's line stayed in the middle of the view with the dashboard
@@ -83,8 +86,9 @@ constexpr int kDialMiddleMm = 64;
  *  about 1.5 mm wider there. The mean and the median of a wear's results did equally well on those logs and on the
  *  dial recordings (2026-12-13, -18, -20). */
 constexpr double kReferenceSlackMm = 0.5;
-/** The results are kept until the headset is taken off (no time limit): forgotten once the eyes have been lost this
- *  long (s; auto_recenter.h kOffSec), as somebody else may put it on next. */
+/** The results are kept until the headset is taken off (no time limit): forgotten once the eyes haven't been seen for
+ *  this long (s; auto_recenter.h kOffSec), as somebody else may put it on next. The time the Frame slept counts
+ *  (Screen::worn). */
 constexpr double kForgetSec = 5.0;
 /** An estimate is advised only between these (mm): the whole mm the dial can be set to (ipd::kDialMinMm,
  *  ipd::kDialMaxMm), never kept to them... */
@@ -107,6 +111,7 @@ enum class Failure {
     None,
     NoGeometry,   ///< the headset's factory eye-camera calibration couldn't be read
     NoCameras,    ///< no frames from the eye cameras (eyecam-rec not running live, or an older one)
+    NoSetting,    ///< SteamVR doesn't say the headset's IPD setting (kNoSettingSec)
     TooFew,       ///< too few frames with a pupil and an iris
     Unsteady,     ///< never steady
     Implausible,  ///< the pupils where no eye sits
@@ -132,7 +137,7 @@ struct View {
     double estimateMm = NAN;   ///< (Result) the average of the results since the headset was put on
     std::vector<double> results;  ///< ...those results, oldest first (mm; this one's last unless fromBefore)
     bool fromBefore = false;   ///< ...nothing new in it: the dial on the narrow side (failure None: not measured), or
-                               ///< it couldn't measure this time (failure: why)
+                               ///< it couldn't measure this time (failure: why); or the headset was taken off since
     int target = 0;            ///< ...the IPD to set (whole mm, kept to the dial's ends)
     bool okAsIs = false;       ///< ...the setting was already within ipd::kOkMm of the estimate
     bool matched = false;      ///< ...the setting is on the target now
@@ -221,11 +226,16 @@ public:
                  double settingMm, double radiusPx);
 
     /**
-     * Whether the headset is worn now (the eyes tracked): lost for kForgetSec, the results are forgotten.
-     * @param now the panel's clock
+     * Whether the headset is worn now (the eyes tracked), every frame of the loop. Not seen for kForgetSec, the results
+     * are forgotten: also when the first look after a sleep already says "tracked" and the last one before it did too
+     * (the Frame put to sleep while worn). Seen again after that long, somebody else may be wearing it: a measurement
+     * under way starts over at the next tick (no frame from before in it), and a result still on the page is from before
+     * (View::fromBefore).
+     * @param bootNow seconds on a clock that runs on while the Frame sleeps (CLOCK_BOOTTIME). Not the panel's clock that
+     *        everything else here takes, which stops then; the two are never compared
      * @param worn the eyes are tracked
      */
-    void worn(double now, bool worn);
+    void worn(double bootNow, bool worn);
 
     /**
      * Move on.
@@ -264,7 +274,10 @@ private:
     bool endSeen_ = false;  ///< (gathering at the ends) the dial was near an end at some tick
     double irisOffSince_ = NAN;  ///< since when every estimate read wrong (ipd::Why::IrisOff; NaN: the last one didn't)
     std::vector<double> results_;  ///< the results since the headset was put on (mm; kept across measurements)
-    double offSince_ = NAN;       ///< since when the eyes are lost (worn; NaN: tracked)
+    double wornAt_ = NAN;    ///< when the eyes were last seen (worn's clock, which nothing else here is on; before
+                             ///< they ever were, its first call; NaN: not called yet)
+    bool backDue_ = false;   ///< they are seen again after kForgetSec or more (for the next tick)
+    double settingAt_ = 0.0;  ///< (Measuring) when SteamVR last said the setting
     bool hideDue_ = false;
     std::string captionKey_;    ///< (Result, Failed) what the line says, as a key ("" while measuring)
     double captionSince_ = 0.0;  ///< ...since when

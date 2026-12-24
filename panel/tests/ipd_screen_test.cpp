@@ -1,9 +1,8 @@
 // Tests for "Measure IPD"'s screen (ipd_screen.cpp) on a made-up clock: the dot, the first seconds skipped, the IPD to
 // set said once and the setting followed, "that's it" once, the average of the results since the headset was put on (at
-// once on the dial's narrow side, and when it couldn't measure this time), forgotten when it is taken off, couldn't
-// measure (never steady, too few pupils, no frames, no calibration), measuring again and closing; its lines in both
-// languages. Built with the panel as ipd-screen-test;
-// exits non-zero on failure.
+// once on the dial's narrow side, and when it couldn't measure this time), forgotten when it is taken off (also across
+// the Frame's sleep), couldn't measure (never steady, too few pupils, no frames, no calibration, no setting), measuring
+// again and closing; its lines in both languages. Built with the panel as ipd-screen-test; exits non-zero on failure.
 #include "ipd_screen.h"
 
 #include <cmath>
@@ -323,7 +322,7 @@ void theLinesInBothLanguages() {
         }
         for (const ipd_screen::Failure f :
              {ipd_screen::Failure::DialEnd, ipd_screen::Failure::OutOfRange, ipd_screen::Failure::OddValue,
-              ipd_screen::Failure::FarOff, ipd_screen::Failure::MiddleFirst}) {
+              ipd_screen::Failure::FarOff, ipd_screen::Failure::MiddleFirst, ipd_screen::Failure::NoSetting}) {
             v.failure = f;
             texts.push_back(ipd_screen::failureText(t, v));
         }
@@ -410,10 +409,45 @@ void theDialsNarrowEndIsLeftOut() {
     CHECK(s.view().phase == ipd_screen::Phase::Result);
     s.tick(13.0, 57.8);
     CHECK(s.view().phase == ipd_screen::Phase::Result);
-    // SteamVR not saying the setting: measured
-    ipd_screen::Screen unknown;
-    steadyAt(unknown, 60.0, NAN, 12.0, rng);
-    CHECK(unknown.view().phase == ipd_screen::Phase::Result);
+}
+
+void withoutTheSettingItSaysSoAtOnce() {
+    std::mt19937 rng(23);
+    // SteamVR not saying the setting: couldn't measure after kNoSettingSec, why in both languages, the dial not blamed
+    {
+        ipd_screen::Screen s;
+        const Run run = steadyAt(s, 63.0, NAN, 12.0, rng);
+        CHECK(run.cues == ipd_screen::kCueFail && run.resultAt < 0);
+        CHECK(std::fabs(run.failedAt - ipd_screen::kNoSettingSec) < 0.05);
+        CHECK(s.view().failure == ipd_screen::Failure::NoSetting && s.results().empty());
+        for (const Language language : {Language::Ja, Language::En}) {
+            const UiText& t = uiText(language);
+            CHECK(ipd_screen::failureText(t, s.view()) == t.ipdFailNoSetting);
+            CHECK(ipd_screen::caption(t, s.view()) == t.ipdFailedCaption && ipd_screen::dialHint(t, s.view()).empty());
+        }
+        CHECK(ipd_screen::logLine(s.view()) == "couldn't measure: SteamVR doesn't say the IPD setting");
+        // Said again: measures as usual
+        steadyAt(s, 63.0, 64.0, 12.0, rng, 20.0);
+        CHECK(s.view().phase == ipd_screen::Phase::Result && s.results().size() == 1);
+        // With a result from before: that, and that it couldn't measure this time
+        const Run again = steadyAt(s, 63.0, NAN, 12.0, rng, 40.0);
+        CHECK(std::fabs(again.resultAt - 40.0 - ipd_screen::kNoSettingSec) < 0.05 && again.failedAt < 0);
+        CHECK(s.view().fromBefore && s.view().failure == ipd_screen::Failure::NoSetting && s.results().size() == 1);
+        CHECK(ipd_screen::basisLine(uiText(Language::En), s.view()) == uiText(Language::En).ipdFailedBefore);
+    }
+    // Missing for less than that, over and over: measured
+    {
+        ipd_screen::Screen s;
+        std::normal_distribution<double> n(0.0, 0.3);
+        s.open(0.0);
+        for (long i = 0; i < 12 * 60; ++i) {
+            const double t = i / kRate;
+            s.framesSeen(t);
+            for (int eye = 0; eye < 2; ++eye) s.add(eye, t, {kEyes[eye].x + n(rng), kEyes[eye].y + n(rng), 7.0 + n(rng)});
+            s.tick(t, std::fmod(t, 2.0) < 0.8 ? NAN : 63.9);
+        }
+        CHECK(s.view().phase == ipd_screen::Phase::Result && s.view().target == 61);
+    }
 }
 
 void tooFarFromTheEstimateAsksForTheMiddle() {
@@ -765,7 +799,7 @@ void takenOffTheResultsAreForgotten() {
     CHECK(s.results().size() == 2);
     s.worn(113.0 + ipd_screen::kForgetSec, true);
     // Worn the whole time there is no time limit: an hour later on the narrow side
-    s.worn(3600.0, true);
+    for (int t = 118; t <= 3600; ++t) s.worn(t, true);
     steadyAt(s, 63.0, 62.0, 1.0, rng, 3601.0);
     CHECK(s.view().phase == ipd_screen::Phase::Result && s.view().fromBefore && s.view().results.size() == 2);
     // Lost for kForgetSec: gone (the value on the page stays until it is measured again)
@@ -781,6 +815,130 @@ void takenOffTheResultsAreForgotten() {
     CHECK(s.view().phase == ipd_screen::Phase::Failed && s.view().failure == ipd_screen::Failure::OddValue);
     steadyAt(s, 60.0, 64.0, 12.0, rng, 3740.0);
     CHECK(s.view().results.size() == 1 && s.view().target == 61 && !s.view().fromBefore);
+}
+
+/**
+ * One stretch of the panel's loop while the headset is worn: the pupils this far apart, the eyes tracked, each clock its
+ * own (the panel's stops while the Frame sleeps, the boot clock doesn't).
+ * @param s the screen
+ * @param apartMm the pupils apart (mm)
+ * @param setting the dial's setting
+ * @param t0 the panel's clock at its start
+ * @param seconds how long
+ * @param asleep how far the boot clock is ahead of the panel's (s): the time since the boot asleep
+ * @param rng noise
+ * @return when the phase became Result (-1: never)
+ */
+double wornFor(ipd_screen::Screen& s, double apartMm, double setting, double t0, double seconds, double asleep,
+               std::mt19937& rng) {
+    std::normal_distribution<double> n(0.0, 0.3);
+    double resultAt = -1.0;
+    const long count = std::lround(seconds * kRate);
+    for (long i = 0; i < count; ++i) {
+        const double t = t0 + static_cast<double>(i) / kRate;
+        s.worn(t + asleep, true);
+        s.framesSeen(t);
+        s.add(0, t, {-apartMm / 2 + n(rng), -1.0 + n(rng), 7.0 + n(rng)});
+        s.add(1, t, {apartMm / 2 + n(rng), -1.0 + n(rng), 7.0 + n(rng)});
+        if (s.tick(t, setting).changed && s.view().phase == ipd_screen::Phase::Result) resultAt = t;
+    }
+    return resultAt;
+}
+
+void aSleepCountsAsTakenOff() {
+    std::mt19937 rng(24);
+    const double usual = ipd_screen::kSkipSec + ipd_screen::kSpanSec;
+    const UiText& en = uiText(Language::En);
+    const double nap = 600.0;
+    // Tracked right before the sleep and right after it (never seen lost), the page closed: forgotten, so the narrow side
+    // asks for the middle first
+    {
+        ipd_screen::Screen s;
+        s.open(10.0);
+        wornFor(s, 63.0, 64.0, 10.0, 12.0, 0.0, rng);
+        CHECK(s.results().size() == 1);
+        s.close();
+        s.worn(22.0, true);
+        s.worn(22.1 + nap, true);
+        CHECK(s.results().empty());
+        s.open(22.2);
+        s.tick(22.2, 62.0);
+        CHECK(s.view().phase == ipd_screen::Phase::Failed && s.view().failure == ipd_screen::Failure::MiddleFirst);
+    }
+    // Put to sleep with the eyes already lost, and still lost at the first looks after it: forgotten too
+    {
+        ipd_screen::Screen s;
+        s.open(10.0);
+        wornFor(s, 63.0, 64.0, 10.0, 12.0, 0.0, rng);
+        s.worn(23.0, false);
+        CHECK(s.results().size() == 1);
+        s.worn(23.1 + nap, false);
+        CHECK(s.results().empty());
+    }
+    // A break of 4 s (short of kForgetSec), asleep or not: kept, and the result on the page stays this wear's
+    {
+        ipd_screen::Screen s;
+        s.open(10.0);
+        wornFor(s, 63.0, 64.0, 10.0, 12.0, 0.0, rng);
+        wornFor(s, 63.0, 64.0, 22.0, 1.0, 4.0, rng);
+        CHECK(s.results().size() == 1 && s.view().phase == ipd_screen::Phase::Result && !s.view().fromBefore);
+    }
+    // Asleep while measuring: one of the results before and this one's frames of before are gone, and it starts over; the
+    // result is the one of who wears it now alone
+    {
+        ipd_screen::Screen s;
+        s.open(10.0);
+        wornFor(s, 66.0, 64.0, 10.0, 12.0, 0.0, rng);
+        CHECK(s.results().size() == 1);
+        s.open(30.0);
+        CHECK(wornFor(s, 66.0, 64.0, 30.0, 9.0, 0.0, rng) < 0 && s.measuring());
+        const double at = wornFor(s, 61.0, 64.0, 39.0, 12.0, nap, rng);
+        CHECK(std::fabs(at - (39.0 + usual)) < 0.1);
+        CHECK(s.results().size() == 1 && std::fabs(s.view().estimateMm - 61.75) < 0.2 && !s.view().fromBefore);
+        // (a break of 4 s in it doesn't start it over)
+        s.open(60.0);
+        wornFor(s, 61.0, 64.0, 60.0, 5.0, nap, rng);
+        CHECK(std::fabs(wornFor(s, 61.0, 64.0, 65.0, 7.0, nap + 4.0, rng) - (60.0 + usual)) < 0.1);
+    }
+    // Asleep with a result on the page: forgotten, the page says it is from before, its line not in the view; the next
+    // one is alone again
+    {
+        ipd_screen::Screen s;
+        s.open(10.0);
+        wornFor(s, 66.0, 64.0, 10.0, 12.0, 0.0, rng);
+        CHECK(s.tick(22.0, 64.0).showCaption && ipd_screen::basisLine(en, s.view()).empty());
+        s.worn(22.1 + nap, true);
+        const ipd_screen::Tick tick = s.tick(22.1, 64.0);
+        CHECK(!tick.showCaption && !tick.showDot && tick.cue.empty() && !tick.changed);
+        CHECK(s.results().empty() && s.view().phase == ipd_screen::Phase::Result && s.view().fromBefore);
+        CHECK(ipd_screen::basisLine(en, s.view()) == en.ipdBefore);
+        CHECK(!s.tick(23.0, 64.0).showCaption && s.tick(24.0, 64.5).showCaption);
+        s.open(30.0);
+        wornFor(s, 61.0, 64.0, 30.0, 12.0, nap, rng);
+        CHECK(s.results().size() == 1 && s.view().target == 62 && !s.view().fromBefore);
+    }
+    // The two clocks are never compared: with the boot clock far ahead of the panel's (or behind it) everything goes as
+    // without it, the time left, the time-out and the line's end too
+    for (const double ahead : {0.0, 1e6, -1e6}) {
+        std::mt19937 same(25);
+        ipd_screen::Screen s;
+        s.open(1000.0);
+        const double at = wornFor(s, 63.0, 64.0, 1000.0, 12.0, ahead, same);
+        CHECK(std::fabs(at - (1000.0 + usual)) < 0.1 && s.results().size() == 1);
+        CHECK(s.tick(at + ipd_screen::kCaptionHoldSec - 0.1, 64.0).showCaption);
+        CHECK(!s.tick(at + ipd_screen::kCaptionHoldSec + 0.1, 64.0).showCaption);
+        s.open(1100.0);
+        s.worn(1100.0 + ahead, true);
+        CHECK(s.results().empty());  // (88 s without a look)
+        s.tick(1100.0, 64.0);
+        s.worn(1104.0 + ahead, true);
+        s.framesSeen(1104.0);
+        s.tick(1104.0, 64.0);
+        CHECK(s.measuring() && s.view().secondsLeft == 6);
+        s.worn(1107.0 + ahead, true);
+        s.tick(1107.0, 64.0);
+        CHECK(s.view().failure == ipd_screen::Failure::NoCameras);
+    }
 }
 
 /**
@@ -927,6 +1085,8 @@ int main() {
     theNarrowSideShowsTheAverageAtOnce();
     couldNotMeasureThisTimeShowsTheAverage();
     takenOffTheResultsAreForgotten();
+    aSleepCountsAsTakenOff();
+    withoutTheSettingItSaysSoAtOnce();
     theCamerasFramesArePlacedFromTheirIrises();
     pastTheUsualTimeItSaysItIsStillMeasuring();
     theDevelopersChecksGatherAtTheEnds();

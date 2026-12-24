@@ -6348,8 +6348,10 @@ int runOverlay(const Options& options) {
                 std::fprintf(stderr, "[ipd] closed: an eye fit or another check started\n");
                 ipdScreen.close();
             }
-            // (the eyes lost a while: the headset was taken off, its results are forgotten)
-            ipdScreen.worn(nowSeconds(), std::isfinite(recenter.trackedSec()));
+            // (the eyes not seen a while: the headset was taken off, its results are forgotten. On the clock that runs
+            // through suspend, as auto re-center above: the Frame may sleep right away, and the first look after it
+            // already say "tracked")
+            ipdScreen.worn(bootSeconds(), std::isfinite(recenter.trackedSec()));
             const double setting = ipdScreen.active() ? vr.userIpdMm() : NAN;
             if (ipdScreen.measuring() && ipdGeometryOk) feedIpd(setting);
             // (Valve's gaze of each eye, once per status.json read while it measures: for the log line only)

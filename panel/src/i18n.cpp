@@ -261,6 +261,7 @@ UiText makeJapanese() {
     t.ipdFailedCaption = "うまく測れなかった。もう一回測ってみてね";
     t.ipdFailNoGeometry = "このヘッドセットの目のカメラの校正が読めなかったよ";
     t.ipdFailNoCameras = "目のカメラの値が届いてないよ。目のカメラが動いてるか見てから、もう一回測ってね";
+    t.ipdFailNoSetting = "いまの IPD の設定が SteamVR から読めなくて、測れなかったよ。少し待ってから、もう一回測ってみてね";
     t.ipdFailTooFew = "瞳がよく見えなかったよ。点をまっすぐ見て、もう一回測ってみてね";
     t.ipdFailUnsteady = "値が落ち着かなかったよ。頭と目を止めて、もう一回測ってみてね";
     t.ipdFailImplausible = "瞳が目のありそうにない場所に見えたよ。ヘッドセットをかぶり直して、もう一回測ってみてね";
@@ -1817,6 +1818,7 @@ UiText makeEnglish() {
     t.ipdFailedCaption = "Couldn't measure it. Try measuring again";
     t.ipdFailNoGeometry = "The headset's eye-camera calibration couldn't be read";
     t.ipdFailNoCameras = "Nothing is coming from the eye cameras. Check that they are running, then measure again";
+    t.ipdFailNoSetting = "SteamVR isn't giving the headset's IPD setting, so it couldn't measure. Wait a little and measure again";
     t.ipdFailTooFew = "Your pupils weren't seen well enough. Look straight at the dot and measure again";
     t.ipdFailUnsteady = "The readings didn't settle. Keep your head and eyes still and measure again";
     t.ipdFailImplausible = "The pupils showed where no eye should be. Put the headset on again and measure again";

@@ -1666,7 +1666,7 @@ impl Extractor {
     /// pupil ellipse's frame; crossings on the right (large x: the nasal side of both upright images, dark iris ->
     /// bright sclera) are preferred (feat2 calls them "nasal", its comments "temporal"). (R, inliers) as the median of
     /// them all, then (R, inliers) of the limbus's rays' largest group (limbus_group, LIMBUS_RISE_FLOOR), and whether
-    /// both of the limbus's rules gave that group (`Features::limbus_clear`).
+    /// both of the limbus's rules, with at least 4 rays to go by, gave that group (`Features::limbus_clear`).
     fn iris_fit(&self, p: &Pupil, xmax: f64) -> ((f64, u32), (f64, u32), bool) {
         let (cx, cy) = (p.cx, p.cy);
         let t = p.ell.angle_deg.to_radians();
@@ -1775,8 +1775,15 @@ impl Extractor {
         // (with fewer than 4 rays toward large x, the limbus from them all as before)
         let group = |l: &[f64]| limbus_group(if l.len() >= 4 { l } else { &rho });
         let (first, weak) = (group(&lim), group(&lim_weak));
-        // The two rules agree, or the weaker rise's group is nearer the running limbus radius (LIMBUS_RISE_FLOOR)
-        let clear = first.0.is_finite() && weak.0.is_finite() && (weak.0 - first.0).abs() < IRIS_GROUP_SHARE * first.0;
+        // The two rules agree, or the weaker rise's group is nearer the running limbus radius (LIMBUS_RISE_FLOOR). With
+        // fewer than 4 rays toward large x neither rule was used (both groups are the same one, of all the rays'
+        // edges, a lid's or a reflection's as well as the limbus's): nothing to learn the running radius from. On ten
+        // recordings (two wearers) that was 0-14% of the frames with a pupil and up to 3.7% of an eye's frames learnt
+        // from, their radii mostly larger (medians 0.96-1.18 x the running one, single ones up to 3.2 x)
+        let clear = lim.len() >= 4
+            && first.0.is_finite()
+            && weak.0.is_finite()
+            && (weak.0 - first.0).abs() < IRIS_GROUP_SHARE * first.0;
         let limbus = match self.limbus_ref.filter(|r| r.is_finite()) {
             Some(r) if !clear && weak.0.is_finite() && !((first.0 - r).abs() <= (weak.0 - r).abs()) => weak,
             _ => first,
@@ -2677,6 +2684,18 @@ mod tests {
         // One rise out of the iris (no ring inside it): both rules agree, a frame to learn from
         let (f, _) = ex.extract(&eye_on_sclera(120, 70, 305, 200), 347.0, None, None, None);
         assert!((f.limbus_r - 45.0).abs() < 2.5 && f.limbus_clear, "{f:?}");
+        // No edge toward large x (the picture stays at the iris's level there): the radius from the other side's rays,
+        // which the rules had no part in, so not a frame to learn from
+        let mut one_side = eye_on_sclera(120, 70, 400, 0);
+        for y in 0..H {
+            for x in 230..350 {
+                if (x as f64 - 230.0).hypot(y as f64 - 200.0) >= 45.0 {
+                    one_side[y * W + x] = 70;
+                }
+            }
+        }
+        let (f, _) = ex.extract(&one_side, 347.0, None, None, None);
+        assert!(f.ok_pupil && (f.limbus_r - 45.0).abs() < 2.5 && f.limbus_n >= 4 && !f.limbus_clear, "{f:?}");
         // The fainter ring inside the iris is not the limbus, with or without a running limbus radius
         let mut ex = Extractor::default();
         let (f, _) = ex.extract(&eye_with_band(400, 0), 347.0, None, None, None);

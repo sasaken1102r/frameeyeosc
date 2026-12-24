@@ -5918,6 +5918,25 @@ mod tests {
         assert!(!o.f.limbus_clear && (o.f.limbus_r - 40.0).abs() < 2.5, "{:?}", o.f);
         assert!((o.limbus_ref - 40.0).abs() < 2.5, "{}", o.limbus_ref);
         assert!((e.r_est.value - 80.0).abs() < 4.0, "the running iris radius on the band: {}", e.r_est.value);
+        // Frames with edges on the small-x side only, 70 px out: measured, but the rules had no ray to go by, so the
+        // running limbus radius doesn't follow them
+        let mut one_side = eye(120, 120);
+        for y in 0..vision::H {
+            for x in 0..350 {
+                let d = (x as f64 - 250.0).hypot(y as f64 - 200.0);
+                if (40.0..70.0).contains(&d) || (x >= 250 && d >= 40.0) {
+                    one_side[y * vision::W + x] = 60;
+                }
+            }
+        }
+        let learnt = e.limbus_est.len();
+        let mut last = None;
+        for k in 400..700 {
+            last = Some(e.process(&one_side, f64::NAN, k as f64 / FPS, &p));
+        }
+        let o = last.unwrap();
+        assert!((measured_limbus_r(&o.f) - 70.0).abs() < 3.0 && !o.f.limbus_clear, "{:?}", o.f);
+        assert!(e.limbus_est.len() <= learnt && (o.limbus_ref - 40.0).abs() < 2.5, "{}", o.limbus_ref);
     }
     #[test]
     fn a_lower_line_at_the_far_edge_of_its_band_keeps_the_last_lower_lid() {

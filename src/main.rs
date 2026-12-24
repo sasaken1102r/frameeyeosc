@@ -5927,6 +5927,7 @@ impl Bridge {
         self.eyeball.glints.store(wanted, Ordering::Relaxed);
         let eyeball = self.settings.gaze_source == config::GazeSource::Eyeball;
         self.source_log.note_fallback(self.smoother.pupil.stood_in(), self.smoother.pupil.turned());
+        self.source_log.note_back(self.smoother.pupil.back());
         for line in self.source_log.note(data.sample_time, sample.gaze_in_use) {
             if eyeball {
                 eprintln!("{}", line.replacen("Gaze source", "Gaze source (eyeball)", 1));

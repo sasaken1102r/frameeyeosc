@@ -250,40 +250,48 @@ struct UiText {
     const char* fitDone;             ///< right after a full fit
     const char* fitDoneCenter;       ///< right after re-centering
     const char* fitCardBoth;         ///< the card's one muted line under it: gaze and both eyelids fitted...
-    // "Measure IPD" (ipd_screen.h): its button beside "Fit again", its page on the Eye fit tab, the line under its dot
+    // "Measure IPD" (ipd_screen.h): its button at the Eye fit tab's foot, its pages there, the line in the view
     const char* ipdMeasure;          ///< the button
-    const char* ipdTitle;            ///< the page's title
+    const char* ipdTitle;            ///< small, above every page's big line
+    const char* ipdWidenFormat;      ///< the dial narrower than it measures: widen it (%s to where; big line, and in the view)
+    const char* ipdNarrowFormat;     ///< ...wider: narrow it
+    const char* ipdPrepareHowFormat;  ///< ...under it: it starts by itself there (%s)
+    const char* ipdAgainWidenFormat;  ///< ...the page's big line with an earlier result kept: widen it once more
+    const char* ipdAgainNarrowFormat;  ///< ...narrow it once more
+    const char* ipdAgainHowFormat;   ///< ...under it: the earlier result is kept (%s), it starts by itself there (%s)
     const char* ipdLookDot;          ///< measuring: the line under the dot, and the page's big line
     const char* ipdMeasuringHow;     ///< ...under it on the page
     const char* ipdStillLookDot;     ///< past the usual time, still measuring: the line under the dot
     const char* ipdStillMeasuring;   ///< ...the page's line under the big one
-    const char* ipdAdviseFormat;     ///< the result under the dot: set it to (%s the target, %s the setting now)
-    const char* ipdFineFormat;       ///< ...the setting is right (%s the setting now)
-    const char* ipdTargetFormat;     ///< the result's big line on the page (%s the target)
-    const char* ipdAverageFormat;    ///< ...what it rests on, from two results on (%s how many)
-    const char* ipdBefore;           ///< ...nothing measured this time: the one result from before
-    const char* ipdBeforeAverageFormat;  ///< ...the average of the results from before (%s how many)
-    const char* ipdFailedBefore;     ///< ...it couldn't measure this time: the one result from before
-    const char* ipdFailedBeforeAverageFormat;  ///< ...the average of the results from before (%s how many)
-    const char* ipdSettingFormat;    ///< ...the setting now under it (%s)
-    const char* ipdSettingOk;        ///< ...after it, when it is right
-    const char* ipdTurnHow;          ///< ...how to change it
-    const char* ipdNote;             ///< ...how sure it is
+    const char* ipdSecondsFormat;    ///< ...beside the bar: the seconds left (%s)
+    const char* ipdTargetFormat;     ///< the result: set it to (%s the target; big line, and in the view)
+    const char* ipdTurnHow;          ///< ...under it for the first result: the dot below follows the dial
+    const char* ipdMatched;          ///< ...the setting is right (big line, and in the view)
+    const char* ipdMatchedHowFormat;  ///< ...under it: it is at the width that fits (%s)
+    const char* ipdMatchedNearFormat;  ///< ...or near enough to it (%s the width, %s the setting now)
+    const char* ipdCaptionNowFormat;  ///< after a line in the view: the setting now (%s)
+    const char* ipdNowFormat;        ///< the scale's label over the setting now (%s)
+    const char* ipdScaleNarrow;      ///< ...its left end
+    const char* ipdScaleWide;        ///< ...its right end
+    const char* ipdNthFormat;        ///< a result's measurements, from the second on: which one (%s its number)
+    const char* ipdThisTime;         ///< ...the one just made
+    const char* ipdAverage;          ///< ...their average
+    const char* ipdAverageOfFormat;  ///< ...with how many (%s), when not all of them are shown
     const char* ipdFailed;           ///< couldn't measure: the page's big line
-    const char* ipdFailedCaption;    ///< ...the line under the dot
-    const char* ipdFailNoGeometry;   ///< ...why: no factory eye-camera calibration
+    const char* ipdFailedCaption;    ///< ...the line in the view
+    const char* ipdKeptFormat;       ///< ...an earlier result is kept (%s it, with "mm")
+    const char* ipdFailNoGeometry;   ///< ...why and what to do: no factory eye-camera calibration
     const char* ipdFailNoCameras;    ///< ...no frames from the eye cameras
     const char* ipdFailNoSetting;    ///< ...SteamVR doesn't say the headset's IPD setting
     const char* ipdFailTooFew;       ///< ...too few frames with a pupil
     const char* ipdFailUnsteady;     ///< ...never steady
     const char* ipdFailImplausible;  ///< ...the pupils where no eye sits
-    const char* ipdFailDialEnd;      ///< ...the dial near an end
-    const char* ipdFailFarOff;       ///< ...the dial further from the eyes than it measures right
-    const char* ipdFailMiddleFirst;  ///< ...the dial narrower than the middle, not measured at the middle first
+    const char* ipdFailFarOffFormat;  ///< ...the dial further from the eyes than it measures right (%s where it asks for it)
     const char* ipdFailOutOfRange;   ///< ...an estimate the dial can't be set to
     const char* ipdFailOddValue;     ///< ...an estimate no IPD is likely to be
-    const char* ipdDialMiddleFormat; ///< ...with the dial near an end: set it to the middle (%s mm) first
-    const char* ipdFailedDialCaption;  ///< ...the line under the dot then
+    const char* ipdStop;             ///< "Stop" (waiting for the dial, measuring)
+    const char* ipdBack;             ///< "Back to the earlier result"
+    const char* ipdStartOver;        ///< "Start over": the earlier results cleared
     const char* ipdAgain;            ///< "Measure again"
     const char* ipdClose;            ///< "Close"
     const char* fitCardGazeOnly;     ///< ...the gaze only (the eyelids learned)...

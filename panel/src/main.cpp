@@ -4028,6 +4028,8 @@ void applyHit(const PanelHit& hit, PanelModel& model, EyePanel& panel, Autostart
         case PanelAction::SlipStop:
         case PanelAction::SlipClose: return;  // ...and the headset slip test
         case PanelAction::IpdOpen:
+        case PanelAction::IpdBack:
+        case PanelAction::IpdStartOver:
         case PanelAction::IpdClose: return;  // ...and "Measure IPD"
         case PanelAction::ReseatStart:
         case PanelAction::ReseatStop:
@@ -5035,11 +5037,10 @@ int runOverlay(const Options& options) {
     std::string drawnGuest;
     const std::string guestRoot = guest_test::defaultDir();
     // "Measure IPD" (ipd_screen.h; the Eye fit tab, for every wearer): its screen; the headset's factory eye-camera
-    // calibration, read once when first needed; eyecam-rec's live file, read every frame while it measures (only
+    // calibration, read when first needed; eyecam-rec's live file, read every frame while it measures (only
     // read); the dot and the line under it while shown (the eye fit's target and the slip test's caption overlays:
     // never at once with them)
     ipd_screen::Screen ipdScreen;
-    bool ipdLoaded = false;
     bool ipdGeometryOk = false;
     std::string ipdGeometryError;
     ipd::Geometry ipdGeometry;
@@ -5051,21 +5052,25 @@ int runOverlay(const Options& options) {
     bool ipdDotUp = false;
     bool ipdCaptionUp = false;
     std::string drawnIpd;
-    // Open it (or measure again): not while an eye fit, a gaze error check, the slip or re-seat test or the guest
-    // test runs
-    const auto startIpd = [&]() {
+    // Open it, measure again, or start over (the earlier results cleared): not while an eye fit, a gaze error check, the
+    // slip or re-seat test or the guest test runs
+    const auto startIpd = [&](bool over) {
         if (fit.active() || measure.active() || slip.active() || reseat.active() || guest.active()) {
             std::fprintf(stderr, "[ipd] not now: another check or fit runs\n");
             return;
         }
-        if (!ipdLoaded) {
-            ipdLoaded = true;
+        // (read again after a failure: "Measure again" is what its page offers)
+        if (!ipdGeometryOk) {
             ipdGeometryOk = ipd::loadGeometry(ipd::kGeometryPath, ipdGeometry, ipdGeometryError);
             std::fprintf(stderr, "[ipd] factory eye-camera calibration: %s\n",
                          ipdGeometryOk ? "read" : ipdGeometryError.c_str());
         }
-        // (with the developer's checks shown, it gathers at the dial's ends too, for the log line)
-        ipdScreen.open(nowSeconds(), panel.devTools());
+        // (with the developer's checks shown, it gathers at the dial's ends first, for the log line)
+        if (over) {
+            ipdScreen.startOver(nowSeconds(), panel.devTools());
+        } else {
+            ipdScreen.open(nowSeconds(), panel.devTools());
+        }
         ipdGaze.clear();
         ipdGazeTime = NAN;
         if (!ipdGeometryOk) ipdScreen.fail(ipd_screen::Failure::NoGeometry, ipdGeometryError);
@@ -5757,7 +5762,11 @@ int runOverlay(const Options& options) {
                         std::fprintf(stderr, "[ipd] closed: another tab chosen\n");
                         ipdScreen.close();
                     }
-                    if (hit.action == PanelAction::IpdOpen) startIpd();
+                    if (hit.action == PanelAction::IpdOpen) startIpd(false);
+                    if (hit.action == PanelAction::IpdStartOver) startIpd(true);
+                    if (hit.action == PanelAction::IpdBack && ipdScreen.backToResult()) {
+                        std::fprintf(stderr, "[ipd] %s\n", ipd_screen::logLine(ipdScreen.view()).c_str());
+                    }
                     if (hit.action == PanelAction::IpdClose && ipdScreen.active()) {
                         std::fprintf(stderr, "[ipd] closed\n");
                         ipdScreen.close();
@@ -6351,7 +6360,7 @@ int runOverlay(const Options& options) {
             // (the eyes not seen a while: the headset was taken off, its results are forgotten. On the clock that runs
             // through suspend, as auto re-center above: the Frame may sleep right away, and the first look after it
             // already say "tracked")
-            ipdScreen.worn(bootSeconds(), std::isfinite(recenter.trackedSec()));
+            ipdScreen.worn(bootSeconds(), std::isfinite(recenter.trackedSec()), model.status.running);
             const double setting = ipdScreen.active() ? vr.userIpdMm() : NAN;
             if (ipdScreen.measuring() && ipdGeometryOk) feedIpd(setting);
             // (Valve's gaze of each eye, once per status.json read while it measures: for the log line only)
@@ -6363,8 +6372,12 @@ int runOverlay(const Options& options) {
             }
             const ipd_screen::Tick tick = ipdScreen.tick(nowSeconds(), setting);
             const ipd_screen::View& iv = ipdScreen.view();
-            if (tick.changed && iv.phase != ipd_screen::Phase::Measuring) {
+            // (a result, a failure, waiting for the dial, measuring by itself once it is there; the gaze is the
+            // measurement's that just ended)
+            if (tick.changed) {
                 std::fprintf(stderr, "[ipd] %s%s\n", ipd_screen::logLine(iv).c_str(), ipdGazeText(ipdGaze).c_str());
+                ipdGaze.clear();
+                ipdGazeTime = NAN;
             }
             if (!tick.cue.empty()) {
                 const std::string voice = guest_test::voiceDir() + "/" + tick.cue + ".wav";
@@ -6402,12 +6415,14 @@ int runOverlay(const Options& options) {
                 captionPainter.reset();
                 ipdCaptionUp = false;
             }
-            // (drawn again for each second, a result, the setting to 0.1 mm, a failure, what the result rests on)
+            // (drawn again for each second, a page, the setting to 0.1 mm, what the result rests on, what is kept)
             const std::string shown = std::to_string(static_cast<int>(iv.phase)) + "/" + std::to_string(iv.overtime) +
                                       "/" + std::to_string(iv.secondsLeft) + "/" + std::to_string(iv.target) + "/" +
                                       std::to_string(iv.matched) + "/" + ipd_screen::settingText(iv.settingMm) + "/" +
                                       std::to_string(static_cast<int>(iv.failure)) + "/" +
-                                      std::to_string(iv.results.size()) + "/" + std::to_string(iv.fromBefore);
+                                      std::to_string(iv.results.size()) + "/" + std::to_string(iv.fromBefore) + "/" +
+                                      std::to_string(iv.kept) + "/" + std::to_string(iv.narrower) + "/" +
+                                      std::to_string(static_cast<int>(iv.rangeHighMm));
             if (shown != drawnIpd) {
                 drawnIpd = shown;
                 model.ipd = iv;

@@ -3028,12 +3028,14 @@ void testToolNotice(const FontSet& fonts) {
 }
 
 /**
- * "Measure IPD": its button at the footer's left for everyone (not only with the developer's checks), and its page in
- * place of the tab's while it is open (measuring, a result with the setting, couldn't measure): "Measure again" and
- * "Close", nothing of the fit's; the lines under its dot. With PANEL_TEST_PNG_DIR the pages and lines as PNGs.
+ * "Measure IPD": its button at the footer's left for everyone (not only with the developer's checks), and its pages in
+ * place of the tab's while it is open (waiting for the dial, measuring, a result with the scale, that's it, couldn't
+ * measure): each with its own buttons in one row inside the card, nothing of the fit's; the lines in the view. With
+ * PANEL_TEST_PNG_DIR the pages and lines as PNGs.
  */
 void testIpdPage(const FontSet& fonts) {
     const char* pngDir = std::getenv("PANEL_TEST_PNG_DIR");
+    using ipd_screen::Phase;
     for (const Language language : {Language::Ja, Language::En}) {
         const std::string lang = language == Language::Ja ? "ja" : "en";
         const UiText& t = uiText(language);
@@ -3052,125 +3054,142 @@ void testIpdPage(const FontSet& fonts) {
             CHECK(open[0].x <= 440 && open[0].y > fit[0].y + fit[0].h + 300 && open[0].y + open[0].h <= 676);
             CHECK(open[0].hit.arg == 1);
             if (dev) continue;
-            if (pngDir != nullptr) panel.writePng(std::string(pngDir) + "/ipd_button_" + lang + "_2026-12-11_09-45-00.png");
-            // Its page: each phase
-            const auto page = [&](const std::string& name) {
+            const std::string stamp = "_" + lang + "_2026-12-24_21-10-00.png";
+            if (pngDir != nullptr) panel.writePng(std::string(pngDir) + "/ipd_button" + stamp);
+            // Its pages: the buttons it has, left to right, in one row in the card, apart from each other; all different
+            std::vector<std::vector<uint8_t>> drawn;
+            const auto page = [&](const std::string& name, const std::vector<PanelAction>& buttons) {
                 panel.render(m);
-                CHECK(hits(panel, PanelAction::IpdOpen).size() == 1 && hits(panel, PanelAction::IpdClose).size() == 1);
-                CHECK(hits(panel, PanelAction::FitStart).empty() && hits(panel, PanelAction::FitCenter).empty());
-                for (const EyePanel::HitArea& area : panel.hitAreas()) CHECK(area.y + area.h <= 680);
-                if (pngDir != nullptr) {
-                    panel.writePng(std::string(pngDir) + "/ipd_page_" + name + "_" + lang + "_2026-12-11_09-45-00.png");
+                std::vector<EyePanel::HitArea> row;
+                for (const EyePanel::HitArea& area : panel.hitAreas()) {
+                    CHECK(area.y + area.h <= 680);
+                    if (area.x >= 416 && area.y > 90) row.push_back(area);
                 }
+                std::sort(row.begin(), row.end(), [](const auto& a, const auto& b) { return a.x < b.x; });
+                CHECK(row.size() == buttons.size());
+                for (size_t i = 0; i < row.size() && i < buttons.size(); ++i) {
+                    CHECK(row[i].hit.action == buttons[i] && row[i].y == row[0].y && row[i].h >= 50);
+                    CHECK(row[i].x >= 438 && row[i].x + row[i].w <= 1154.5);
+                    if (i > 0) CHECK(row[i].x >= row[i - 1].x + row[i - 1].w + 8);
+                }
+                for (const std::vector<uint8_t>& other : drawn) CHECK(other != panel.toRgba());
+                drawn.push_back(panel.toRgba());
+                if (pngDir != nullptr) panel.writePng(std::string(pngDir) + "/ipd_page_" + name + stamp);
             };
-            m.ipd.phase = ipd_screen::Phase::Measuring;
+            const PanelAction stop = PanelAction::IpdClose;
+            const PanelAction again = PanelAction::IpdOpen;
+            const PanelAction back = PanelAction::IpdBack;
+            const PanelAction over = PanelAction::IpdStartOver;
+            // Waiting for the dial: narrow, wide, past an end, nearly there (the labels moved apart)
+            m.ipd.phase = Phase::Prepare;
+            m.ipd.settingMm = 60.0;
+            page("prepare", {stop});
+            m.ipd.settingMm = 63.3;
+            page("prepare_nearly", {stop});
+            m.ipd.settingMm = 57.6;
+            page("prepare_end", {stop});
+            m.ipd.narrower = true;
+            m.ipd.settingMm = 70.4;
+            page("prepare_wide", {stop});
+            // ...once more, an earlier result kept; after a measurement that read wrong away from the middle
+            m.ipd.narrower = false;
+            m.ipd.settingMm = 60.0;
+            m.ipd.kept = 60;
+            page("prepare_again", {back});
+            m.ipd.narrower = true;
+            m.ipd.settingMm = 69.6;
+            m.ipd.rangeHighMm = 66.0;
+            page("prepare_again_near", {back});
+            // Measuring; past the usual time still measuring, another line under the big one
+            m.ipd = ipd_screen::View();
+            m.ipd.phase = Phase::Measuring;
             m.ipd.progress = 0.6;
             m.ipd.secondsLeft = 6;
-            m.ipd.settingMm = 63.9;
-            page("measuring");
-            // Past the usual time: still measuring, another line under the big one
-            const std::vector<uint8_t> usual = panel.toRgba();
+            m.ipd.settingMm = 64.0;
+            page("measuring", {stop});
             m.ipd.overtime = true;
             m.ipd.progress = 0.8;
             m.ipd.secondsLeft = 12;
-            page("measuring_overtime");
-            CHECK(panel.toRgba() != usual);
-            m.ipd = ipd_screen::View();
-            m.ipd.phase = ipd_screen::Phase::Result;
-            m.ipd.target = 61;
-            m.ipd.estimateMm = 60.8;
-            m.ipd.settingMm = 63.9;
-            page("advise");
-            const std::vector<uint8_t> advise = panel.toRgba();
-            m.ipd.settingMm = 61.1;
-            m.ipd.matched = true;
-            page("matched");
-            CHECK(panel.toRgba() != advise);
-            // What the value rests on, under it: the wear's average, or from before (one result, several)
-            const auto basis = [&](const char* name, bool matched, std::vector<double> results, bool fromBefore) {
-                m.ipd.settingMm = matched ? 61.1 : 63.9;
+            page("measuring_overtime", {stop});
+            // The first result, the dial followed, on it, near enough to it
+            const auto result = [&](const std::string& name, std::vector<double> results, double setting, bool matched) {
+                m.ipd = ipd_screen::View();
+                m.ipd.phase = Phase::Result;
+                m.ipd.target = 60;
+                m.ipd.estimateMm = 60.1;
+                m.ipd.settingMm = setting;
                 m.ipd.matched = matched;
+                const size_t count = results.size();
                 m.ipd.results = std::move(results);
-                m.ipd.fromBefore = fromBefore;
-                page(name);
-                return panel.toRgba();
+                page(name, count > 1 ? std::vector<PanelAction> {over, again, stop} : std::vector<PanelAction> {again, stop});
             };
-            CHECK(basis("one_result", false, {60.8}, false) == advise);
-            const std::vector<uint8_t> average = basis("average", false, {60.8, 60.6, 61.0}, false);
-            const std::vector<uint8_t> before = basis("before", false, {60.8}, true);
-            const std::vector<uint8_t> beforeAverage = basis("before_average", false, {60.8, 60.6, 61.0}, true);
-            CHECK(average != advise && before != advise && beforeAverage != before && beforeAverage != average);
-            m.ipd.failure = ipd_screen::Failure::Unsteady;
-            CHECK(basis("failed_before_average", false, std::vector<double>(12, 60.8), true) != beforeAverage);
-            m.ipd.failure = ipd_screen::Failure::None;
-            basis("average_matched", true, std::vector<double>(12, 60.8), false);
-            m.ipd = ipd_screen::View();
-            m.ipd.phase = ipd_screen::Phase::Failed;
-            m.ipd.failure = ipd_screen::Failure::Unsteady;
-            page("failed");
-            m.ipd.failure = ipd_screen::Failure::NoCameras;
-            page("failed_cameras");
-            const std::vector<uint8_t> cameras = panel.toRgba();
-            // SteamVR doesn't say the setting
-            m.ipd.failure = ipd_screen::Failure::NoSetting;
-            page("failed_no_setting");
-            CHECK(panel.toRgba() != cameras);
-            // The dial near its narrow end: why, and the middle first
-            m.ipd.failure = ipd_screen::Failure::DialEnd;
-            m.ipd.settingMm = 57.8;
-            page("failed_dial");
-            CHECK(panel.toRgba() != cameras);
-            // Too far from the estimate: why, and the middle first
-            const std::vector<uint8_t> dial = panel.toRgba();
-            m.ipd.failure = ipd_screen::Failure::FarOff;
-            m.ipd.settingMm = 69.6;
-            page("failed_faroff");
-            CHECK(panel.toRgba() != dial && panel.toRgba() != cameras);
-            // The iris radii read wrong with the dial away from the middle: as too far, the middle first
-            m.ipd.failure = ipd_screen::Failure::DialAway;
-            m.ipd.settingMm = 60.0;
-            page("failed_away");
-            CHECK(panel.toRgba() != cameras);
-            // The dial narrower than the middle with no result there yet: measure at the middle first
-            const std::vector<uint8_t> away = panel.toRgba();
-            m.ipd.failure = ipd_screen::Failure::MiddleFirst;
-            m.ipd.settingMm = 62.0;
-            page("failed_middle_first");
-            CHECK(panel.toRgba() != away);
-            m.ipd.failure = ipd_screen::Failure::OddValue;
-            m.ipd.settingMm = 64.0;
-            page("failed_odd");
+            result("result", {60.1}, 64.0, false);
+            result("result_nearly", {60.1}, 61.3, false);
+            result("result_no_setting", {60.1}, NAN, false);
+            result("matched", {60.1}, 60.0, true);
+            result("matched_near", {60.1}, 60.9, true);
+            // ...from the second on, each and the average
+            result("result_second", {60.4, 59.7, 60.1}, 64.0, false);
+            result("result_many", std::vector<double>(12, 60.1), 64.0, false);
+            result("matched_second", {60.4, 59.7, 60.1}, 60.0, true);
+            // At the scale's ends the labels stay inside
+            result("result_end", {60.1}, 69.9, false);
+            m.ipd.target = 58;
+            m.ipd.settingMm = 57.6;
+            page("result_narrow_end", {again, stop});
+            m.ipd.target = 70;
+            m.ipd.settingMm = 69.2;
+            page("result_wide_end", {again, stop});
+            // Couldn't measure: with an earlier result kept, without; the longest text of each kind
+            const auto failed = [&](const std::string& name, ipd_screen::Failure failure, int kept) {
+                m.ipd = ipd_screen::View();
+                m.ipd.phase = Phase::Failed;
+                m.ipd.failure = failure;
+                m.ipd.settingMm = 64.0;
+                m.ipd.kept = kept;
+                page(name, {kept > 0 ? back : stop, again});
+            };
+            failed("failed", ipd_screen::Failure::TooFew, 0);
+            failed("failed_kept", ipd_screen::Failure::TooFew, 60);
+            failed("failed_faroff_kept", ipd_screen::Failure::FarOff, 60);
+            failed("failed_range_kept", ipd_screen::Failure::OutOfRange, 60);
+            failed("failed_cameras", ipd_screen::Failure::NoCameras, 0);
+            failed("failed_no_setting", ipd_screen::Failure::NoSetting, 0);
+            failed("failed_geometry", ipd_screen::Failure::NoGeometry, 0);
             // Closed: the tab as before
             m.ipd = ipd_screen::View();
             panel.render(m);
             CHECK(hits(panel, PanelAction::IpdClose).empty() && hits(panel, PanelAction::FitStart).size() == 1);
-            // The lines under the dot
+            // The lines in the view
             std::vector<uint8_t> rgba;
             const std::string dir = pngDir != nullptr ? std::string(pngDir) + "/" : std::string();
             ipd_screen::View v;
             const auto line = [&](const std::string& name, double progress, int seconds) {
                 renderCaption(fonts, ipd_screen::caption(t, v), progress, seconds, rgba,
-                              pngDir != nullptr ? dir + "ipd_caption_" + name + "_" + lang + "_2026-12-11_09-45-00.png"
-                                                : "");
+                              pngDir != nullptr ? dir + "ipd_caption_" + name + stamp : "");
                 CHECK(rgba.size() == static_cast<size_t>(kCaptionImageW) * kCaptionImageH * 4);
             };
-            v.phase = ipd_screen::Phase::Measuring;
+            v.phase = Phase::Prepare;
+            v.settingMm = 60.0;
+            line("prepare", 0.0, 0);
+            v.narrower = true;
+            v.settingMm = 70.4;
+            line("prepare_wide", 0.0, 0);
+            v.phase = Phase::Measuring;
             line("measuring", 0.6, 6);
             v.overtime = true;
             line("measuring_overtime", 0.8, 12);
             v.overtime = false;
-            v.phase = ipd_screen::Phase::Result;
-            v.target = 61;
-            v.estimateMm = 60.8;
+            v.phase = Phase::Result;
+            v.target = 60;
+            v.estimateMm = 60.1;
             v.settingMm = 63.9;
             line("advise", 0.0, 0);
-            v.settingMm = 61.1;
+            v.settingMm = 60.0;
             v.matched = true;
             line("matched", 0.0, 0);
-            v.phase = ipd_screen::Phase::Failed;
+            v.phase = Phase::Failed;
             line("failed", 0.0, 0);
-            v.settingMm = 60.0;
-            line("failed_dial", 0.0, 0);
         }
     }
 }

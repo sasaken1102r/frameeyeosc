@@ -5387,77 +5387,188 @@ void EyePanel::drawFitHelpButton(const Pen& pen, double x, double y, double size
     addButton(hit, x, y, size, size, true);
 }
 
+namespace {
+
+/**
+ * "Measure IPD"'s scale: the dial from its narrow end to its wide one, where it stands now (a white dot) and where to set
+ * it (a ring), each with its label above; before measuring also the settings it measures at (tinted). Once the setting is
+ * right one green ring round the dot.
+ * @param pen where to draw
+ * @param t texts
+ * @param v the screen
+ * @param x left
+ * @param y top (of the labels)
+ * @param width its width
+ * @return the height it took
+ */
+double drawIpdScale(const Pen& pen, const UiText& t, const ipd_screen::View& v, double x, double y, double width) {
+    constexpr double kLabel = 19;  // the labels' size
+    constexpr double kRing = 19;   // the ring's radius
+    constexpr double kBar = 14;
+    // (1 mm past the settings it can advise: the dial itself goes a little past them, and there it is outside the tint)
+    constexpr double kLowMm = ipd::kDialMinMm - 1.0;
+    constexpr double kHighMm = ipd::kDialMaxMm + 1.0;
+    const double cy = y + kLabel + 14 + kRing;
+    // (the ends' marks stay inside the bar)
+    const auto at = [&](double mm) {
+        const double part = std::clamp((mm - kLowMm) / (kHighMm - kLowMm), 0.0, 1.0);
+        return x + kRing + part * (width - 2 * kRing);
+    };
+    fillRounded(pen, x, cy - kBar / 2, width, kBar, kBar / 2, kControlHover);
+    const bool preparing = v.phase == ipd_screen::Phase::Prepare;
+    if (preparing) {
+        const double from = at(ipd_screen::kRangeLowMm);
+        fillRounded(pen, from, cy - kBar / 2, at(v.rangeHighMm) - from, kBar, kBar / 2, blendColor(kAccent, kCard, 0.5));
+    }
+    const int target = preparing ? ipd_screen::kDialMiddleMm : v.target;
+    const bool known = std::isfinite(v.settingMm);
+    const double nowX = known ? at(v.settingMm) : 0;
+    // (right: the ring goes with the dot, also when that is near enough to the target and not on it)
+    const double targetX = v.matched && known ? nowX : at(target);
+    drawRing(pen.cr, targetX, cy, kRing - 2.5, 5, v.matched ? kSuccess : kAccent);
+    if (known) drawDot(pen.cr, nowX, cy, 10, kText);
+    // The labels over them, moved apart where they would meet, and kept inside
+    const std::string nowText = formatText(t.ipdNowFormat, ipd_screen::settingText(v.settingMm));
+    const std::string targetText = std::to_string(target) + " mm";
+    const double nowW = pen.measure(nowText, kLabel, true);
+    const double targetW = pen.measure(targetText, kLabel, true);
+    double nowLeft = nowX - nowW / 2;
+    double targetLeft = targetX - targetW / 2;
+    if (known && !v.matched) {
+        const bool nowFirst = nowX <= targetX;
+        double& first = nowFirst ? nowLeft : targetLeft;
+        double& second = nowFirst ? targetLeft : nowLeft;
+        const double firstW = nowFirst ? nowW : targetW;
+        const double secondW = nowFirst ? targetW : nowW;
+        constexpr double kGap = 16;
+        if (const double over = first + firstW + kGap - second; over > 0) {
+            first -= over / 2;
+            second += over / 2;
+        }
+        // (one kept inside at an end moves the other on only when they would meet)
+        first = std::max(first, x);
+        second = std::min(std::max(second, first + firstW + kGap), x + width - secondW);
+        first = std::min(first, second - kGap - firstW);
+    }
+    nowLeft = std::clamp(nowLeft, x, x + width - nowW);
+    targetLeft = std::clamp(targetLeft, x, x + width - targetW);
+    if (known) pen.text(nowLeft, y + kLabel, nowText, kLabel, kText, true);
+    if (!v.matched) pen.text(targetLeft, y + kLabel, targetText, kLabel, kAccent, true);
+    const double ends = cy + kRing + 20;
+    pen.text(x, ends, t.ipdScaleNarrow, 16, kTextMuted);
+    pen.text(x + width - pen.measure(t.ipdScaleWide, 16, false), ends, t.ipdScaleWide, 16, kTextMuted);
+    return ends + 6 - y;
+}
+
+}  // namespace
+
 void EyePanel::drawIpd(const Pen& pen, const UiText& t, const ipd_screen::View& v) {
     using ipd_screen::Phase;
     const double x0 = kInnerX;
     const double x1 = kInnerRight;
     const double width = x1 - x0;
-    const auto paragraph = [&](double& baseline, const std::string& text, double size, Color color, bool bold,
-                               size_t maxLines) {
-        for (const std::string& line : wrapText(pen, text, size, bold, width, maxLines)) {
-            pen.text(x0, baseline, line, size, color, bold);
-            baseline += size * 1.45;
+    // The small title, the page's big line and its text
+    pen.text(x0, kContentY + 40, t.ipdTitle, 18, kTextMuted, true);
+    const std::string title = ipd_screen::pageTitle(t, v);
+    const Color titleColor = v.phase == Phase::Failed ? kWarning : v.matched ? kSuccess : kText;
+    pen.text(x0, kContentY + 96, title, fitSize(pen, title, 34, 22, width, true), titleColor, true);
+    double y = kContentY + 122;
+    if (const std::string body = ipd_screen::pageText(t, v); !body.empty()) {
+        for (const std::string& line : wrapText(pen, body, 19, false, width, 3)) {
+            pen.text(x0, y + 19, line, 19, kText);
+            y += 29;
         }
-    };
-    const double top = kContentY + 18;
-    pen.text(x0, top + 24, t.ipdTitle, fitSize(pen, t.ipdTitle, 22, 16, width, true), kText, true);
-    double baseline = top + 96;
+        y += 14;
+    }
     switch (v.phase) {
         case Phase::Closed: break;
         case Phase::Measuring: {
-            paragraph(baseline, t.ipdLookDot, 30, kText, true, 2);
-            baseline += 6;
-            paragraph(baseline, v.overtime ? t.ipdStillMeasuring : t.ipdMeasuringHow, 17, kTextMuted, false, 3);
-            // The usual time left, running down (past it, still measuring: the time left until it gives up)
-            const double barY = baseline + 8;
-            const double barW = width - 80;
-            fillRounded(pen, x0, barY, barW, 12, 6, kBorder);
-            if (v.progress > 0.001) fillRounded(pen, x0, barY, std::max(12.0, barW * v.progress), 12, 6, kAccent);
-            if (v.secondsLeft > 0) pen.text(x0 + barW + 16, barY + 12, std::to_string(v.secondsLeft), 20, kTextMuted, true);
+            // The time left, running down (past the usual one, still measuring: until it gives up)
+            y += 16;
+            const double sideW = pen.measure(formatText(t.ipdSecondsFormat, "00"), 22, true);
+            const double barW = width - sideW - 20;
+            fillRounded(pen, x0, y, barW, 14, 7, kBorder);
+            if (v.progress > 0.001) fillRounded(pen, x0, y, std::max(14.0, barW * v.progress), 14, 7, kAccent);
+            const std::string left = formatText(t.ipdSecondsFormat, std::to_string(v.secondsLeft));
+            pen.text(x1 - pen.measure(left, 22, true), centerBaseline(y, 14, 22), left, 22, kText, true);
             break;
         }
         case Phase::Result: {
-            const std::string title = ipd_screen::resultTitle(t, v);
-            paragraph(baseline, title, fitSize(pen, title, 34, 22, width, true), kText, true, 1);
-            // (how many measurements it averages, or that it is from before)
-            if (const std::string basis = ipd_screen::basisLine(t, v); !basis.empty()) {
-                baseline -= 10;
-                paragraph(baseline, basis, fitSize(pen, basis, 17, 13, width, false), kTextMuted, false, 1);
-                baseline += 6;
+            // Each measurement and the average, from the second one on
+            const std::vector<ipd_screen::Chip> chips = ipd_screen::resultChips(t, v);
+            double x = x0;
+            for (const ipd_screen::Chip& chip : chips) {
+                const Color color = chip.average ? kAccent : kText;
+                const double labelW = pen.measure(chip.label, 19, chip.average);
+                const double w = labelW + 9 + pen.measure(chip.value, 19, true) + 28;
+                // (the average stands out by its color, without a box)
+                if (!chip.average) fillRounded(pen, x, y, w, 42, 14, kControl);
+                pen.text(x + 14, centerBaseline(y, 42, 19), chip.label, 19, color, chip.average);
+                pen.text(x + 14 + labelW + 9, centerBaseline(y, 42, 19), chip.value, 19, color, true);
+                x += w + 10;
             }
-            baseline += 10;
-            // The setting now, as the dial turns ("That's it" once it is right)
-            const std::string setting = formatText(t.ipdSettingFormat, ipd_screen::settingText(v.settingMm));
-            pen.text(x0, baseline, setting, 26, v.matched ? kSuccess : kText, true);
-            if (v.matched) {
-                pen.text(x0 + pen.measure(setting, 26, true) + 18, baseline, t.ipdSettingOk, 22, kSuccess, true);
-            }
-            baseline += 26 * 1.45 + 6;
-            paragraph(baseline, t.ipdTurnHow, 17, kText, false, 2);
-            baseline += 4;
-            paragraph(baseline, t.ipdNote, 15, kTextMuted, false, 2);
+            if (!chips.empty()) y += 42 + 18;
+            drawIpdScale(pen, t, v, x0, y + 6, width);
             break;
         }
-        case Phase::Failed:
-            paragraph(baseline, t.ipdFailed, 30, kWarning, true, 1);
-            baseline += 6;
-            paragraph(baseline, ipd_screen::failureText(t, v), 17, kText, false, 3);
-            // (the dial near an end: the middle first)
-            if (const std::string hint = ipd_screen::dialHint(t, v); !hint.empty()) {
-                baseline += 4;
-                paragraph(baseline, hint, 17, kWarning, true, 2);
+        case Phase::Prepare: drawIpdScale(pen, t, v, x0, y + 6, width); break;
+        case Phase::Failed: {
+            if (v.kept == 0) break;
+            // The earlier result is still there
+            fillRounded(pen, x0, y, width, 52, 16, kControl);
+            const std::string format = t.ipdKeptFormat;
+            const size_t mark = format.find("%s");
+            double x = x0 + 18;
+            const auto part = [&](const std::string& text, bool bold) {
+                pen.text(x, centerBaseline(y, 52, 19), text, 19, kText, bold);
+                x += pen.measure(text, 19, bold);
+            };
+            part(format.substr(0, mark), false);
+            part(std::to_string(v.kept) + " mm", true);
+            if (mark != std::string::npos) part(format.substr(mark + 2), false);
+            break;
+        }
+    }
+    // The buttons, the last at the right; the filled one is what comes next
+    struct Button {
+        const char* label;
+        PanelAction action;
+        bool filled;
+    };
+    std::vector<Button> buttons;
+    switch (v.phase) {
+        case Phase::Closed: break;
+        case Phase::Prepare:
+            if (v.kept > 0) {
+                buttons = {{t.ipdBack, PanelAction::IpdBack, false}};
+            } else {
+                buttons = {{t.ipdStop, PanelAction::IpdClose, false}};
             }
             break;
+        case Phase::Measuring: buttons = {{t.ipdStop, PanelAction::IpdClose, false}}; break;
+        case Phase::Result:
+            if (v.results.size() > 1) buttons.push_back({t.ipdStartOver, PanelAction::IpdStartOver, false});
+            buttons.push_back({t.ipdAgain, PanelAction::IpdOpen, false});
+            buttons.push_back({t.ipdClose, PanelAction::IpdClose, v.matched});
+            break;
+        case Phase::Failed:
+            if (v.kept > 0) {
+                buttons.push_back({t.ipdBack, PanelAction::IpdBack, false});
+            } else {
+                buttons.push_back({t.ipdClose, PanelAction::IpdClose, false});
+            }
+            buttons.push_back({t.ipdAgain, PanelAction::IpdOpen, true});
+            break;
     }
-    // "Close", and "Measure again" beside it (the main button once there is a result or a failure)
     const double buttonH = 56;
-    const double buttonY = kContentY + kContentH - 18 - buttonH;
-    const double closeW = std::max(140.0, pen.measure(t.ipdClose, 18, true) + 48);
-    drawButton(pen, x1 - closeW, buttonY, closeW, buttonH, t.ipdClose, {PanelAction::IpdClose, nullptr, 0}, true, false,
-               18);
-    const double againW = std::max(220.0, pen.measure(t.ipdAgain, 19, true) + 56);
-    drawButton(pen, x1 - closeW - 14 - againW, buttonY, againW, buttonH, t.ipdAgain, {PanelAction::IpdOpen, nullptr, 1},
-               true, v.phase != Phase::Measuring, 19);
+    double right = x1;
+    for (size_t i = buttons.size(); i-- > 0;) {
+        const Button& b = buttons[i];
+        const double w = std::max(140.0, pen.measure(b.label, 19, true) + 52);
+        drawButton(pen, right - w, kContentY + kContentH - 18 - buttonH, w, buttonH, b.label, {b.action, nullptr, 1}, true,
+                   b.filled, 19);
+        right -= w + 14;
+    }
 }
 
 void EyePanel::drawEyeFitHelp(const Pen& pen, const UiText& t) {

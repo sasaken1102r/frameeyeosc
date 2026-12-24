@@ -69,8 +69,10 @@ enum class PanelAction {
     FitHelp,           ///< the Eye fit tab's help page: arg 1 open ("What each button does"), 0 back (inside the panel)
     FitMenu,           ///< the Eye fit tab's "..." menu: arg 1 open, 0 closed (handled inside the panel)
     GazeSourcePick,    ///< show "Gaze source"'s row arg (GazeSource) in the detail panel (handled inside the panel)
-    IpdOpen,           ///< "Measure IPD" beside "Fit again", and "Measure again" on its page (the caller runs it)
-    IpdClose,          ///< ...its page's "Close"
+    IpdOpen,           ///< "Measure IPD" at the Eye fit tab's foot, and "Measure again" on its pages (the caller runs it)
+    IpdClose,          ///< ...its pages' "Stop" / "Close"
+    IpdBack,           ///< ...its pages' "Back to the earlier result"
+    IpdStartOver,      ///< ...its result's "Start over" (the earlier results cleared, then measured)
     LidsPage,          ///< show the Eyelids tab's sub-tab arg (LidsPage; handled inside the panel, which opens the tab;
                        ///< the caller remembers it, see lidsPage)
     GazePage,          ///< show the Gaze tab's sub-tab arg (GazePage; handled inside the panel, which opens the tab;
@@ -1569,8 +1571,9 @@ private:
     void drawEyeFitHelp(const Pen& pen, const UiText& t);
 
     /**
-     * "Measure IPD"'s page (ipd_screen.h) in place of the Eye fit tab's: what to do while it measures, the IPD to set
-     * with what it rests on and the setting now under it, or why it couldn't measure; "Measure again" and "Close" at the bottom right.
+     * "Measure IPD"'s pages (ipd_screen.h) in place of the Eye fit tab's: the dial to set first (its scale: where it is,
+     * where it goes, where it measures), the dot to look at with the time left, the IPD to set on the same scale with
+     * the measurements it averages, or why it couldn't measure; the buttons at the bottom right.
      * @param pen where to draw
      * @param t texts
      * @param v the screen

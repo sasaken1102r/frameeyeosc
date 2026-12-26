@@ -177,7 +177,8 @@ pub struct LiveShm {
     pub _pad3: u32,
     /// Each eye's iris (limbus) radius measured on this frame (px, the same picture as `LiveGlint::pupil_x`;
     /// live::measured_limbus_r, the iris rays' largest group): NaN on a frame that did not measure it (no whole pupil
-    /// of the usual or the extended search, too few of the iris's edge rays). The panel's IPD estimate takes the eye's
+    /// of the usual or the extended search, too few of the iris's edge rays, or none near the horizontal:
+    /// feat::LIMBUS_MIDDLE_RAYS). The panel's IPD estimate takes the eye's
     /// distance from the camera from it.
     pub iris_r: [f32; 2],
     /// POINTS_VERSION once the glint points part is written.

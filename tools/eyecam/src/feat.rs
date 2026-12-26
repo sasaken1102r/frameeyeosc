@@ -143,6 +143,24 @@ const IRIS_GROUP_SHARE: f64 = 0.08;
 /// running radius there, and the panel's IPD measurement never got steady.
 const LIMBUS_RISE_FLOOR: f64 = 0.6;
 const LIMBUS_RISE_SHARE: f64 = 0.2;
+/// Since 2026-12-26 a group of the rays toward large x (IRIS_GROUP_SHARE) is the limbus only with at least this many of
+/// its rays within LIMBUS_MIDDLE_DEG of the horizontal: with the sclera hardly brighter than the iris, or a wide pupil
+/// next to a gradual limbus, the middle rays find no edge there, and a few rays into the upper lid and a few into the
+/// lower one can agree by chance. Both rules (LIMBUS_RISE_FLOOR) then give that same group, so the running limbus
+/// radius learnt it as well (`Features::limbus_clear`), and the panel's check against that radius let it through: in a
+/// replay with the eyes held on the middle dot one eye's limbus and its running radius both read about 1.4 x, and the
+/// IPD would have come out about a tenth too narrow. Such a frame has no limbus radius now. Replays of 13 recordings
+/// (two wearers): radii over 1.15 x the recording's median 1-42% of an eye's frames -> 0.4-23%, with the dial held still
+/// the panel's estimates within 0.2 mm of before at every setting.
+const LIMBUS_MIDDLE_DEG: i32 = 20;
+const LIMBUS_MIDDLE_RAYS: usize = 2;
+
+/// Whether the group around a limbus radius `r` (limbus_group's, of these rays' (radius, degrees from the horizontal))
+/// has LIMBUS_MIDDLE_RAYS of its rays near the horizontal.
+fn limbus_in_the_middle(rays: &[(f64, i32)], r: f64) -> bool {
+    let middle = |&&(x, deg): &&(f64, i32)| deg.abs() <= LIMBUS_MIDDLE_DEG && (x - r).abs() < IRIS_GROUP_SHARE * r;
+    rays.iter().filter(middle).count() >= LIMBUS_MIDDLE_RAYS
+}
 
 /// The largest group of radii (IRIS_GROUP_SHARE): its median, then the median of the radii within the share of that,
 /// and how many those are; NaN with fewer than 3.
@@ -1678,8 +1696,9 @@ impl Extractor {
         let nr = ((95.0 - start) / 0.75).ceil().max(0.0) as usize;
         let rs: Vec<f64> = (0..nr).map(|i| start + i as f64 * 0.75).collect();
         let mut res: Vec<(f64, bool)> = Vec::new();
-        let mut lim: Vec<f64> = Vec::new();
-        let mut lim_weak: Vec<f64> = Vec::new();
+        // The limbus's rays toward large x by its two rules: (radius, degrees from the horizontal)
+        let mut lim: Vec<(f64, i32)> = Vec::new();
+        let mut lim_weak: Vec<(f64, i32)> = Vec::new();
         let mut prof: Vec<f64> = Vec::with_capacity(nr);
         let mut rok: Vec<f64> = Vec::with_capacity(nr);
         let degs = (0..17).map(|i| -40 + 5 * i).chain((0..17).map(|i| 140 + 5 * i));
@@ -1753,8 +1772,8 @@ impl Extractor {
             // the first weaker one before it (LIMBUS_RISE_FLOOR)
             if large_x {
                 let first = first_rise(2).unwrap_or(strongest);
-                lim.push(radius(first));
-                lim_weak.push(radius((2..first).find(|&i| weak_rise(i)).unwrap_or(first)));
+                lim.push((radius(first), deg));
+                lim_weak.push((radius((2..first).find(|&i| weak_rise(i)).unwrap_or(first)), deg));
             }
             // Toward large x the limbus is the first rise out of the iris: an earlier rise of its own (the gradient
             // falls back below IRIS_VALLEY of it before the strongest) at least IRIS_FIRST_SHARE as strong is the
@@ -1772,8 +1791,15 @@ impl Extractor {
         }
         let large_x_n = res.iter().filter(|r| r.1).count();
         let mut rho: Vec<f64> = res.iter().filter(|r| large_x_n < 4 || r.1).map(|r| r.0).collect();
-        // (with fewer than 4 rays toward large x, the limbus from them all as before)
-        let group = |l: &[f64]| limbus_group(if l.len() >= 4 { l } else { &rho });
+        // (with fewer than 4 rays toward large x, the limbus from them all as before; a group of the rays toward large x
+        // needs some near the horizontal, LIMBUS_MIDDLE_RAYS)
+        let group = |l: &[(f64, i32)]| {
+            if l.len() < 4 {
+                return limbus_group(&rho);
+            }
+            let (r, n) = limbus_group(&l.iter().map(|x| x.0).collect::<Vec<f64>>());
+            if limbus_in_the_middle(l, r) { (r, n) } else { (f64::NAN, 0) }
+        };
         let (first, weak) = (group(&lim), group(&lim_weak));
         // The two rules agree, or the weaker rise's group is nearer the running limbus radius (LIMBUS_RISE_FLOOR). With
         // fewer than 4 rays toward large x neither rule was used (both groups are the same one, of all the rays'
@@ -2253,6 +2279,49 @@ mod tests {
         // Fewer than 3 agree: none
         assert!(limbus_group(&[40.0, 41.0, 60.0, 80.0]).0.is_nan());
         assert!(limbus_group(&[]).0.is_nan());
+    }
+
+    #[test]
+    fn a_group_of_rays_into_the_lids_alone_is_not_the_limbus() {
+        // Two rays into the upper lid and three into the lower one agree near 60 by chance
+        let lids = [(61.0, -40), (59.0, -35), (59.5, 30), (60.0, 35), (62.0, 40)];
+        assert!(limbus_group(&lids.map(|x| x.0)).0 > 0.0 && !limbus_in_the_middle(&lids, 60.0));
+        // One ray near the horizontal that agrees is not enough, two are; rays there that do not agree do not count
+        let with = |more: &[(f64, i32)]| limbus_in_the_middle(&[&lids[..], more].concat(), 60.0);
+        assert!(!with(&[(60.0, 0)]) && with(&[(60.0, -20), (60.0, 20)]) && !with(&[(45.0, 0), (45.0, 5), (60.0, 10)]));
+        assert!(!limbus_in_the_middle(&lids, f64::NAN));
+    }
+
+    #[test]
+    fn an_eye_whose_limbus_shows_no_edge_has_no_limbus_radius_from_the_lids() {
+        // The sclera at the iris's own level: the only edges are the lids' (bright skin above and below), at the same
+        // distance on the rays into them
+        let mut img = eye_on_sclera(70, 70, 400, 0);
+        for y in 0..H {
+            for x in 230..350 {
+                let (dx, dy) = (x as f64 - 230.0, y as f64 - 200.0);
+                if dy.abs() > 25.0 && dx.hypot(dy) > 60.0 {
+                    img[y * W + x] = 160;
+                }
+            }
+        }
+        let mut ex = Extractor::default();
+        let (f, _) = ex.extract(&img, 347.0, None, None, None);
+        assert!(f.ok_pupil && f.iris_r.is_finite() && f.limbus_r.is_nan() && f.limbus_n == 0 && !f.limbus_clear, "{f:?}");
+        // Nor with a running limbus radius at the lids' distance
+        ex.limbus_ref = Some(f.iris_r);
+        let (f, _) = ex.extract(&img, 347.0, None, None, None);
+        assert!(f.limbus_r.is_nan() && !f.limbus_clear, "{f:?}");
+        // With the limbus's edge back on the middle rays, it is the limbus
+        for y in 175..=225 {
+            for x in 230..350 {
+                if (x as f64 - 230.0).hypot(y as f64 - 200.0) >= 45.0 {
+                    img[y * W + x] = 120;
+                }
+            }
+        }
+        let (f, _) = Extractor::default().extract(&img, 347.0, None, None, None);
+        assert!((f.limbus_r - 45.0).abs() < 2.5 && f.limbus_n >= 4 && f.limbus_clear, "{f:?}");
     }
 
     #[test]

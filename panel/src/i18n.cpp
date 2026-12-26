@@ -255,8 +255,8 @@ UiText makeJapanese() {
     t.ipdStillMeasuring = "まだ値が落ち着かないから、もう少し測ってるよ。そのまま点を見ててね";
     t.ipdSecondsFormat = "あと %s 秒";
     t.ipdTargetFormat = "IPD を %s mm くらいに合わせてみてね";
-    t.ipdRoughHow = "だいたいの目安だよ。かぶり直してもう一回測ると、確かめられるよ";
-    t.ipdRoughTurnHow = "だいたいの目安だよ。かぶり直してもう一回測ると、確かめられるよ。\n"
+    t.ipdRoughHow = "だいたいの目安だよ。かぶるたびに 2〜3 mm 変わることもあるよ";
+    t.ipdRoughTurnHow = "だいたいの目安だよ。かぶるたびに 2〜3 mm 変わることもあるよ。\n"
                         "ダイヤルを回すと、「いま」の丸も動くよ";
     t.ipdFine = "いまのままで大丈夫そう";
     t.ipdFineHowFormat = "測った幅も %s mm くらいだったよ";
@@ -1827,8 +1827,8 @@ UiText makeEnglish() {
     t.ipdStillMeasuring = "The readings haven't settled yet, so it keeps measuring a little longer. Keep looking at the dot";
     t.ipdSecondsFormat = "%s s left";
     t.ipdTargetFormat = "Try the IPD at about %s mm";
-    t.ipdRoughHow = "A rough guide. To check it, put the headset on again and measure once more";
-    t.ipdRoughTurnHow = "A rough guide. To check it, put the headset on again and measure once more.\n"
+    t.ipdRoughHow = "A rough guide: it can change by 2-3 mm from one wear to the next";
+    t.ipdRoughTurnHow = "A rough guide: it can change by 2-3 mm from one wear to the next.\n"
                         "Turn the dial: the \"now\" dot moves with it";
     t.ipdFine = "Looks fine as it is";
     t.ipdFineHowFormat = "It measured about %s mm too";

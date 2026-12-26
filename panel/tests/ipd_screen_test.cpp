@@ -263,7 +263,7 @@ void onceRightItSaysSo() {
     CHECK(l.take() == "result" && v.target == 60 && !v.matched);
     CHECK(ipd_screen::pageTitle(ja, v) == "IPD を 60 mm くらいに合わせてみてね");
     CHECK(ipd_screen::pageText(ja, v) ==
-          "だいたいの目安だよ。かぶり直してもう一回測ると、確かめられるよ。\nダイヤルを回すと、「いま」の丸も動くよ");
+          "だいたいの目安だよ。かぶるたびに 2〜3 mm 変わることもあるよ。\nダイヤルを回すと、「いま」の丸も動くよ");
     CHECK(ipd_screen::caption(ja, v) == "IPD を 60 mm くらいに合わせてみてね（いま 64.0 mm）");
     l.go(3.0, 64.0, 60.0);
     l.hold(1.0, 60.0);
@@ -750,6 +750,9 @@ void withinWhatAWearIsOffByNothingIsAskedFor() {
         l.hold(0.5, v.target + 3.0);
         CHECK(!v.matched && l.cues.empty());
         CHECK(ipd_screen::pageTitle(ja, v) == "IPD を " + std::to_string(v.target) + " mm くらいに合わせてみてね");
+        // From there it is asked for like any other: "that's it", with its sound, once back on it
+        l.hold(0.5, v.target);
+        CHECK(v.matched && !v.okAsIs && l.cues == ipd::kCueMatched && ipd_screen::pageTitle(ja, v) == "これで OK！");
     }
     // Clearly further: asked for
     {
@@ -940,7 +943,7 @@ void theLinesInBothLanguages() {
         const std::string advise = ipd_screen::caption(t, v);
         CHECK(whole(advise) && has(advise, "61") && has(advise, "63.9") && has(ipd_screen::pageTitle(t, v), "61"));
         CHECK(ipd_screen::pageText(t, v) == t.ipdRoughTurnHow && ipd_screen::resultChips(t, v).empty());
-        // (that it is a rough guide and how to check it, first in both)
+        // (that it is a rough guide, changing from wear to wear, first in both)
         CHECK(std::string(t.ipdRoughTurnHow).find(t.ipdRoughHow) == 0);
         // (the setting not known: no "now" dot, so nothing about it)
         v.settingMm = NAN;

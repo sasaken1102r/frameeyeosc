@@ -375,12 +375,15 @@ constexpr double kOkMm = 1.0;
  *  that away. Over 12 wears of one person (recordings and logs, 2026-11-29 to 12-26, against a ruler) they were about
  *  1 mm off (root mean square), at most 1.6; ten results in one wear would still be about 0.9 off. Twice that 1 mm. */
 constexpr double kFineMm = 2.0;
+/** ...and it stops being that once it was turned this much further off (mm; the dial's wobble at the limit isn't). */
+constexpr double kFineLeaveMm = 0.3;
 
 /**
  * What to tell the wearer, from the estimate and the dial's setting: once the estimate is ready, the target (the
  * estimate rounded to whole mm, kept to the dial's ends) is said once ("set it to N mm", or "it is fine" when the
  * setting is within kFineMm of the estimate, or what update was told instead); once the setting comes within kMatchMm
- * of it, "matched" is said once. The target is not changed after it was said.
+ * of it, "matched" is said once (after "it is fine" only if it was turned away, kFineLeaveMm). The target is not
+ * changed after it was said.
  */
 class Guide {
 public:
@@ -404,7 +407,7 @@ public:
     double estimateMm() const { return estimateMm_; }
     /** @return the setting is on the target now */
     bool matched() const { return matchedNow_; }
-    /** @return the setting was already on it when it was said */
+    /** @return the setting was already near enough when it was said, and hasn't been turned away since (kFineLeaveMm) */
     bool okAsIs() const { return okAsIs_; }
     /** @return the setting has been on the target since it was said (or was all along) */
     bool everMatched() const { return matchedSaid_; }
@@ -415,6 +418,7 @@ private:
     Estimate from_;
     int target_ = 0;
     double estimateMm_ = NAN;
+    double fineMm_ = kFineMm;
     bool okAsIs_ = false;
     bool matchedSaid_ = false;
     bool matchedNow_ = false;

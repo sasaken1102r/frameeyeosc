@@ -267,7 +267,7 @@ struct UiText {
     const char* ipdStillMeasuring;   ///< ...the page's line under the big one
     const char* ipdSecondsFormat;    ///< ...beside the bar: the seconds left (%s)
     const char* ipdTargetFormat;     ///< the result: set it to (%s the target; big line, and in the view)
-    const char* ipdRoughHow;         ///< ...under it: a rough guide, and how to check it
+    const char* ipdRoughHow;         ///< ...under it: a rough guide, changing from wear to wear
     const char* ipdRoughTurnHow;     ///< ...the same for the first result, and that the dot below follows the dial
     const char* ipdFine;             ///< the result: the setting is fine as it is (big line, and in the view)
     const char* ipdFineHowFormat;    ///< ...under it: it is where it measured (%s)

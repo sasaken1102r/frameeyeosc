@@ -21,12 +21,12 @@ std::string fill(const char* format, const std::string& first, const std::string
     return text;
 }
 
-/** The setting is where it should be: on the target, or near enough to the estimate (ipd::kFineMm when it was fine as it
- *  was, ipd::kOkMm after another one was asked for). */
+/** The setting is where it should be: still where it was fine as it was (ipd::Guide::okAsIs), on the target, or within
+ *  ipd::kOkMm of the estimate. */
 bool settingFine(const View& v) {
     if (!std::isfinite(v.settingMm) || v.target == 0) return false;
-    return std::fabs(v.settingMm - v.target) <= ipd::kMatchMm ||
-           std::fabs(v.settingMm - v.estimateMm) <= (v.okAsIs ? ipd::kFineMm : ipd::kOkMm);
+    return v.okAsIs || std::fabs(v.settingMm - v.target) <= ipd::kMatchMm ||
+           std::fabs(v.settingMm - v.estimateMm) <= ipd::kOkMm;
 }
 
 /** A failure's name for the log. */
@@ -333,6 +333,7 @@ Tick Screen::tick(double now, double settingMm) {
         }
     } else if (view_.phase == Phase::Result) {
         if (guide_.update(last_, settingMm) == ipd::Say::Matched) tick.cue = ipd::kCueMatched;
+        view_.okAsIs = guide_.okAsIs();
     }
     view_.matched = view_.phase == Phase::Result && settingFine(view_);
     if (view_.matched) askedDial_ = false;

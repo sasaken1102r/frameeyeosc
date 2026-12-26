@@ -536,9 +536,16 @@ Say Guide::update(const Estimate& estimate, double settingMm, double fineMm) {
         okAsIs_ = std::isfinite(settingMm) && std::fabs(settingMm - estimate.mm) <= fineMm;
         matchedNow_ = std::isfinite(settingMm) && std::fabs(settingMm - target_) <= kMatchMm;
         matchedSaid_ = okAsIs_ || matchedNow_;
+        fineMm_ = fineMm;
         return okAsIs_ ? Say::Ok : Say::Advise;
     }
     matchedNow_ = std::isfinite(settingMm) && std::fabs(settingMm - target_) <= kMatchMm;
+    // (fine as it was, and turned away from there: the target is asked for now, and reaching it is said)
+    if (okAsIs_ && !matchedNow_ && std::isfinite(settingMm) &&
+        std::fabs(settingMm - estimateMm_) > fineMm_ + kFineLeaveMm) {
+        okAsIs_ = false;
+        matchedSaid_ = false;
+    }
     if (matchedNow_ && !matchedSaid_) {
         matchedSaid_ = true;
         return Say::Matched;

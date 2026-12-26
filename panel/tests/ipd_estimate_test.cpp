@@ -442,6 +442,16 @@ void theGuideSaysTheTargetOnceAndThenTheMatch() {
         CHECK(guide.update(ready(63.2), 63.2 + side * 1.5, ipd::kOkMm) == ipd::Say::Advise && !guide.okAsIs());
         guide.reset();
         CHECK(guide.update(ready(63.2), 63.2 + side * 0.9, ipd::kOkMm) == ipd::Say::Ok && guide.okAsIs());
+        // (that nearer limit goes on after it: turned past it, the target is asked for, and reaching it is said, once)
+        CHECK(guide.update(ready(63.2), 63.2 + side * (ipd::kOkMm + 0.4)) == ipd::Say::Nothing && !guide.okAsIs());
+        CHECK(guide.update(ready(63.2), 63.0) == ipd::Say::Matched && !guide.okAsIs());
+        CHECK(guide.update(ready(63.2), 63.1) == ipd::Say::Nothing);
+        // Wobbling at the limit isn't turned away; clearly past it is
+        guide.reset();
+        CHECK(guide.update(ready(63.2), 63.2 + side * (ipd::kFineMm - 0.05)) == ipd::Say::Ok);
+        CHECK(guide.update(ready(63.2), 63.2 + side * (ipd::kFineMm + 0.2)) == ipd::Say::Nothing && guide.okAsIs());
+        CHECK(guide.update(ready(63.2), 63.2 + side * (ipd::kFineMm + 0.4)) == ipd::Say::Nothing && !guide.okAsIs());
+        CHECK(guide.update(ready(63.2), 63.0) == ipd::Say::Matched);
     }
     // Without SteamVR's setting: the target all the same
     guide.reset();

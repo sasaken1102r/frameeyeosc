@@ -171,9 +171,9 @@ struct View {
     std::vector<double> results;  ///< ...those results, oldest first (mm; this one's last unless fromBefore)
     bool fromBefore = false;   ///< ...nothing new in it: "Back to the earlier result"
     int target = 0;            ///< ...the IPD to set (whole mm, kept to the dial's ends)
-    bool okAsIs = false;       ///< ...the setting was already close enough to the estimate: nothing to turn
-    bool matched = false;      ///< ...the setting is fine now (with okAsIs within ipd::kFineMm, else on the target or
-                               ///< within ipd::kOkMm of the estimate)
+    bool okAsIs = false;       ///< ...the setting was already close enough to the estimate, and still is: nothing to turn
+    bool matched = false;      ///< ...the setting is fine now (okAsIs, on the target, or within ipd::kOkMm of the
+                               ///< estimate)
     double settingMm = NAN;    ///< the headset's setting now (NaN: SteamVR doesn't say)
     int frames[2] = {0, 0};    ///< (Result, measured) the frames this one's estimate was over
     double halvesMm = NAN;     ///< ...how far its halves were apart
@@ -393,8 +393,8 @@ std::string pageTitle(const UiText& t, const View& v);
  * The page's text under it: what happens next, what to do, why it couldn't measure.
  * @param t the texts
  * @param v the screen
- * @return the text (a result that asks for another setting: that it is a rough guide and how to check it; the first one
- *         also that the scale follows the dial, unless the setting isn't known)
+ * @return the text (a result that asks for another setting: that it is a rough guide, changing from wear to wear; the
+ *         first one also that the scale follows the dial, unless the setting isn't known)
  */
 std::string pageText(const UiText& t, const View& v);
 

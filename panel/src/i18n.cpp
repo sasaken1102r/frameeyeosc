@@ -243,7 +243,7 @@ UiText makeJapanese() {
     t.ipdTitle = "IPD を測る";
     t.ipdWidenFormat = "ダイヤルを %s mm まで広げてね";
     t.ipdNarrowFormat = "ダイヤルを %s mm まで狭めてね";
-    t.ipdPrepareHowFormat = "%s mm になったら自動で始まるよ。あなたに合う幅は、測ったあとに教えるね";
+    t.ipdPrepareHowFormat = "%s mm になったら自動で始まるよ。合わせる幅の目安は、測ったあとに教えるね";
     t.ipdPrepareEyesTitle = "ダイヤルは OK！";
     t.ipdPrepareEyes = "目が見えたら始まるよ。まっすぐ前を見てね";
     t.ipdAgainWidenFormat = "もう一回 %s mm に広げてね";
@@ -331,7 +331,7 @@ UiText makeJapanese() {
     t.fitHelpUses[0] = "使うとき：最初の 1 回。視線やまぶたがなんだか合わないとき。ほかの人に貸すとき。";
     t.fitHelpNames[1] = "IPD を測る";
     t.fitHelpTexts[1] = "真ん中の点を数秒見ると、IPD ダイヤルをどこに合わせるといいか目のカメラで測って教えるよ"
-                        "（±2 mm くらいの目安）。視線とまぶたは変えないよ。";
+                        "（だいたいの目安。かぶるたびに 2〜3 mm 変わることもあるよ）。視線とまぶたは変えないよ。";
     t.fitHelpUses[1] = "使うとき：初めてかぶるとき。ほかの人に貸すとき。";
     t.fitHelpNames[2] = "真ん中だけ";
     t.fitHelpTexts[2] = "真ん中の点を 1 つ見るだけで、視線の正面だけ合わせ直すよ。幅とまぶたはそのまま。";
@@ -1815,7 +1815,7 @@ UiText makeEnglish() {
     t.ipdTitle = "Measure your IPD";
     t.ipdWidenFormat = "Widen the dial to %s mm";
     t.ipdNarrowFormat = "Narrow the dial to %s mm";
-    t.ipdPrepareHowFormat = "At %s mm it starts by itself. It tells you the width that fits you after measuring";
+    t.ipdPrepareHowFormat = "At %s mm it starts by itself. It tells you about where to set the dial after measuring";
     t.ipdPrepareEyesTitle = "The dial is set";
     t.ipdPrepareEyes = "It starts once it sees your eyes. Look straight ahead";
     t.ipdAgainWidenFormat = "Widen the dial to %s mm once more";
@@ -1906,8 +1906,8 @@ UiText makeEnglish() {
                         "readings to your eyes.";
     t.fitHelpUses[0] = "When: the first time; when the gaze or eyelids feel off; when lending the headset to someone.";
     t.fitHelpNames[1] = "Measure IPD";
-    t.fitHelpTexts[1] = "Look at the middle dot for a few seconds: the eye cameras say where to set the IPD dial (about "
-                        "±2 mm). Gaze and eyelids stay as they are.";
+    t.fitHelpTexts[1] = "Look at the middle dot for a few seconds: the eye cameras say about where to set the IPD dial (a "
+                        "rough guide: it can change by 2-3 mm between wears). Gaze and eyelids stay as they are.";
     t.fitHelpUses[1] = "When: the first wear, or lending it to someone.";
     t.fitHelpNames[2] = "Center only";
     t.fitHelpTexts[2] = "Look at one dot in the middle to fit only the gaze center again. Range and eyelids stay as "

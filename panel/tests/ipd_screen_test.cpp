@@ -187,7 +187,7 @@ void aNarrowDialIsPreparedNotFailed() {
     const ipd_screen::View& v = l.s.view();
     CHECK(v.phase == ipd_screen::Phase::Prepare && v.failure == ipd_screen::Failure::None && !v.narrower && v.kept == 0);
     CHECK(ipd_screen::pageTitle(ja, v) == "ダイヤルを 64 mm まで広げてね");
-    CHECK(ipd_screen::pageText(ja, v) == "64 mm になったら自動で始まるよ。あなたに合う幅は、測ったあとに教えるね");
+    CHECK(ipd_screen::pageText(ja, v) == "64 mm になったら自動で始まるよ。合わせる幅の目安は、測ったあとに教えるね");
     CHECK(ipd_screen::caption(ja, v) == "ダイヤルを 64 mm まで広げてね（いま 60.0 mm）");
     CHECK(ipd_screen::caption(en, v) == "Widen the dial to 64 mm (now 60.0 mm)");
     CHECK(ipd_screen::logLine(v) == "waiting for the dial: set 60.0 mm, to 64 mm (starts at 63.8-69.7)");
@@ -511,7 +511,7 @@ void aHandLeavingTheDialDoesNotSendItBack() {
 void waitingForTheEyesItSaysSo() {
     const UiText& ja = uiText(Language::Ja);
     const UiText& en = uiText(Language::En);
-    const std::string dialText = "64 mm になったら自動で始まるよ。あなたに合う幅は、測ったあとに教えるね";
+    const std::string dialText = "64 mm になったら自動で始まるよ。合わせる幅の目安は、測ったあとに教えるね";
     // The dial there, the eyes lost: after kEyesSec the page and the line say what it waits for; seen again it starts
     // after kStillSec as usual, and gets to the result
     Loop l;

@@ -527,13 +527,13 @@ int targetMm(double mm) {
 
 void Guide::reset() { *this = Guide(); }
 
-Say Guide::update(const Estimate& estimate, double settingMm) {
+Say Guide::update(const Estimate& estimate, double settingMm, double fineMm) {
     if (target_ == 0) {
         if (estimate.why != Why::Ready || !std::isfinite(estimate.mm)) return Say::Nothing;
         target_ = targetMm(estimate.mm);
         estimateMm_ = estimate.mm;
         from_ = estimate;
-        okAsIs_ = std::isfinite(settingMm) && std::fabs(settingMm - estimate.mm) <= kOkMm;
+        okAsIs_ = std::isfinite(settingMm) && std::fabs(settingMm - estimate.mm) <= fineMm;
         matchedNow_ = std::isfinite(settingMm) && std::fabs(settingMm - target_) <= kMatchMm;
         matchedSaid_ = okAsIs_ || matchedNow_;
         return okAsIs_ ? Say::Ok : Say::Advise;

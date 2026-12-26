@@ -254,11 +254,16 @@ UiText makeJapanese() {
     t.ipdStillLookDot = "もう少し点を見ててね";
     t.ipdStillMeasuring = "まだ値が落ち着かないから、もう少し測ってるよ。そのまま点を見ててね";
     t.ipdSecondsFormat = "あと %s 秒";
-    t.ipdTargetFormat = "IPD を %s mm に合わせてね";
-    t.ipdTurnHow = "ダイヤルを回すと、「いま」の丸も動くよ";
+    t.ipdTargetFormat = "IPD を %s mm くらいに合わせてみてね";
+    t.ipdRoughHow = "だいたいの目安だよ。かぶり直してもう一回測ると、確かめられるよ";
+    t.ipdRoughTurnHow = "だいたいの目安だよ。かぶり直してもう一回測ると、確かめられるよ。\n"
+                        "ダイヤルを回すと、「いま」の丸も動くよ";
+    t.ipdFine = "いまのままで大丈夫そう";
+    t.ipdFineHowFormat = "測った幅も %s mm くらいだったよ";
+    t.ipdFineNearFormat = "測った幅は %s mm くらい。\nいまの %s mm との差は、かぶるたびに変わるくらいの小さな差だよ";
     t.ipdMatched = "これで OK！";
-    t.ipdMatchedHowFormat = "あなたに合う幅 %s mm になったよ";
-    t.ipdMatchedNearFormat = "あなたに合う幅は %s mm。いまの %s mm でも大丈夫だよ";
+    t.ipdMatchedHowFormat = "測った幅の %s mm くらいに合ったよ";
+    t.ipdMatchedNearFormat = "測った幅は %s mm くらい。いまの %s mm でも大丈夫だよ";
     t.ipdCaptionNowFormat = "（いま %s mm）";
     t.ipdNowFormat = "いま %s";
     t.ipdScaleNarrow = "狭い";
@@ -1821,11 +1826,16 @@ UiText makeEnglish() {
     t.ipdStillLookDot = "Keep looking at the dot a little longer";
     t.ipdStillMeasuring = "The readings haven't settled yet, so it keeps measuring a little longer. Keep looking at the dot";
     t.ipdSecondsFormat = "%s s left";
-    t.ipdTargetFormat = "Set the IPD to %s mm";
-    t.ipdTurnHow = "Turn the dial: the \"now\" dot moves with it";
+    t.ipdTargetFormat = "Try the IPD at about %s mm";
+    t.ipdRoughHow = "A rough guide. To check it, put the headset on again and measure once more";
+    t.ipdRoughTurnHow = "A rough guide. To check it, put the headset on again and measure once more.\n"
+                        "Turn the dial: the \"now\" dot moves with it";
+    t.ipdFine = "Looks fine as it is";
+    t.ipdFineHowFormat = "It measured about %s mm too";
+    t.ipdFineNearFormat = "It measured about %s mm.\nThe difference from %s mm now is no more than from one wear to the next";
     t.ipdMatched = "That's it!";
-    t.ipdMatchedHowFormat = "It is at the width that fits you, %s mm";
-    t.ipdMatchedNearFormat = "The width that fits you is %s mm. %s mm is close enough";
+    t.ipdMatchedHowFormat = "It is at about the width measured, %s mm";
+    t.ipdMatchedNearFormat = "It measured about %s mm. %s mm is close enough";
     t.ipdCaptionNowFormat = " (now %s mm)";
     t.ipdNowFormat = "now %s";
     t.ipdScaleNarrow = "Narrow";

@@ -368,14 +368,19 @@ std::string cueName(int mm);
 
 /** A setting this close to the target counts as on it (mm)... */
 constexpr double kMatchMm = 0.5;
-/** ...and one this close to the estimate needs no turning at all (mm; well inside the estimate's own error). */
+/** ...and, once another setting was asked for, one this close to the estimate is near enough (mm). */
 constexpr double kOkMm = 1.0;
+/** The setting this close to the estimate when a result comes (mm) is fine as it is: no other one is asked for. How the
+ *  headset sits puts every result of a wear off by much the same, and measuring again without taking it off doesn't take
+ *  that away. Over 12 wears of one person (recordings and logs, 2026-11-29 to 12-26, against a ruler) they were about
+ *  1 mm off (root mean square), at most 1.6; ten results in one wear would still be about 0.9 off. Twice that 1 mm. */
+constexpr double kFineMm = 2.0;
 
 /**
  * What to tell the wearer, from the estimate and the dial's setting: once the estimate is ready, the target (the
  * estimate rounded to whole mm, kept to the dial's ends) is said once ("set it to N mm", or "it is fine" when the
- * setting is within kOkMm of the estimate); once the setting comes within kMatchMm of it, "matched" is said once. The target is
- * not changed after it was said.
+ * setting is within kFineMm of the estimate, or what update was told instead); once the setting comes within kMatchMm
+ * of it, "matched" is said once. The target is not changed after it was said.
  */
 class Guide {
 public:
@@ -386,9 +391,10 @@ public:
      * Move on.
      * @param estimate the estimate now
      * @param settingMm the dial's setting now (mm; NaN when SteamVR doesn't say)
+     * @param fineMm a setting this close to the estimate is fine as it is (mm)
      * @return what to say now
      */
-    Say update(const Estimate& estimate, double settingMm);
+    Say update(const Estimate& estimate, double settingMm, double fineMm = kFineMm);
 
     /** @return a target was said */
     bool advised() const { return target_ > 0; }

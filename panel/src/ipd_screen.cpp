@@ -21,10 +21,12 @@ std::string fill(const char* format, const std::string& first, const std::string
     return text;
 }
 
-/** The setting is where it should be: on the target, or within ipd::kOkMm of the estimate. */
+/** The setting is where it should be: on the target, or near enough to the estimate (ipd::kFineMm when it was fine as it
+ *  was, ipd::kOkMm after another one was asked for). */
 bool settingFine(const View& v) {
     if (!std::isfinite(v.settingMm) || v.target == 0) return false;
-    return std::fabs(v.settingMm - v.target) <= ipd::kMatchMm || std::fabs(v.settingMm - v.estimateMm) <= ipd::kOkMm;
+    return std::fabs(v.settingMm - v.target) <= ipd::kMatchMm ||
+           std::fabs(v.settingMm - v.estimateMm) <= (v.okAsIs ? ipd::kFineMm : ipd::kOkMm);
 }
 
 /** A failure's name for the log. */
@@ -116,6 +118,7 @@ void Screen::prepare(double now, double settingMm, const std::string& why) {
     view_.settingMm = settingMm;
     view_.detail = why;
     view_.narrower = settingMm > rangeHighMm() - kStartInsideMm;
+    askedDial_ = true;
     stillMm_ = settingMm;
     stillSince_ = now;
     unseenAt_ = -INFINITY;
@@ -179,7 +182,8 @@ std::string Screen::showAverage(double settingMm) {
     ipd::Estimate average;
     average.why = ipd::Why::Ready;
     average.mm = averageMm(results_);
-    const ipd::Say say = guide_.update(average, settingMm);
+    // (the dial turned to the middle for measuring isn't the wearer's setting to leave as it is)
+    const ipd::Say say = guide_.update(average, settingMm, askedDial_ ? ipd::kOkMm : ipd::kFineMm);
     view_.phase = Phase::Result;
     view_.estimateMm = average.mm;
     view_.results = results_;
@@ -331,6 +335,7 @@ Tick Screen::tick(double now, double settingMm) {
         if (guide_.update(last_, settingMm) == ipd::Say::Matched) tick.cue = ipd::kCueMatched;
     }
     view_.matched = view_.phase == Phase::Result && settingFine(view_);
+    if (view_.matched) askedDial_ = false;
     // (what the page says is kept: gone with the results, once the headset was off for kForgetSec)
     const bool keeps = view_.phase == Phase::Prepare || view_.phase == Phase::Failed;
     view_.kept = keeps && !results_.empty() ? ipd::targetMm(averageMm(results_)) : 0;
@@ -392,7 +397,9 @@ std::string pageTitle(const UiText& t, const View& v) {
             if (v.kept > 0) return fill(v.narrower ? t.ipdAgainNarrowFormat : t.ipdAgainWidenFormat, middle);
             return fill(v.narrower ? t.ipdNarrowFormat : t.ipdWidenFormat, middle);
         case Phase::Measuring: return t.ipdLookDot;
-        case Phase::Result: return v.matched ? t.ipdMatched : fill(t.ipdTargetFormat, std::to_string(v.target));
+        case Phase::Result:
+            if (v.matched) return v.okAsIs ? t.ipdFine : t.ipdMatched;
+            return fill(t.ipdTargetFormat, std::to_string(v.target));
         case Phase::Failed: return t.ipdFailed;
     }
     return "";
@@ -409,12 +416,13 @@ std::string pageText(const UiText& t, const View& v) {
         case Phase::Measuring: return v.overtime ? t.ipdStillMeasuring : t.ipdMeasuringHow;
         case Phase::Result:
             // (without the setting there is no "now" dot to follow the dial)
-            if (!v.matched) return v.results.size() > 1 || !std::isfinite(v.settingMm) ? "" : t.ipdTurnHow;
-            // (fine up to ipd::kOkMm from the estimate: then it isn't at the width itself, and doesn't say so)
+            if (!v.matched) return v.results.size() > 1 || !std::isfinite(v.settingMm) ? t.ipdRoughHow : t.ipdRoughTurnHow;
+            // (fine up to that far from the estimate: then it isn't at the width itself, and doesn't say so)
             if (std::fabs(v.settingMm - v.target) > ipd::kMatchMm) {
-                return fill(t.ipdMatchedNearFormat, std::to_string(v.target), settingText(v.settingMm));
+                return fill(v.okAsIs ? t.ipdFineNearFormat : t.ipdMatchedNearFormat, std::to_string(v.target),
+                            settingText(v.settingMm));
             }
-            return fill(t.ipdMatchedHowFormat, std::to_string(v.target));
+            return fill(v.okAsIs ? t.ipdFineHowFormat : t.ipdMatchedHowFormat, std::to_string(v.target));
         case Phase::Failed: return failureText(t, v);
     }
     return "";

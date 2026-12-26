@@ -267,9 +267,13 @@ struct UiText {
     const char* ipdStillMeasuring;   ///< ...the page's line under the big one
     const char* ipdSecondsFormat;    ///< ...beside the bar: the seconds left (%s)
     const char* ipdTargetFormat;     ///< the result: set it to (%s the target; big line, and in the view)
-    const char* ipdTurnHow;          ///< ...under it for the first result: the dot below follows the dial
-    const char* ipdMatched;          ///< ...the setting is right (big line, and in the view)
-    const char* ipdMatchedHowFormat;  ///< ...under it: it is at the width that fits (%s)
+    const char* ipdRoughHow;         ///< ...under it: a rough guide, and how to check it
+    const char* ipdRoughTurnHow;     ///< ...the same for the first result, and that the dot below follows the dial
+    const char* ipdFine;             ///< the result: the setting is fine as it is (big line, and in the view)
+    const char* ipdFineHowFormat;    ///< ...under it: it is where it measured (%s)
+    const char* ipdFineNearFormat;   ///< ...or no further from it than results vary (%s the width, %s the setting now)
+    const char* ipdMatched;          ///< ...turned to where it was asked for (big line, and in the view)
+    const char* ipdMatchedHowFormat;  ///< ...under it: it is at the width measured (%s)
     const char* ipdMatchedNearFormat;  ///< ...or near enough to it (%s the width, %s the setting now)
     const char* ipdCaptionNowFormat;  ///< after a line in the view: the setting now (%s)
     const char* ipdNowFormat;        ///< the scale's label over the setting now (%s)

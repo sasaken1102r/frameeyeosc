@@ -3117,13 +3117,15 @@ void testIpdPage(const FontSet& fonts) {
             m.ipd.secondsLeft = 12;
             page("measuring_overtime", {stop});
             // The first result, the dial followed, on it, near enough to it
-            const auto result = [&](const std::string& name, std::vector<double> results, double setting, bool matched) {
+            const auto result = [&](const std::string& name, std::vector<double> results, double setting, bool matched,
+                                    bool okAsIs = false) {
                 m.ipd = ipd_screen::View();
                 m.ipd.phase = Phase::Result;
                 m.ipd.target = 60;
                 m.ipd.estimateMm = 60.1;
                 m.ipd.settingMm = setting;
                 m.ipd.matched = matched;
+                m.ipd.okAsIs = okAsIs;
                 const size_t count = results.size();
                 m.ipd.results = std::move(results);
                 page(name, count > 1 ? std::vector<PanelAction> {over, again, stop} : std::vector<PanelAction> {again, stop});
@@ -3133,10 +3135,17 @@ void testIpdPage(const FontSet& fonts) {
             result("result_no_setting", {60.1}, NAN, false);
             result("matched", {60.1}, 60.0, true);
             result("matched_near", {60.1}, 60.9, true);
+            result("overshot", {60.1}, 58.6, false);
+            // ...the setting fine as it was: on the width measured, beside it
+            result("fine", {60.1}, 60.4, true, true);
+            result("fine_near", {60.1}, 62.0, true, true);
             // ...from the second on, each and the average
             result("result_second", {60.4, 59.7, 60.1}, 64.0, false);
             result("result_many", std::vector<double>(12, 60.1), 64.0, false);
             result("matched_second", {60.4, 59.7, 60.1}, 60.0, true);
+            result("fine_near_second", {60.4, 59.7, 60.1}, 62.0, true, true);
+            result("fine_near_many", std::vector<double>(12, 60.1), 58.2, true, true);
+            result("result_second_no_setting", {60.4, 59.7}, NAN, false);
             // At the scale's ends the labels stay inside
             result("result_end", {60.1}, 69.9, false);
             m.ipd.target = 58;
@@ -3196,6 +3205,9 @@ void testIpdPage(const FontSet& fonts) {
             v.settingMm = 60.0;
             v.matched = true;
             line("matched", 0.0, 0);
+            v.settingMm = 61.9;
+            v.okAsIs = true;
+            line("fine", 0.0, 0);
             v.phase = Phase::Failed;
             line("failed", 0.0, 0);
         }

@@ -5,17 +5,18 @@
 // it; after the first seconds (the eyes arriving on it) the eye cameras' frames are gathered (ipd_estimate.h) until a
 // window of them is steady; the dial leaving the range goes back to Prepare. Result: the IPD to set (a tone; the
 // developer's voice clips on the developer's trials) with the headset's setting beside it as the dial is turned, "that's
-// it" once it is on the target. What is said is the average of the results since the headset was put on (kDialMiddleMm,
-// kReferenceSlackMm): the distance between the pupils stays the same while one person wears it, and each measurement is
-// off by a little of its own. Failed: it measured and couldn't (no steady window within kTimeoutSec, an estimate further
-// from the setting than was ever measured right, kFarOffMm, or one the dial can't be set to), or what it needs can't be
-// read (the eye cameras, the setting): why and what to do, never a number of its own (an estimate is never kept to the
-// dial's ends to make advice of it). Two rules hold everywhere: "couldn't measure" is only said after measuring (a
-// narrow dial isn't a failure, it is on its way), and "Measure again" always leads to a measurement, wherever the dial
-// is. The results from before stay through both, one press away ("Back to the earlier result"), until "Start over" or
-// the headset is taken off. Nothing is written to config.json and nothing frameeyeosc sends changes. Nothing here talks
-// to OpenVR or cairo (ipd-test); the panel's loop reads the cameras (eyecam-rec's live file) and SteamVR's setting and
-// passes them in.
+// it" once it is on the target; nothing to set when the wearer's own setting is within what a wear's results are off by
+// (ipd::kFineMm; one the dial was only turned to for measuring has to be closer, ipd::kOkMm). What is said is the
+// average of the results since the headset was put on (kDialMiddleMm, kReferenceSlackMm): the distance between the
+// pupils stays the same while one person wears it, and each measurement is off by a little of its own. Failed: it
+// measured and couldn't (no steady window within kTimeoutSec, an estimate further from the setting than was ever
+// measured right, kFarOffMm, or one the dial can't be set to), or what it needs can't be read (the eye cameras, the
+// setting): why and what to do, never a number of its own (an estimate is never kept to the dial's ends to make advice
+// of it). Two rules hold everywhere: "couldn't measure" is only said after measuring (a narrow dial isn't a failure, it
+// is on its way), and "Measure again" always leads to a measurement, wherever the dial is. The results from before stay
+// through both, one press away ("Back to the earlier result"), until "Start over" or the headset is taken off. Nothing
+// is written to config.json and nothing frameeyeosc sends changes. Nothing here talks to OpenVR or cairo (ipd-test);
+// the panel's loop reads the cameras (eyecam-rec's live file) and SteamVR's setting and passes them in.
 #pragma once
 
 #include "i18n.h"
@@ -170,8 +171,9 @@ struct View {
     std::vector<double> results;  ///< ...those results, oldest first (mm; this one's last unless fromBefore)
     bool fromBefore = false;   ///< ...nothing new in it: "Back to the earlier result"
     int target = 0;            ///< ...the IPD to set (whole mm, kept to the dial's ends)
-    bool okAsIs = false;       ///< ...the setting was already within ipd::kOkMm of the estimate
-    bool matched = false;      ///< ...the setting is on the target now
+    bool okAsIs = false;       ///< ...the setting was already close enough to the estimate: nothing to turn
+    bool matched = false;      ///< ...the setting is fine now (with okAsIs within ipd::kFineMm, else on the target or
+                               ///< within ipd::kOkMm of the estimate)
     double settingMm = NAN;    ///< the headset's setting now (NaN: SteamVR doesn't say)
     int frames[2] = {0, 0};    ///< (Result, measured) the frames this one's estimate was over
     double halvesMm = NAN;     ///< ...how far its halves were apart
@@ -345,6 +347,8 @@ private:
     double skipSec_ = kSkipSec;  ///< (Measuring) its first seconds not used
     double seenAt_ = 0.0;
     bool dialDue_ = false;     ///< (Measuring) just opened: where the dial is hasn't been looked at yet
+    bool askedDial_ = false;   ///< the dial was asked for (Prepare) and not on a fine setting since: where it is says
+                               ///< nothing about what the wearer had (also with the headset taken off in between)
     bool nearMiddle_ = false;  ///< the last measurement read wrong away from the middle: the next one near it
     double outSince_ = NAN;    ///< (Measuring) since when the dial is out of range (NaN: it isn't)
     double stillMm_ = NAN;     ///< (Prepare) where the dial stopped...
@@ -369,8 +373,8 @@ private:
 };
 
 /**
- * The line in the view: set the dial to 64 mm with the setting now; look at the dot; the IPD to set with the setting now;
- * that's it; couldn't measure.
+ * The line in the view: set the dial to 64 mm with the setting now; look at the dot; about where to set the IPD with the
+ * setting now; fine as it is; that's it; couldn't measure.
  * @param t the texts
  * @param v the screen
  * @return the line ("" when closed)
@@ -389,8 +393,8 @@ std::string pageTitle(const UiText& t, const View& v);
  * The page's text under it: what happens next, what to do, why it couldn't measure.
  * @param t the texts
  * @param v the screen
- * @return the text ("" for a result that shows its measurements instead, resultChips, or while the setting isn't known:
- *         nothing on the scale follows the dial then)
+ * @return the text (a result that asks for another setting: that it is a rough guide and how to check it; the first one
+ *         also that the scale follows the dial, unless the setting isn't known)
  */
 std::string pageText(const UiText& t, const View& v);
 

@@ -261,18 +261,25 @@ void onceRightItSaysSo() {
     l.hold(12.0, 64.0);
     const ipd_screen::View& v = l.s.view();
     CHECK(l.take() == "result" && v.target == 60 && !v.matched);
-    CHECK(ipd_screen::pageTitle(ja, v) == "IPD を 60 mm に合わせてね");
-    CHECK(ipd_screen::pageText(ja, v) == "ダイヤルを回すと、「いま」の丸も動くよ");
-    CHECK(ipd_screen::caption(ja, v) == "IPD を 60 mm に合わせてね（いま 64.0 mm）");
+    CHECK(ipd_screen::pageTitle(ja, v) == "IPD を 60 mm くらいに合わせてみてね");
+    CHECK(ipd_screen::pageText(ja, v) ==
+          "だいたいの目安だよ。かぶり直してもう一回測ると、確かめられるよ。\nダイヤルを回すと、「いま」の丸も動くよ");
+    CHECK(ipd_screen::caption(ja, v) == "IPD を 60 mm くらいに合わせてみてね（いま 64.0 mm）");
     l.go(3.0, 64.0, 60.0);
     l.hold(1.0, 60.0);
     CHECK(l.pages.empty() && l.cues == ipd::kCueMatched && v.matched);
     CHECK(ipd_screen::pageTitle(ja, v) == "これで OK！");
-    CHECK(ipd_screen::pageText(ja, v) == "あなたに合う幅 60 mm になったよ");
+    CHECK(ipd_screen::pageText(ja, v) == "測った幅の 60 mm くらいに合ったよ");
     CHECK(ipd_screen::caption(ja, v) == "これで OK！（いま 60.0 mm）");
-    // Near enough to it but not on it: says what it is, not that it is there
-    l.hold(0.1, 60.8);
-    CHECK(v.matched && ipd_screen::pageText(ja, v) == "あなたに合う幅は 60 mm。いまの 60.8 mm でも大丈夫だよ");
+    // Near enough to it but not on it, turned too little or too far: says what it is, not that it is there
+    for (const auto& [setting, text] : {std::pair {60.8, "60.8"}, std::pair {59.2, "59.2"}}) {
+        l.hold(0.1, setting);
+        CHECK(v.matched && !v.okAsIs && ipd_screen::pageTitle(ja, v) == "これで OK！");
+        CHECK(ipd_screen::pageText(ja, v) == std::string("測った幅は 60 mm くらい。いまの ") + text + " mm でも大丈夫だよ");
+    }
+    // Turned well past it: asked for again, though a setting nobody had turned would be left as it is there
+    l.hold(0.1, 58.4);
+    CHECK(!v.matched && ipd_screen::pageTitle(ja, v) == "IPD を 60 mm くらいに合わせてみてね");
     // Closed: nothing left on it
     l.s.close();
     CHECK(!l.s.active() && l.s.tick(l.t, 60.0).hide);
@@ -687,15 +694,15 @@ void aSteadyLookSaysTheTargetOnce() {
     CHECK(std::fabs(v.estimateMm - 60.75) < 0.2);
     CHECK(v.frames[0] > 300 && v.frames[1] > 300 && v.secondsLeft == 0);
     const UiText& t = uiText(Language::En);
-    CHECK(ipd_screen::caption(t, v) == "Set the IPD to 61 mm (now 63.9 mm)");
-    CHECK(ipd_screen::pageTitle(t, v) == "Set the IPD to 61 mm");
+    CHECK(ipd_screen::caption(t, v) == "Try the IPD at about 61 mm (now 63.9 mm)");
+    CHECK(ipd_screen::pageTitle(t, v) == "Try the IPD at about 61 mm");
     CHECK(ipd_screen::logLine(v).find("set it to 61 (advised; average 60.") == 0);
     // The first result: nothing about an average
     CHECK(v.results.size() == 1 && !v.fromBefore && ipd_screen::resultChips(t, v).empty());
     // The dial turned: the line follows it; on the target "that's it" once, the line says it is fine
     tick = s.tick(21.0, 62.4);
     CHECK(tick.cue.empty() && !tick.showDot && tick.showCaption);
-    CHECK(ipd_screen::caption(t, s.view()) == "Set the IPD to 61 mm (now 62.4 mm)");
+    CHECK(ipd_screen::caption(t, s.view()) == "Try the IPD at about 61 mm (now 62.4 mm)");
     tick = s.tick(22.0, 61.2);
     CHECK(tick.cue == ipd::kCueMatched && s.view().matched);
     CHECK(ipd_screen::caption(t, s.view()) == "That's it! (now 61.2 mm)");
@@ -704,7 +711,7 @@ void aSteadyLookSaysTheTargetOnce() {
     CHECK(s.tick(24.0, 61.0).cue.empty() && s.view().matched);
     // SteamVR not saying: "?"
     s.tick(25.0, NAN);
-    CHECK(ipd_screen::caption(t, s.view()) == "Set the IPD to 61 mm (now ? mm)" && !s.view().matched);
+    CHECK(ipd_screen::caption(t, s.view()) == "Try the IPD at about 61 mm (now ? mm)" && !s.view().matched);
 }
 
 void alreadyRightSaysSo() {
@@ -714,9 +721,86 @@ void alreadyRightSaysSo() {
     const Run run = steadyAt(s, 64.0, 63.9, 15.0, rng);
     CHECK(run.cues == "ipd_ok");
     CHECK(s.view().okAsIs && s.view().matched && s.view().target == 65);
-    CHECK(ipd_screen::caption(uiText(Language::En), s.view()) == "That's it! (now 63.9 mm)");
-    CHECK(ipd_screen::pageText(uiText(Language::En), s.view()) == "The width that fits you is 65 mm. 63.9 mm is close enough");
+    CHECK(ipd_screen::caption(uiText(Language::En), s.view()) == "Looks fine as it is (now 63.9 mm)");
+    CHECK(ipd_screen::pageText(uiText(Language::En), s.view()) ==
+          "It measured about 65 mm.\nThe difference from 63.9 mm now is no more than from one wear to the next");
     CHECK(ipd_screen::logLine(s.view()).find("fine as set") != std::string::npos);
+}
+
+void withinWhatAWearIsOffByNothingIsAskedFor() {
+    const UiText& ja = uiText(Language::Ja);
+    // The wearer's own setting about 1.7 mm from the estimate, to either side: left as it is, no "that's it" after it
+    for (const double setting : {64.0, 67.4}) {
+        Loop l;
+        l.apartMm = setting == 64.0 ? 61.55 : 64.95;  // (estimates of about 62.3 and 65.7)
+        l.press();
+        l.hold(12.0, setting);
+        const ipd_screen::View& v = l.s.view();
+        CHECK(v.phase == ipd_screen::Phase::Result && l.cues == ipd::kCueOk && v.okAsIs && v.matched);
+        CHECK(ipd_screen::pageTitle(ja, v) == "いまのままで大丈夫そう");
+        CHECK(ipd_screen::caption(ja, v) == "いまのままで大丈夫そう（いま " + ipd_screen::settingText(setting) + " mm）");
+        CHECK(ipd_screen::pageText(ja, v) == "測った幅は " + std::to_string(v.target) + " mm くらい。\nいまの " +
+                                                 ipd_screen::settingText(setting) +
+                                                 " mm との差は、かぶるたびに変わるくらいの小さな差だよ");
+        // Turned all the same: onto it, and clearly away from it
+        l.take();
+        l.hold(0.5, v.target);
+        CHECK(l.cues.empty() && v.matched);
+        CHECK(ipd_screen::pageText(ja, v) == "測った幅も " + std::to_string(v.target) + " mm くらいだったよ");
+        l.hold(0.5, v.target + 3.0);
+        CHECK(!v.matched && l.cues.empty());
+        CHECK(ipd_screen::pageTitle(ja, v) == "IPD を " + std::to_string(v.target) + " mm くらいに合わせてみてね");
+    }
+    // Clearly further: asked for
+    {
+        Loop l;
+        l.apartMm = 60.75;  // (about 61.5)
+        l.press();
+        l.hold(12.0, 64.0);
+        CHECK(!l.s.view().okAsIs && !l.s.view().matched && l.cues == ipd::cueName(l.s.view().target));
+    }
+    // The dial only turned to the middle because it was asked to: that isn't a setting to leave as it is
+    Loop l;
+    l.apartMm = 61.55;
+    l.press();
+    l.hold(1.0, 62.0);
+    l.go(2.0, 62.0, 64.0);
+    l.hold(14.0, 64.0);
+    const ipd_screen::View& v = l.s.view();
+    CHECK(l.take() == "prepare measuring result" && v.target == 62 && !v.okAsIs && !v.matched);
+    // ...nor measured once more there, nor after the headset was off
+    l.press();
+    l.hold(12.0, 64.0);
+    CHECK(l.take() == "result" && v.results.size() == 2 && !v.okAsIs && !v.matched);
+    l.worn = 0;
+    l.hold(ipd_screen::kForgetSec + 1.0, 64.0);
+    l.worn = 1;
+    l.hold(1.0, 64.0);
+    CHECK(l.page() == ipd_screen::Phase::Closed && l.s.results().empty());
+    l.press();
+    l.hold(12.0, 64.0);
+    CHECK(v.phase == ipd_screen::Phase::Result && v.results.size() == 1 && !v.okAsIs && !v.matched);
+    // Set to what was asked for, it is the wearer's; the middle it is asked back to for the next one again isn't
+    l.go(2.0, 64.0, 62.0);
+    l.hold(1.0, 62.0);
+    CHECK(v.matched);
+    l.press();
+    l.hold(0.5, 62.0);
+    l.go(2.0, 62.0, 64.0);
+    l.hold(14.0, 64.0);
+    CHECK(v.phase == ipd_screen::Phase::Result && v.results.size() == 2 && !v.okAsIs && !v.matched);
+    // Within ipd::kOkMm the middle is fine too; from then on it is the setting to leave as it is
+    Loop m;
+    m.apartMm = 63.75;  // (about 64.5)
+    m.press();
+    m.hold(1.0, 60.0);
+    m.go(2.0, 60.0, 64.0);
+    m.hold(14.0, 64.0);
+    CHECK(m.s.view().okAsIs && m.s.view().matched);
+    m.apartMm = 66.35;  // (about 67.1: the average about 65.8)
+    m.press();
+    m.hold(12.0, 64.0);
+    CHECK(m.s.results().size() == 2 && m.s.view().okAsIs && m.s.view().matched);
 }
 
 void unsteadyOrTooFewSaysItCouldNotMeasure() {
@@ -855,22 +939,33 @@ void theLinesInBothLanguages() {
         v.results = {60.8};
         const std::string advise = ipd_screen::caption(t, v);
         CHECK(whole(advise) && has(advise, "61") && has(advise, "63.9") && has(ipd_screen::pageTitle(t, v), "61"));
-        CHECK(ipd_screen::pageText(t, v) == t.ipdTurnHow && ipd_screen::resultChips(t, v).empty());
+        CHECK(ipd_screen::pageText(t, v) == t.ipdRoughTurnHow && ipd_screen::resultChips(t, v).empty());
+        // (that it is a rough guide and how to check it, first in both)
+        CHECK(std::string(t.ipdRoughTurnHow).find(t.ipdRoughHow) == 0);
         // (the setting not known: no "now" dot, so nothing about it)
         v.settingMm = NAN;
-        CHECK(ipd_screen::pageText(t, v).empty() && has(ipd_screen::pageTitle(t, v), "61"));
+        CHECK(ipd_screen::pageText(t, v) == t.ipdRoughHow && has(ipd_screen::pageTitle(t, v), "61"));
         v.settingMm = 63.9;
         v.matched = true;
         v.settingMm = 61.2;
         const std::string fine = ipd_screen::caption(t, v);
         CHECK(fine != advise && whole(fine) && has(fine, "61.2") && ipd_screen::pageTitle(t, v) == t.ipdMatched);
         CHECK(whole(ipd_screen::pageText(t, v)) && has(ipd_screen::pageText(t, v), "61"));
+        // Fine as it was: other words, on the width measured and beside it
+        v.okAsIs = true;
+        CHECK(ipd_screen::pageTitle(t, v) == t.ipdFine && has(ipd_screen::caption(t, v), t.ipdFine));
+        const std::string on = ipd_screen::pageText(t, v);
+        v.settingMm = 62.5;
+        const std::string beside = ipd_screen::pageText(t, v);
+        CHECK(whole(on) && has(on, "61") && whole(beside) && has(beside, "61") && has(beside, "62.5") && on != beside);
+        v.okAsIs = false;
+        v.settingMm = 61.2;
         v.matched = false;
         // From the second on: each measurement and the average; from the fourth on the newest three, and of how many
         v.results = {60.8, 61.4};
         v.estimateMm = 61.1;
         std::vector<ipd_screen::Chip> chips = ipd_screen::resultChips(t, v);
-        CHECK(ipd_screen::pageText(t, v).empty() && chips.size() == 3);
+        CHECK(ipd_screen::pageText(t, v) == t.ipdRoughHow && chips.size() == 3);
         CHECK(has(chips[0].label, "1") && chips[0].value == "60.8" && chips[1].label == t.ipdThisTime && chips[1].value == "61.4");
         CHECK(chips[2].average && chips[2].label == t.ipdAverage && chips[2].value == "61.1" && !chips[1].average);
         v.results = {60.8, 61.4, 60.2, 61.0, 60.6};
@@ -1175,7 +1270,7 @@ void theAnswerIsTheWearsAverage() {
     const double apart[3] = {64.5, 66.05, 65.55};
     double sum = 0.0;
     for (int i = 0; i < 3; ++i) {
-        const Run run = steadyAt(s, apart[i], 64.0 + 2.0 * i, 12.0, rng, 100.0 * i);
+        const Run run = steadyAt(s, apart[i], 64.0 + 2.5 * i, 12.0, rng, 100.0 * i);
         CHECK(run.resultAt >= 100.0 * i + ipd_screen::kSkipSec + ipd_screen::kSpanSec - 0.01);
         sum += apart[i] + near;
         const ipd_screen::View& v = s.view();
@@ -1187,9 +1282,9 @@ void theAnswerIsTheWearsAverage() {
     const std::vector<ipd_screen::Chip> chips = ipd_screen::resultChips(en, s.view());
     CHECK(s.results().size() == 3 && chips.size() == 4);
     CHECK(chips[0].value == "65.2" && chips[1].value == "66.8" && chips[2].value == "66.3" && chips[3].value == "66.1");
-    // The advice is the average's: 66 (66.1), said so though this one alone read 66.3 at 68.0
+    // The advice is the average's: 66 (66.1), said so though this one alone read 66.3 at 69.0
     const std::string line = ipd_screen::logLine(s.view());
-    CHECK(line.find("set it to 66 (advised; average 66.1 mm of 3 [65.2 66.8 66.3], set 68.0 mm; this one 66.3 mm, frames ") == 0);
+    CHECK(line.find("set it to 66 (advised; average 66.1 mm of 3 [65.2 66.8 66.3], set 69.0 mm; this one 66.3 mm, frames ") == 0);
     // Closing and opening again keeps them
     s.close();
     s.tick(400.0, 64.0);
@@ -1628,6 +1723,7 @@ int main() {
     withTheHeadsetOffItDoesNotStart();
     aSteadyLookSaysTheTargetOnce();
     alreadyRightSaysSo();
+    withinWhatAWearIsOffByNothingIsAskedFor();
     unsteadyOrTooFewSaysItCouldNotMeasure();
     noFramesOrNoCalibrationFailAtOnce();
     measuringAgainAndClosing();

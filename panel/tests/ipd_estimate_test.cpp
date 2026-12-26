@@ -431,6 +431,18 @@ void theGuideSaysTheTargetOnceAndThenTheMatch() {
     guide.reset();
     CHECK(guide.update(ready(63.2), 63.9) == ipd::Say::Ok && guide.okAsIs() && guide.target() == 63);
     CHECK(guide.update(ready(63.2), 63.0) == ipd::Say::Nothing);
+    // ...up to what a wear's results are off by, either way; clearly past that another setting
+    for (const double side : {-1.0, 1.0}) {
+        guide.reset();
+        CHECK(guide.update(ready(63.2), 63.2 + side * (ipd::kFineMm - 0.05)) == ipd::Say::Ok && guide.okAsIs());
+        guide.reset();
+        CHECK(guide.update(ready(63.2), 63.2 + side * (ipd::kFineMm + 0.05)) == ipd::Say::Advise && !guide.okAsIs());
+        // (told to want it closer)
+        guide.reset();
+        CHECK(guide.update(ready(63.2), 63.2 + side * 1.5, ipd::kOkMm) == ipd::Say::Advise && !guide.okAsIs());
+        guide.reset();
+        CHECK(guide.update(ready(63.2), 63.2 + side * 0.9, ipd::kOkMm) == ipd::Say::Ok && guide.okAsIs());
+    }
     // Without SteamVR's setting: the target all the same
     guide.reset();
     CHECK(guide.update(ready(64.6), NAN) == ipd::Say::Advise && guide.target() == 65);
